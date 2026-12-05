@@ -29,21 +29,42 @@ to `--wait`, apply floor + centre + forward, status file), `setup fast|full` and
 
 `auto --confirm S` (the app adds `--confirm 12` with the Basalt engine, which keeps no map of its own; 2026-11-21): the
 start fix is taken within seconds of the engine's start, before Basalt has settled (live: the fix at 2.5 s stood
-15 cm / 4.3 deg from the one 16 s later), so S seconds after the room is in place it is recognised once more (6 s of
-frames) and, when the new fix differs by over 3 cm or 1 deg, the offset is rewritten as a drift correction (`drift 1`,
-`docs/libpibridge-anchor.md`: the tracker glides to it and keeps the user's recenter). A fix counts when it is sure
-(sigma <= 1 cm / 0.5 deg, rms <= 1.5 deg); a jump (> 25 cm or 5 deg) only when the next fix agrees; at most four
-recognitions, then the start fix stays. The tool is done after that: the room is not touched again in the session.
+15 cm / 4.3 deg from the one 16 s later), so S seconds after the room is in place it is recognised once more and the
+offset rewritten as a drift correction (`drift 1`, `docs/libpibridge-anchor.md`: keeps the user's recenter). Since
+2026-12-05 the rewrite goes through the drift estimator below (`track_room(once)`): the room is observed for up to 45 s
+(`PIBRIDGE_ROOM_CONFIRM_MAX`) until three pooled 4-s fits agree, and the correction is applied by pibridge-headtrack
+only while the user turns (nothing moves at rest). Before that one 1-s fix was taken and glided in about the world
+origin: on 2026-12-05 04:52 a 72 mm / 0.97 deg confirm rewrite rode along with a 44 deg/s head turn.
+`PIBRIDGE_ROOM_CONFIRM=old` restores that single-fix rewrite.
 
-`auto --follow S` (retired as the app's default, 2026-11-21): the same recognition every S seconds for the whole
+`auto --track` (2026-12-05, not yet the app's default; `docs/research/head-yaw-correction.md`): the continuous drift
+estimator for the whole session, what the retired `--follow` should have been. Every 4th tracking frame of the broker
+(`--track-every N`, ~6 Hz, about 0.3 of a core) is matched against the map; every 5 s (`PIBRIDGE_ROOM_TRACK_EVERY`)
+all frames of the last 4 s (`PIBRIDGE_ROOM_TRACK_WINDOW`) are fitted jointly (`align::joint_fit`; the 1-s `first_fix`
+scattered 1.2 deg RMS with 7.5 % of fixes over 2 deg off, a 4-s pooled fit 0.65 deg with 2 %). A fit is used when it
+has >= 15 frames, >= 300 inliers, rms <= 1 deg, frame spread <= 3 deg / 15 cm, and no ring sample in its window was 3DoF
+or stood still (the gyro hold's regime). Its residual against the start offset O is buffered (last 5 fits, ~25 s); with
+>= 3 buffered the median yaw is the candidate and the fits within 0.6 deg of it agree, fewer than 3 agreeing = nothing
+happens (a lone outlier never moves anything). A consensus is plausible within 0.5 deg + 3 deg/min x the time since
+the last accepted one (+5 deg for 60 s after a tracker loss and after the start); an implausible one is counted and
+after five in a row (25 s of fits all saying the world jumped) taken as a confirmed jump. Accepted: the offset
+`O x drift` is written as `drift 1` when it differs from the last written one by over 0.1 deg or 5 mm (a creep adds
+up), with a fifth line `snap 1` for a jump (> 5 deg / 25 cm), which pibridge-headtrack glides in at once instead of
+waiting for head turns. Vertical: not estimated (the chaperone carries the floor; the offset's y is 0), the fit's
+vertical residual is logged (`dy`). Each fit is one line in roommap.log (window times, fit, frames, inliers, rms,
+spread, residual yaw and head position error, the decision and why); `--dry-run` logs the decisions without writing.
+The estimator is `tools/roommap/src/drift_estimator.h` (tested in `pibridge_roommap_drift`); the applier is
+pibridge-headtrack's (`docs/pibridge-headtrack.md` "Drift correction from the room map").
+
+`auto --follow S` (retired as the app's default, 2026-11-21): the same 1-s recognition every S seconds for the whole
 session, writing every fix as a drift correction. Live it did harm: a fix scatters 1-3 cm / 0.3-1.1 deg with where
 the head stands, every one was applied (19 glides in a 4 min Beat Saber session, the offset's z spread over 10 cm),
-and the user saw the world slide by centimetres every 10-16 s; whether Basalt drifts enough over a long session to
-need any correction at all is not measured (the vertical "drift" seen in a 7 min session was posture). Still there
-for experiments (`PIBRIDGE_ROOM_FOLLOW=0` turns both off):
+and the user saw the world slide by centimetres every 10-16 s. Still there for experiments (`PIBRIDGE_ROOM_FOLLOW=0`
+turns follow, confirm and track off):
 - `PIBRIDGE_ROOM_FOLLOW_TAU=20` filters the follow: a room fix every ~4 s (1 s pause, 3 s of frames:
   `PIBRIDGE_ROOM_FOLLOW_GAP`, `PIBRIDGE_ROOM_FOLLOW_WIN`), filtered with this time constant, written in 1 mm steps.
-- `PIBRIDGE_DRIFT_GLIDE=hidden` makes pibridge-headtrack glide a drift correction mostly while the head turns.
+- `PIBRIDGE_DRIFT_GLIDE=old|hidden` makes pibridge-headtrack glide a drift correction the old way (about the world
+  origin) instead of applying it about the head while the user turns.
 - SteamVR backend only (Monado's offset carries the whole room setup). It ends with the session or when another writer
   takes the lease (a room setup).
 

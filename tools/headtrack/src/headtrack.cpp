@@ -847,11 +847,18 @@ void Daemon::camera_loop() {
          " IMU samples dropped");
 }
 
-void Daemon::to_world(ps::Device& d, bool position_valid, std::int64_t now_ns) {
+void Daemon::to_world(ps::Device& d, bool position_valid, bool still, std::int64_t now_ns) {
     const RigidPose raw{{d.position[0], d.position[1], d.position[2]},
                         {d.orientation[0], d.orientation[1], d.orientation[2], d.orientation[3]}};
-    const double dps = geom::norm(v3(d.angular_velocity.data())) * 180.0 / M_PI;
-    const RigidPose t = world_->update(d.t_ns, raw, position_valid, dps, now_ns);
+    // how the head moves, for the drift applier (world.h HeadMotion): the raw tracker frame is y up, so the yaw rate
+    // is the vertical component of the angular velocity and the speed the horizontal part of the velocity
+    const Vec3 ang = v3(d.angular_velocity.data()), vel = v3(d.linear_velocity.data());
+    HeadMotion m;
+    m.dps = geom::norm(ang) * 180.0 / M_PI;
+    m.yaw_dps = std::fabs(ang[1]) * 180.0 / M_PI;
+    m.speed = std::hypot(vel[0], vel[2]);
+    m.still = still;
+    const RigidPose t = world_->update(d.t_ns, raw, position_valid, m, now_ns);
     raw_to_world_ = t;
     const RigidPose w = compose(t, raw);
     put(d.position, w.p);
@@ -1653,7 +1660,13 @@ void Daemon::output_loop() {
             st.tracking = tracking;
             if (st.devices[0].state != 0) {
                 const ps::Device raw = st.devices[0];
-                to_world(st.devices[0], tracking == 3, now);
+                bool still = false;
+                {
+                    // the output layer holds the head (desk-quiet, or the exact freeze): no drift step then
+                    std::lock_guard l(ht_mu_);
+                    still = ht_->is_still() || ht_->is_frozen();
+                }
+                to_world(st.devices[0], tracking == 3, still, now);
                 st.devices[0].sample = ++sample_;
                 push_head(raw, st.devices[0]);
             }
@@ -1760,7 +1773,7 @@ void Daemon::output_loop() {
             st.tracking = 3; // orientation and position
             st.devices[0] = head_from_engine(poses.back());
             const ps::Device raw = st.devices[0];
-            to_world(st.devices[0], true, now);
+            to_world(st.devices[0], true, false, now);
             st.devices[0].sample = ++sample_;
             push_head(raw, st.devices[0]);
             if (!tracking_) {
@@ -1776,7 +1789,7 @@ void Daemon::output_loop() {
             }
             st.devices[0] = lost_head(now);
             if (st.devices[0].state != 0) {
-                to_world(st.devices[0], false, now);
+                to_world(st.devices[0], false, true, now); // 3DoF: the position is held, no drift step
             }
             st.tracking = st.devices[0].state != 0 ? 1 : 0; // orientation only
             st.devices[0].sample = ++sample_;

@@ -299,6 +299,12 @@ struct HeadParams {
     /// ... and the mean gyro must be within this (rad/s) of the learned gyro bias (a slow steady head turn is flat but
     /// not still; LESSONS row 36). Used once the bias has been learned for a while; 0 = off.
     double still_bias_tol = 0.005;
+    /// PiBridge (2026-12-05): the tracker's own motion vetoes the still state: over the last still_window_ns its
+    /// poses may move at most this fast (m/s) and turn at most still_trk_rate (rad/s), else the head is moving however
+    /// quiet the gyro looks (a standing head's small turns and leans were held as "still": the picture rode along).
+    /// A desk drift is 3 mm/s and 0.1-0.2 deg/s, far under. PIMAX_SLAM_STILL_TRK = the speed (0 = off).
+    double still_trk_speed = 0.015;
+    double still_trk_rate = 0.5 * 3.14159265358979323846264338327950288 / 180.0;
     /// Exact pose freeze (PIMAX_SLAM_FREEZE, 0 = off): while the headset lies still and the bias-corrected gyro stays
     /// under freeze_gyro_on, the output pose (position AND orientation) is one fixed value with zero velocities. It
     /// ends when the gyro passes freeze_gyro_off (hysteresis) or the still state ends, and the pose then slides on
@@ -499,7 +505,7 @@ private:
     Config config() const;
     Rel eval(const Config& c, std::int64_t t, const Rel& rel3dof) const;
     void decay(std::int64_t now_ns);
-    void freeze_step(Rel& raw);
+    void freeze_step(Rel& raw, std::int64_t at_ns);
 
     Vec3 head_in_imu_;
     slam::TrackOutput out_;
@@ -513,6 +519,10 @@ private:
     // Exact freeze engaged, and the pose it holds.
     bool freeze_on_ = false;
     std::optional<Rel> frozen_;
+    // PiBridge (2026-12-05): the orientation when the freeze engaged and that time: while frozen the output turns by
+    // the bias-corrected gyro from there (a worn head's small turns show; a desk's quiet gyro holds it still).
+    Quat frozen_q0_ = slam::QUAT_ID;
+    std::int64_t freeze_t0_ = 0;
     slam::NoiseSelector noise_sel_{};
     // Gravity tilt correction (world frame, horizontal axis: pitch/roll only), applied to the tracked output.
     Quat tilt_ = slam::QUAT_ID;

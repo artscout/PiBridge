@@ -276,7 +276,8 @@ private:
     float room_head_y_ = 0;
     bool room_head_valid_ = false;
     /// The room offset and the recenter on a head pose (output thread).
-    void to_world(hmd::pose_shm::Device& d, bool position_valid, std::int64_t now_ns);
+    /// `still`: the output layer holds the head (HeadTracker::is_still / is_frozen): no drift correction step then.
+    void to_world(hmd::pose_shm::Device& d, bool position_valid, bool still, std::int64_t now_ns);
     std::optional<hmd::pose_shm::Publisher> pub_;
     ImuTime time_;
     bool ctrl_dev_ts_ = true; // PIBRIDGE_CTRL_IMU_TS=host: the controller IMU stamped at arrival, as before

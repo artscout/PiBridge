@@ -240,6 +240,12 @@ struct Config {
     /// under 0.12 m/s): the fixes' noise no longer shakes a hand held still (Pimax holds the pose then). Back to
     /// smooth_s as soon as it moves (0.5 rad/s or 0.2 m/s). PIBRIDGE_CTRL_SMOOTH_STILL_MS.
     double smooth_still_s = 0.0;
+    /// PiBridge (2026-12-05): smooth_s shrinks with the tracker's speed, to zero at this speed (m/s; 0 = off): at a
+    /// swing's reversal the new fix lands 1-3 cm from the carried pose and spreading that real step over 15 ms left the
+    /// shown pose ~1 cm behind the hand (today's fuser logs: along-motion miss -10 mm p50 at reversals, -27 mm p10,
+    /// while the IMU carry itself predicts a reversal to 3-5 mm with the right velocity); the 25 Hz jitter the
+    /// smoothing is for is invisible at speed. PIBRIDGE_CTRL_SMOOTH_FAST_MPS.
+    double smooth_fast_mps = 0.0;
     /// A few-LED fix whose orientation turned against the gyro is dropped (Rust: its position is kept, "pos-only").
     bool turn_drop = false;
     /// Keep the hand-identity state of imu_state() up to date also without a hint file (the offline bench).

@@ -66,8 +66,10 @@ struct WinTrackCfg {
     /// 2 frames (the mask test: 10-60 cm relocks after 0.5 s of IMU-only prediction, with 2-3 inliers) cost the live
     /// dump win1 a cold acquisition for every loss the search did not catch (lost time 63 / 93 s); the whole budget
     /// gave 35 / 51 s but, without the revert, 2 wrong relocks and 9 jumps on the masks; 6 frames (0.24 s) 43 / 61 s
-    /// with the masks as before (WT_RELOCK_FRAMES).
-    std::uint32_t relock_frames = 6;
+    /// with the masks as before (WT_RELOCK_FRAMES). 30 = the whole budget since 2026-12-05 (Constellation item 3): with
+    /// the box rule, the tentative gate and the blob labels guarding the relock, win1-4 lost 161.7 -> 155.7 s, wrong
+    /// relocks 33 -> 34, frames over 15 cm 37.5 -> 36.7 s.
+    std::uint32_t relock_frames = 30;
     /// PiBridge (after Constellation's with-prior rule, docs/constellation-reference.md): beyond relock_frames and for
     /// the rest of the lost budget, the matcher may still relock when its match explains the blobs where the
     /// controller would be: at most this fraction of the free blobs inside the hypothesis' projected LED boxes is left
@@ -89,8 +91,14 @@ struct WinTrackCfg {
     /// re-anchors the window at once, instead of the cold acquisition's three IMU-confirmed frames. Before 2026-11-21
     /// a budget or far reset made the controller cold, and on the live dumps the cold acquisition took 0.9 s median
     /// and up to 5 s after the search had found the controller. (Re-anchoring by the orientation alone with no LED
-    /// count or other-controller guard was tried earlier: take2 fell to 80 / 62 % with 17 jumps.)
-    double warm_s = 10.0;
+    /// count or other-controller guard was tried earlier: take2 fell to 80 / 62 % with 17 jumps.) 10 s until
+    /// 2026-12-05: with the orientation carried exactly (carry_r) a prior poisoned by a turned acquisition blocked the
+    /// true pose for the whole warm phase (win1 hand 1 frames 225-501, 4.6 s more lost than with the 10 s prior
+    /// that the 3 s IMU buffer had silently randomised); 5 s hands such a controller to the cold search. Measured on
+    /// win1-4 against Pimax (lost s over 8 hands / relocks over 15 cm off): 10 s no carry 225.4 / 21; 10 s + carry
+    /// 228.0 / 21; 5 s no carry 224.2 / 20; 5 s + carry 222.4 / 21 (the two added "wrong" relocks are 10-13 LED fits
+    /// at rms 1 px that Pimax, coasting after 4 s lost, contradicted by 40-50 cm for a second and then agreed with).
+    double warm_s = 5.0;
     /// PiBridge option (WT_REVERT, px; 0 = off, Pimax's way): an update whose window rms comes out above this with 4+
     /// inliers is undone and counts as a miss. It was 8 px against wrong assignments poisoning the window; live
     /// (win1) it undid 476 of 604 updates that started a loss, during fast motion (|v| 2.7 m/s) where the IMU
@@ -159,7 +167,82 @@ struct WinTrackCfg {
     double close_px = 75.0;
     /// Fast flag (Huber 2) above this mean |a| (m/s^2).
     double fast_a = 13.0;
+    /// PiBridge (2026-12-05): the window's position state is the controller's IMU point, as Pimax's (its state is the
+    /// IMU frame and the lever arm IMU-to-controller, 3.5-4.7 cm from the model's `ImuToDevice`, is applied at the
+    /// output). The LED model is shifted by the lever arm for everything inside the tracker and the fixes are moved
+    /// back to the model origin on the way out. Before, the accelerometer's specific force (measured at the IMU) was
+    /// applied to the model origin, so a swing's centripetal and tangential terms (w^2 r, alpha r: several m/s^2 at
+    /// 10 rad/s) had to go into the accelerometer bias (WT_LEVER=0: off, the old way).
+    bool lever_arm = true;
+    /// Sign test of the lever arm (WT_LEVER=-1): the IMU at -ImuToDevice.t instead of +t.
+    double lever_sign = 1.0;
+    /// PiBridge (2026-12-05): the IMU's axes in the model frame from the controller's `ImuToDevice` rotation, as
+    /// Pimax (it gets the raw axes and applies that matrix). The hint's samples are in the gyro calibration's aim
+    /// frame; the tracker maps them back to the raw axes with the rotation the hint carries (hint +148; the built-in
+    /// calibration for old dumps) and on to the model with ImuToDevice. Before, aim -> model was the fixed
+    /// rot_x(-52 deg) of the controller angle, 4.65 deg (left) / 1.7 deg (right) off ImuToDevice with the built-in
+    /// calibration: 9.8 sin(4.65 deg) = 0.8 m/s^2 of gravity in the accelerometer bias, more in a swing (WT_AXES=0: off).
+    bool imu_axes_json = true;
+    /// PiBridge (2026-12-05, after Constellation's blob recovery, docs/constellation-reference.md item 1): blobs are
+    /// tracked frame to frame per camera (nearest to their last place plus their last displacement, within
+    /// label_gate_px) and carry the (controller, LED) label of the last fit they were an inlier of, for
+    /// label_max_age frames without a new fit; in match(), 3+ labelled blobs of one camera give P3P hypotheses of
+    /// their own (kind 4), gated against the prediction by label_max_m / label_max_deg only. Where the IMU
+    /// prediction has run off (0-1 inliers while 7 LEDs are in view) the labels still say which blob is which
+    /// (WT_LABELS=0 off).
+    bool labels = true;
+    double label_gate_px = 50.0;
+    std::uint32_t label_max_age = 60;
+    double label_max_m = 0.6;
+    double label_max_deg = 60.0;
+    /// PiBridge (2026-12-05, Constellation's with-prior acceptance, item 2): a warm search fit (the gyro-carried
+    /// orientation known) is accepted from this many LEDs (5 = Pimax's and the cold minimum) when it also leaves at
+    /// most warm_box_frac of the free blobs in its LED box unexplained and sits within the position gate; the
+    /// tentative relock then checks the next frame (WT_WARM_MIN, WT_WARM_BOX).
+    std::size_t warm_min_leds = 4;
+    double warm_box_frac = 0.25;
+    /// PiBridge (2026-12-05): the controller IMU's samples moved by this (ms) on the tracker's timeline, Pimax's
+    /// -5.4 ms. With the window at the IMU point (lever_arm) the swing's rotation terms are in the specific force and
+    /// their timing matters: on win1-4 the shift took the p90 error against Pimax from 2.8-5.3 to 2.4-3.8 cm (0 was
+    /// best before, with the model origin as the state; without the lever arm the shift changes nothing: base+shift
+    /// p90 3.7 / 5.4). -3 and -8 ms measured about the same as -5.4 on win2. WT_IMU_SHIFT_MS.
+    double imu_shift_ms = -5.4;
+    /// The search's tilt gate against the controller's accelerometer once its up is learnt (deg; 75 before; WT_ACQ_TILT).
+    double acq_tilt_deg = 20.0;
+    /// Search on every frame a controller is lost or initing (Constellation), instead of every 3rd frame when no
+    /// controller has had a fix for 2 s and every 5th while the controller's gyro has been quiet for 5 s (WT_SEARCH_EVERY).
+    bool search_every = false;
+    /// PiBridge (2026-12-05): the orientation of a lost controller (the warm search's prior and the matcher's
+    /// hypotheses) carried on by the gyro frame by frame once the loss outlasts carry_after_s. The IMU buffer holds
+    /// 3 s; the window's own prediction from its last frame covered only that tail, so a controller lost for longer
+    /// was searched for with an orientation missing its rotation before then: off by 58-116 deg for both hands on
+    /// win4 frames 10122-10173 (the true quad found and refused by `rot` on every search), and growing from 3 to
+    /// 121 deg from the third second of the loss on win1 hand 1 from frame 22940. WT_CARRY_R=0 turns it off.
+    bool carry_r = true;
+    double carry_after_s = 2.0;
+    /// PiBridge (2026-12-05, measured with carry_r): past this age of a loss the IMU-only position prediction is not
+    /// credible (metres off), so a warm search fit of 5+ LEDs of this hand's own model within far_m of the head and
+    /// not over 0.5 m above it passes the position gate like a strong fit (the orientation and other-controller gates
+    /// still apply). 0 keeps the position gate at any age (WT_WARM_POS_FREE, seconds).
+    double warm_pos_free_s = 0.0;
+    /// PiBridge (2026-12-05): a warm search fit of prior_override_leds+ LEDs, two cameras and rms under
+    /// prior_override_rms_px that the gyro-carried orientation refuses as turned, seen on this many consecutive search
+    /// frames agreeing with each other within 10 deg, replaces the prior: the prior was the wrong one (a cold
+    /// acquisition turned about the ring's near-symmetry; on win1 hand 1 it blocked the true pose for 5 s, frames
+    /// 251-376, 41 refusals). Measured on win1 with the search's rotation prior dropped after a second of empty
+    /// searches (prior_override_after): one override (frame 484), hand 1 lost 38.3 -> 44.4 s, wrong relocks 16 -> 14;
+    /// the 251-376 stretch did not change. Off; 3 for an A/B (WT_PRIOR_OVERRIDE).
+    std::uint32_t prior_override_frames = 0;
+    std::size_t prior_override_leds = 9;
+    double prior_override_rms_px = 1.0;
+    /// ... and the search drops its gyro rotation prior (the tilt prior stays) once this many consecutive warm searches
+    /// found nothing (25 = 1 s at 25 Hz): with the prior the quad acquisition never lets a turned fit through to be
+    /// counted (WT_PRIOR_OVERRIDE_AFTER).
+    std::uint32_t prior_override_after = 25;
 };
+
+/// The hint's aim_from_raw quaternion (x, y, z; w >= 0 implied) as a rotation; none when all zero.
+std::optional<cam::geom::Mat3> aim_from_raw_of(const std::array<double, 3>& v);
 
 class WinTracker {
 public:
@@ -206,6 +289,9 @@ public:
         std::uint64_t fallback_frames = 0;
         // acquisition hypotheses (as imutrack)
         std::uint64_t hyp_started = 0, hyp_gyro_drops = 0, hyp_accepted = 0, hyp_motion_fail = 0, hyp_other_hand = 0;
+        // blob labels (cfg.labels) and the 4-LED warm relocks (cfg.warm_min_leds)
+        std::uint64_t label_tracks = 0, hyp_label = 0, pick_label = 0, relocks_four = 0, relock_four_refused = 0;
+        std::uint64_t prior_overrides = 0; // warm relocks that replaced a gyro prior strong fits contradicted
     };
     Counts counts;
     Stats& stats() { return fallback_.stats; }
@@ -246,7 +332,19 @@ private:
         std::uint32_t tent_lost_count = 0, tent_lost_threshold = 0, tent_frames_tracked = 0;
         std::optional<cam::geom::Vec3> tent_good_p;
         std::size_t tent_last_valid = 0;
+        // strong warm fits refused as turned on consecutive search frames (cfg.prior_override_frames)
+        std::uint32_t turned_strong = 0;
+        std::uint64_t turned_frame = 0;
+        cam::geom::Mat3 turned_r = cam::geom::IDENTITY;
+        std::uint32_t search_empty = 0; // consecutive warm searches without a candidate for this hand
+        // the gyro-carried orientation (world) and its time (cfg.carry_r): see lost_pred
+        std::optional<cam::geom::Mat3> carry_r;
+        std::uint64_t carry_t = 0;
     };
+    /// The window's prediction to `t` over `st` (its IMU steps from the window's newest frame); past cfg.carry_after_s
+    /// of loss the orientation is the one carried frame by frame instead (cfg.carry_r), since the IMU buffer no longer
+    /// reaches back to the window. Records the carry.
+    WinState lost_pred(std::size_t slot, Hand& hd, std::span<const ImuStep> st, std::uint64_t t);
     /// Remember the hand's state before a tentative relock / undo it.
     void tent_save(Hand& hd, const Window& win_before);
     void tent_revert(Hand& hd);
@@ -279,6 +377,41 @@ private:
 
     const ImuIn* imu_at(std::size_t slot, std::uint64_t t) const;
     bool imu_live(std::size_t slot, std::uint64_t t) const;
+    /// The rig the tracker works with: `rig` with its LED models shifted to the IMU point (cfg.lever_arm), built once
+    /// per rig; `lever_` holds the shift per model (the IMU's position in the model frame; zero without the option).
+    const Rig& imu_rig(const Rig& rig);
+    const Rig* rig_src_ = nullptr;
+    std::optional<Rig> imu_rig_;
+    std::array<cam::geom::Vec3, 2> lever_{};
+    /// Per model: ImuToDevice's rotation and the built-in calibration's aim_from_raw (the fallback), see dfa().
+    std::array<cam::geom::Mat3, 2> rjson_{cam::geom::IDENTITY, cam::geom::IDENTITY};
+    bool axes_ready_ = false;
+
+public:
+    /// The gyro calibration's aim_from_raw per hand for samples that carry none (old dumps, an old hint writer):
+    /// the bench sets the built-in calibration's (fuse::default_calib); unset, such samples keep device_from_aim.
+    std::array<std::optional<cam::geom::Mat3>, 2> aim_from_raw_default{};
+
+private:
+    /// device_from_aim for a sample of `slot`: ImuToDevice x aim_from_raw^T (cfg.imu_axes_json), else the fixed one.
+    cam::geom::Mat3 dfa(std::size_t slot, const ImuIn* im) const;
+    /// A labelled blob of the last frame (cfg.labels): its place, its last displacement, its label and its age in
+    /// frames since the fit that labelled it.
+    struct BlobLabel {
+        std::size_t slot = 0, led = 0;
+        double u = 0.0, v = 0.0, du = 0.0, dv = 0.0;
+        std::uint32_t age = 0;
+    };
+    std::vector<std::vector<BlobLabel>> labels_; // per camera
+    std::vector<std::vector<std::optional<std::pair<std::size_t, std::size_t>>>> cur_labels_; // per camera, per blob: (slot, led)
+    /// Carry the last frame's labels onto this frame's blobs (fills cur_labels_, drops the labels not found).
+    void track_labels(const std::vector<CamObs>& obs);
+    /// Re-label from this frame's fits: a fitted hand's labels are replaced by its inliers.
+    void relabel(const std::vector<CamObs>& obs, const std::vector<Found>& pre);
+    /// The device-frame angular rate (rad/s) of the last IMU interval at or before t.
+    cam::geom::Vec3 omega_dev(std::size_t slot, std::uint64_t t) const;
+    /// A fix of the IMU-point model moved to the model origin: pose and velocity (see cfg.lever_arm).
+    void to_device(std::size_t slot, Fix& fx, std::uint64_t t) const;
     /// IMU steps (device frame) over (t0, t1], partial samples scaled, the tail past the last sample extrapolated.
     std::vector<ImuStep> steps(std::size_t slot, std::uint64_t t0, std::uint64_t t1, bool* gap) const;
     struct ImuStats {

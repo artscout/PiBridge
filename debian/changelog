@@ -1,3 +1,25 @@
+pibridge (2.1.1) unstable; urgency=medium
+
+  * Inside-out tracking on the Crystal Super is the default and plays: our
+    own controller tracker measured against Pimax's engine on live frames
+    (1.3-1.7 cm median, 2.4-3.8 cm p90), recovery after a loss within a
+    frame or two (blob labels, 4-LED warm relocks, the matcher open for the
+    whole lost budget), the controller IMU modelled as Pimax does (lever
+    arm, ImuToDevice axes, -5.4 ms), the fix-step smoothing off at speed.
+  * Head: the still state no longer glues the picture to a worn head (the
+    frozen orientation follows the gyro; the cameras end the still state);
+    Basalt's yaw drift corrected continuously from the room map, applied
+    about the head at a fraction of its own turn (pibridge-roommap auto
+    --track; PIBRIDGE_ROOM_FOLLOW=0 off).
+  * The controller fuser's hint carries the gyro calibration's rotation
+    (field +148) for the tracker's IMU axes.
+  * A controller lost for more than 3 s keeps its orientation by the gyro
+    (the IMU buffer is 3 s; the lost hand's prior had been losing older
+    turns); the warm search lasts 5 s instead of 10.
+  * SteamVR 1796083047: the vrenv.sh container patch re-applied (docs).
+
+ -- Albert Valiev <artscout@gmail.com>  Sat, 05 Dec 2026 05:48:03 +0100
+
 pibridge (2.0.3) unstable; urgency=medium
 
   * The desktop in the headset (pibridge-desktop): your monitors through

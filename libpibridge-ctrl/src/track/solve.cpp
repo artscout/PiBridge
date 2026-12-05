@@ -9,10 +9,16 @@
 #include "pibridge/ctrl/track/quads.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <limits>
+#include <map>
+#include <sstream>
+#include <string>
+#include <string_view>
 
 namespace pibridge::ctrl::track {
 
@@ -432,6 +438,54 @@ std::optional<CamSolve> acquire(const LedModel& model, std::span<const std::arra
     return s;
 }
 
+namespace {
+
+std::atomic<std::uint64_t> g_truth_frame{0};
+
+/// CT_QUAD_TRUTH: (hand, frame_ns) -> body_from_model.
+const std::map<std::pair<int, std::uint64_t>, g::Pose>& truth_table() {
+    static const std::map<std::pair<int, std::uint64_t>, g::Pose> t = [] {
+        std::map<std::pair<int, std::uint64_t>, g::Pose> m;
+        const char* e = std::getenv("CT_QUAD_TRUTH");
+        if (e == nullptr) {
+            return m;
+        }
+        std::ifstream in(e);
+        std::string line;
+        while (std::getline(in, line)) {
+            std::replace(line.begin(), line.end(), ',', ' ');
+            std::istringstream ss(line);
+            unsigned long long ns = 0;
+            int hand = 0;
+            double x = 0, y = 0, z = 0, q[4] = {0, 0, 0, 1};
+            if (ss >> ns >> hand >> x >> y >> z >> q[0] >> q[1] >> q[2] >> q[3]) {
+                m[{hand, ns}] = g::Pose{quat_to_mat({q[0], q[1], q[2], q[3]}), {x, y, z}};
+            }
+        }
+        std::fprintf(stderr, "quads: truth table %s: %zu poses\n", e, m.size());
+        return m;
+    }();
+    return t;
+}
+
+/// The truth of `model` on the named frame, in this camera.
+std::optional<g::Pose> truth_in_cam(const LedModel& model, const Cam& cam) {
+    const auto& t = truth_table();
+    if (t.empty()) {
+        return std::nullopt;
+    }
+    const int hand = !model.hand.empty() && (model.hand[0] == 'l' || model.hand[0] == 'L') ? 0 : 1;
+    const auto it = t.find({hand, g_truth_frame.load()});
+    if (it == t.end()) {
+        return std::nullopt;
+    }
+    return cam.cam_from_body.compose(it->second);
+}
+
+} // namespace
+
+void acq_truth_frame(std::uint64_t frame_ns) { g_truth_frame.store(frame_ns); }
+
 std::optional<CamSolve> acquire_quads(const LedModel& model, const QuadIndex& index, const Cam& cam,
                                       std::size_t cam_idx, const CamObs& obs, const std::vector<bool>& used,
                                       const Params& prm, const RigView* all, const OrientPrior* orient) {
@@ -442,7 +496,106 @@ std::optional<CamSolve> acquire_quads(const LedModel& model, const QuadIndex& in
             free.push_back(i);
         }
     }
+    // the IMU's orientation in this camera: up vectors and the rotation to compare a hypothesis with
+    std::optional<std::pair<g::Vec3, g::Vec3>> up_cam;
+    std::optional<g::Mat3> r_cam, r_cam_twin;
+    double cos_tilt = -1.0;
+    if (orient != nullptr) {
+        if (orient->up) {
+            up_cam = std::pair{orient->up->first, g::mat_vec(cam.cam_from_body.r, orient->up->second)};
+            cos_tilt = std::cos(rf::to_radians(orient->tilt_deg));
+        }
+        if (orient->r) {
+            r_cam = g::mat_mul(cam.cam_from_body.r, *orient->r);
+        }
+        if (orient->r_twin) {
+            r_cam_twin = g::mat_mul(cam.cam_from_body.r, *orient->r_twin);
+        }
+    }
+    // the truth check (CT_QUAD_TRUTH): the blobs' true LEDs by projection, then every P3P pose near the truth
+    const std::optional<g::Pose> truth = truth_in_cam(model, cam);
+    std::vector<int> true_led(n, -1); // blob -> LED within 3 px of the truth's projection
+    std::size_t tr_vis = 0, tr_on = 0, tr_on_used = 0;
+    std::size_t tr_near = 0, tr_dist = 0, tr_fourth = 0, tr_tilt = 0, tr_rot = 0, tr_face = 0, tr_few = 0, tr_scored = 0;
+    std::size_t tr_quads = 0, tr_hits = 0, tr_best_m = 0, tr_best_total = 0, tr_near_total = 0, tr_near_m = 0;
+    double tr_best_dt = 1e9, tr_best_dr = 1e9, tr_best_rms = -1.0;
+    bool tr_best_near = false;
+    std::string tr_detail;
+    if (truth) {
+        const double cos_face0 = std::cos(rf::to_radians(prm.facing_deg));
+        for (std::size_t li = 0; li < model.leds.size(); li++) {
+            // every LED in front of the camera, with its facing angle (the gate's cone is prm.facing_deg)
+            const g::Vec3 pc = truth->apply(model.leds[li].p);
+            if (pc[2] <= 0.0) {
+                continue;
+            }
+            const double face_deg = rf::to_degrees(std::acos(std::clamp(
+                g::dot(g::mat_vec(truth->r, model.leds[li].n), g::scale(g::normalize(pc), -1.0)), -1.0, 1.0)));
+            const bool faces = facing(*truth, model.leds[li], cos_face0).has_value();
+            const auto uv = cam.intr.project(pc);
+            if (!uv) {
+                continue;
+            }
+            tr_vis += faces ? 1 : 0;
+            const std::string ang = "/" + std::to_string(static_cast<int>(face_deg)) + (faces ? "d " : "d! ");
+            // the nearest blob within CT_QUAD_TRUTH_PX (12: Pimax's pose is 1.7 cm p50 / 3.6 p90 from ours, 5-11 px
+            // at 0.75 m)
+            static const double truth_px = [] {
+                const char* e = std::getenv("CT_QUAD_TRUTH_PX");
+                return e != nullptr ? std::atof(e) : 12.0;
+            }();
+            double bd = 1e9;
+            int bb = -1;
+            for (std::size_t bi = 0; bi < n; bi++) {
+                const double d = std::hypot(uv->first - obs.px[bi].first, uv->second - obs.px[bi].second);
+                if (d < bd) {
+                    bd = d;
+                    bb = static_cast<int>(bi);
+                }
+            }
+            if (bb >= 0 && bd <= truth_px) {
+                if (faces) {
+                    true_led[static_cast<std::size_t>(bb)] = static_cast<int>(li);
+                    tr_on++;
+                    tr_on_used += used[static_cast<std::size_t>(bb)] ? 1 : 0;
+                }
+                tr_detail += std::to_string(li) + "@" + std::to_string(bb) + (used[static_cast<std::size_t>(bb)] ? "u" : "") +
+                             "/" + std::to_string(static_cast<int>(bd)) + "px" + ang;
+            } else if (faces) {
+                tr_detail += std::to_string(li) + "@-/" + std::to_string(static_cast<int>(std::min(bd, 999.0))) + "px" + ang;
+            }
+        }
+    }
+    const auto truth_report = [&](const char* tail) {
+        if (!truth) {
+            return;
+        }
+        // the truth against the priors: its tilt from the accelerometer's up and its turn from the gyro's orientation
+        if (up_cam) {
+            tr_detail += "| truth tilt " + std::to_string(static_cast<int>(rf::to_degrees(std::acos(std::clamp(
+                             g::dot(g::mat_vec(truth->r, up_cam->first), up_cam->second), -1.0, 1.0))))) +
+                         " (gate " + std::to_string(static_cast<int>(orient->tilt_deg)) + ") ";
+        }
+        if (r_cam) {
+            tr_detail += "| truth rot " + std::to_string(static_cast<int>(rf::to_degrees(
+                             g::norm(rotvec(g::mat_mul(truth->r, g::transpose(*r_cam))))))) +
+                         (r_cam_twin ? " twin " + std::to_string(static_cast<int>(rf::to_degrees(g::norm(
+                                           rotvec(g::mat_mul(truth->r, g::transpose(*r_cam_twin)))))))
+                                     : std::string()) +
+                         " (gate " + std::to_string(static_cast<int>(orient->rot_deg)) + ") ";
+        }
+        std::fprintf(stderr,
+                     "truth %s cam %zu: leds facing %zu on blobs %zu (used %zu) of %zu blobs (free %zu) | true quads %zu "
+                     "hit %zu | near poses %zu: dist %zu fourth %zu tilt %zu rot %zu face %zu few %zu scored %zu | best "
+                     "m %zu total %zu dt %.3f dr %.1f%s rms %.2f near scored m %zu total %zu | t (%.3f %.3f %.3f) | "
+                     "%s%s\n",
+                     model.hand.c_str(), cam_idx, tr_vis, tr_on, tr_on_used, n, free.size(), tr_quads, tr_hits, tr_near,
+                     tr_dist, tr_fourth, tr_tilt, tr_rot, tr_face, tr_few, tr_scored, tr_best_m, tr_best_total,
+                     tr_best_dt, tr_best_dr, tr_best_near ? " NEAR" : "", tr_best_rms, tr_near_m, tr_near_total,
+                     truth->t[0], truth->t[1], truth->t[2], tr_detail.c_str(), tail);
+    };
     if (free.size() < std::max<std::size_t>(prm.min_inliers, 4)) {
+        truth_report("| too few free blobs");
         return std::nullopt;
     }
     const double cos_face = std::cos(rf::to_radians(prm.facing_deg));
@@ -488,22 +641,46 @@ std::optional<CamSolve> acquire_quads(const LedModel& model, const QuadIndex& in
         Matches m;
     };
     std::optional<Best> best;
-    // the IMU's orientation in this camera: up vectors and the rotation to compare a hypothesis with
-    std::optional<std::pair<g::Vec3, g::Vec3>> up_cam;
-    std::optional<g::Mat3> r_cam, r_cam_twin;
-    double cos_tilt = -1.0;
-    if (orient != nullptr) {
-        if (orient->up) {
-            up_cam = std::pair{orient->up->first, g::mat_vec(cam.cam_from_body.r, orient->up->second)};
-            cos_tilt = std::cos(rf::to_radians(orient->tilt_deg));
+    // CT_QUAD_TOPK (1 = the single best, as before): the LED ring is nearly symmetric, so with 5-6 blobs in one
+    // camera the assignment turned about the ring matches the same blobs with the same count and a slightly larger
+    // angular error; the single best by (total, err) then comes out turned 80-180 deg with the position right (win1:
+    // cold candidates 1-2 cm from Pimax's position, 80-178 deg off, polished rms 0.95-1.4 px against 0.2-0.6 for the
+    // true assignment). With K > 1 the K best candidates distinct in rotation are polished and the one with the most
+    // matches within tol_px / 2 (plus the other cameras' matches) wins. Measured on win1-4 (docs/pibridge-ctrltrack.md,
+    // 2026-12-05): K = 4 lost 155.7 -> 152.2 s but 3 more relocks counted wrong, all on win1; off until that is clean.
+    static const std::size_t topk = [] {
+        const char* e = std::getenv("CT_QUAD_TOPK");
+        return e != nullptr ? static_cast<std::size_t>(std::atoi(e)) : std::size_t{1};
+    }();
+    // only candidates within this many matches of the best are polished as alternatives (the turned assignment has
+    // the same count give or take one; a weaker candidate passing polish where the best fails it would be a new,
+    // mostly wrong, acceptance)
+    static const std::size_t topk_slack = [] {
+        const char* e = std::getenv("CT_QUAD_TOPK_SLACK");
+        return e != nullptr ? static_cast<std::size_t>(std::atoi(e)) : std::size_t{1};
+    }();
+    std::vector<Best> tops;
+    const auto offer = [&](const Best& c) {
+        if (topk <= 1) {
+            return;
         }
-        if (orient->r) {
-            r_cam = g::mat_mul(cam.cam_from_body.r, *orient->r);
+        for (Best& t : tops) {
+            const double ang = rf::to_degrees(g::norm(rotvec(g::mat_mul(c.pose.r, g::transpose(t.pose.r)))));
+            if (ang < 10.0 && g::norm(g::sub(c.pose.t, t.pose.t)) < 0.03) {
+                if (c.total > t.total || (c.total == t.total && c.err < t.err)) {
+                    t = c;
+                }
+                return;
+            }
         }
-        if (orient->r_twin) {
-            r_cam_twin = g::mat_mul(cam.cam_from_body.r, *orient->r_twin);
+        tops.push_back(c);
+        std::stable_sort(tops.begin(), tops.end(), [](const Best& a, const Best& b) {
+            return a.total != b.total ? a.total > b.total : a.err < b.err;
+        });
+        if (tops.size() > topk) {
+            tops.pop_back();
         }
-    }
+    };
     std::vector<QuadIndex::Hit> hits;
     std::size_t dbg_q = 0, dbg_hits = 0, dbg_poses = 0, dbg_scored = 0, dbg_dist = 0, dbg_fourth = 0, dbg_tilt = 0, dbg_rot = 0, dbg_face = 0, dbg_few = 0;
     for (const auto& q : quads) {
@@ -533,25 +710,54 @@ std::optional<CamSolve> acquire_quads(const LedModel& model, const QuadIndex& in
         hits.clear();
         index.lookup(d, tol, hits);
         dbg_hits += hits.size();
+        // the truth check: a quad of four truly-labelled blobs, and whether the lookup names their LEDs
+        bool true_quad = false;
+        if (truth) {
+            true_quad = true_led[q[0]] >= 0 && true_led[q[1]] >= 0 && true_led[q[2]] >= 0 && true_led[q[3]] >= 0;
+            if (true_quad) {
+                tr_quads++;
+                for (const auto& h : hits) {
+                    bool same = true;
+                    for (int k = 0; k < 4; k++) {
+                        same = same && true_led[q[h.slot[k]]] == h.led[k];
+                    }
+                    tr_hits += same ? 1 : 0;
+                }
+            }
+        }
         bool stop = false;
         for (const auto& h : hits) {
             const std::array<g::Vec3, 3> y{d[h.slot[0]], d[h.slot[1]], d[h.slot[2]]};
             const std::array<g::Vec3, 3> x{model.leds[h.led[0]].p, model.leds[h.led[1]].p, model.leds[h.led[2]].p};
             for (const g::Pose& pose : p3p(y, x)) {
                 dbg_poses++;
+                bool near = false;
+                if (truth) {
+                    const double dt = g::norm(g::sub(pose.t, truth->t));
+                    const double dr = rf::to_degrees(g::norm(rotvec(g::mat_mul(pose.r, g::transpose(truth->r)))));
+                    near = dt < 0.10 && dr < 20.0;
+                    tr_near += near ? 1 : 0;
+                    if (dt < tr_best_dt) {
+                        tr_best_dt = dt;
+                        tr_best_dr = dr;
+                    }
+                }
                 const double dist = g::norm(pose.t);
                 if (dist < prm.min_dist || dist > prm.max_dist) {
                     dbg_dist++;
+                    tr_dist += near ? 1 : 0;
                     continue;
                 }
                 // the fourth pair must agree, and all four LEDs face the camera
                 const g::Vec3 p4 = g::normalize(pose.apply(model.leds[h.led[3]].p));
                 if (g::dot(p4, d[h.slot[3]]) < cos_fourth) {
                     dbg_fourth++;
+                    tr_fourth += near ? 1 : 0;
                     continue;
                 }
                 if (up_cam && g::dot(g::mat_vec(pose.r, up_cam->first), up_cam->second) < cos_tilt) {
                     dbg_tilt++;
+                    tr_tilt += near ? 1 : 0;
                     continue; // tilted against the accelerometer
                 }
                 const auto off_deg = [&](const g::Mat3& rc) {
@@ -559,6 +765,7 @@ std::optional<CamSolve> acquire_quads(const LedModel& model, const QuadIndex& in
                 };
                 if (r_cam && off_deg(*r_cam) > orient->rot_deg && !(r_cam_twin && off_deg(*r_cam_twin) <= orient->rot_deg)) {
                     dbg_rot++;
+                    tr_rot += near ? 1 : 0;
                     continue; // turned against the gyro
                 }
                 bool hidden = false;
@@ -570,14 +777,17 @@ std::optional<CamSolve> acquire_quads(const LedModel& model, const QuadIndex& in
                 }
                 if (hidden) {
                     dbg_face++;
+                    tr_face += near ? 1 : 0;
                     continue;
                 }
                 dbg_scored++;
                 auto [m, err] = match_angular(pose, model, obs, used, cos_face, cos_tol);
                 if (m.size() < 4) {
                     dbg_few++;
+                    tr_few += near ? 1 : 0;
                     continue;
                 }
+                tr_scored += near ? 1 : 0;
                 std::size_t total = m.size();
                 if (all != nullptr) {
                     const g::Pose body_from_model = cam.cam_from_body.inverse().compose(pose);
@@ -589,9 +799,19 @@ std::optional<CamSolve> acquire_quads(const LedModel& model, const QuadIndex& in
                         }
                     }
                 }
+                if (near && total > tr_near_total) {
+                    tr_near_total = total;
+                    tr_near_m = m.size();
+                }
                 const bool better = !best || total > best->total || (total == best->total && err < best->err);
+                offer(Best{m.size(), total, err, pose, m});
                 if (better) {
                     const std::size_t cnt = total;
+                    if (truth) {
+                        tr_best_m = m.size();
+                        tr_best_total = total;
+                        tr_best_near = near;
+                    }
                     best = Best{m.size(), total, err, pose, std::move(m)};
                     static const std::size_t enough = [] {
                         const char* e = std::getenv("CT_QUAD_ENOUGH");
@@ -620,11 +840,70 @@ std::optional<CamSolve> acquire_quads(const LedModel& model, const QuadIndex& in
                      best ? best->total : 0);
     }
     if (!best || best->n < prm.min_inliers) {
+        truth_report(best ? "| best under min_inliers" : "| no best");
         return std::nullopt;
     }
-    auto s = polish(best->pose, model, cam, cam_idx, obs, used, prm, best->m);
-    if (!s || !(s->matches.size() >= prm.min_inliers && s->rms_px <= prm.tol_px)) {
-        return std::nullopt;
+    std::optional<CamSolve> s;
+    if (topk <= 1) {
+        s = polish(best->pose, model, cam, cam_idx, obs, used, prm, best->m);
+        if (!s || !(s->matches.size() >= prm.min_inliers && s->rms_px <= prm.tol_px)) {
+            truth_report(s ? "| polish refused" : "| polish failed");
+            return std::nullopt;
+        }
+    } else {
+        // the top candidates polished; the most matches within tol_px / 2 plus the other cameras' matches, then
+        // the matches within tol_px, then the rms. The best itself must pass polish as before (CT_QUAD_TOPK_SWAP=0
+        // lets an alternative pass where the best fails: more acceptances, on win1 more wrong ones).
+        static const bool swap_only = [] {
+            const char* e = std::getenv("CT_QUAD_TOPK_SWAP");
+            return e == nullptr || std::string_view(e) != "0";
+        }();
+        if (swap_only) {
+            auto bs = polish(best->pose, model, cam, cam_idx, obs, used, prm, best->m);
+            if (!bs || !(bs->matches.size() >= prm.min_inliers && bs->rms_px <= prm.tol_px)) {
+                truth_report(bs ? "| polish refused" : "| polish failed");
+                return std::nullopt;
+            }
+        }
+        std::size_t best_tight = 0;
+        bool any = false;
+        for (const Best& c : tops) {
+            if (c.n < prm.min_inliers || c.total + topk_slack < best->total) {
+                continue;
+            }
+            auto cs = polish(c.pose, model, cam, cam_idx, obs, used, prm, c.m);
+            if (!cs || !(cs->matches.size() >= prm.min_inliers && cs->rms_px <= prm.tol_px)) {
+                continue;
+            }
+            any = true;
+            std::size_t tight = c.total - c.n;
+            for (const auto& [l, b] : cs->matches) {
+                if (const auto uv = cam.intr.project(cs->cam_from_model.apply(model.leds[l].p))) {
+                    tight += std::hypot(uv->first - obs.px[b].first, uv->second - obs.px[b].second) <= prm.tol_px * 0.5 ? 1 : 0;
+                }
+            }
+            if (truth) {
+                tr_detail += "| cand total " + std::to_string(c.total) + " m " + std::to_string(cs->matches.size()) +
+                             " tight " + std::to_string(tight) + " rms " + std::to_string(cs->rms_px).substr(0, 4) + " dt " +
+                             std::to_string(g::norm(g::sub(cs->cam_from_model.t, truth->t))).substr(0, 5) + " dr " +
+                             std::to_string(rf::to_degrees(g::norm(rotvec(g::mat_mul(cs->cam_from_model.r, g::transpose(truth->r)))))).substr(0, 5) + " ";
+            }
+            if (!s || tight > best_tight || (tight == best_tight && cs->matches.size() > s->matches.size()) ||
+                (tight == best_tight && cs->matches.size() == s->matches.size() && cs->rms_px < s->rms_px)) {
+                best_tight = tight;
+                s = std::move(cs);
+            }
+        }
+        if (!s) {
+            truth_report(any ? "| polish refused" : "| polish failed");
+            return std::nullopt;
+        }
+    }
+    if (truth) {
+        tr_best_rms = s->rms_px;
+        const double dt = g::norm(g::sub(s->cam_from_model.t, truth->t));
+        tr_detail += dt < 0.1 ? "| ACCEPTED near truth" : "| ACCEPTED far from truth";
+        truth_report("");
     }
     return s;
 }

@@ -5,11 +5,13 @@
 // without a panel: every prompt is printed (for the app's output) and the head comes from Monado's head ring (forward
 // by holding still works; triggers and the traced boundary need a panel's input, i.e. setup full needs the app).
 #include "roommap_cli.h"
+#include "drift_estimator.h"
 
 #include "pibridge/anchor/backend.h"
 #include "pibridge/anchor/rustx.h"
 #include "pibridge/cam/io.h"
 #include "pibridge/cam/rustfmt.h"
+#include "pibridge/roommap/align.h"
 #include "pibridge/roommap/floor.h"
 #include "pibridge/roommap/guide_ipc.h"
 #include "pibridge/roommap/light.h"
@@ -19,6 +21,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <deque>
 #include <initializer_list>
 #include <chrono>
 #include <cmath>
@@ -1356,6 +1359,277 @@ R<void> follow_room(const std::string& dir, const std::string& name, std::uint32
     }
 }
 
+// PiBridge (2026-12-05) auto --track and the gated --confirm (docs/research/head-yaw-correction.md C, the estimator in
+// drift_estimator.h): the room is observed continuously at ~6 Hz (every `every`-th tracking frame of the broker, ~0.3
+// of a core), every ~5 s all frames of the last 4 s are fitted jointly (align::joint_fit; the 1-s first_fix of the
+// retired follow scattered twice as much and 7.5 % of its fixes were over 2 deg off) and the fit goes through the
+// estimator's gates; only a filtered, agreed change of the drift is written, as `drift 1` (+ `snap 1` for a confirmed
+// jump), which pibridge-headtrack applies about the head while the user turns. `once` (--confirm S): wait S seconds,
+// then run until the first accepted consensus (at most `once_max_s`) and stop. `dry`: decide and log, write nothing.
+R<void> track_room(const std::string& dir, const std::string& name, std::uint32_t pid, const MapId& map_id, bool once,
+                   double delay_s, bool dry, std::size_t every) {
+    const char* what = once ? "confirm" : "track";
+    if (const char* e = std::getenv("PIBRIDGE_ROOM_FOLLOW"); e != nullptr && std::string_view(e) == "0") {
+        std::printf("%s: off (PIBRIDGE_ROOM_FOLLOW=0)\n", what);
+        return {};
+    }
+    if (pibridge::anchor::backend_from_env() != pibridge::anchor::Backend::SteamVr) {
+        std::printf("%s: only with SteamVR (Monado's offset carries the whole room setup): off\n", what);
+        return {};
+    }
+    auto first = store::RelocResult::load(cam::path_join(dir, "last-reloc.toml"));
+    if (!first) {
+        std::printf("%s: no start fix to correct from (%s): off\n", what, first.error().c_str());
+        return {};
+    }
+    Args rig_args;
+    auto rr = rig(rig_args);
+    if (!rr) {
+        return std::unexpected(rr.error());
+    }
+    const stereo::Rig& rg = rr->second;
+    auto mm = map::RoomMap::load(dir);
+    if (!mm) {
+        return std::unexpected(mm.error());
+    }
+    const map::RoomMap& m = *mm;
+    const auto bfc = rg.body_from_cams();
+    const align::JointParams jp;
+    const align::ObserveParams op;
+    const orb::OrbParams orb;
+    const auto env_num = [](const char* n, double d) {
+        const char* e = std::getenv(n);
+        return e != nullptr && *e != 0 ? std::atof(e) : d;
+    };
+    const double window_s = env_num("PIBRIDGE_ROOM_TRACK_WINDOW", 4.0);
+    const double fit_every_s = env_num("PIBRIDGE_ROOM_TRACK_EVERY", 5.0);
+    const double once_max_s = env_num("PIBRIDGE_ROOM_CONFIRM_MAX", 45.0);
+    const double still_m = 0.003, still_deg = 0.2, still_s = 0.5; // the gyro hold's regime: no ring motion over 0.5 s
+    const double late_s = 0.3;                                   // a frame older than this is skipped (CPU starved)
+    const std::int64_t t_start_ns = static_cast<std::int64_t>(rs::monotonic_ns());
+    const auto secs_of = [&](std::int64_t ns) { return static_cast<double>(ns - t_start_ns) * 1e-9; };
+    drift::Estimator est(rf::to_degrees(first->align.yaw), first->align.t, 0.0);
+    std::printf("%s: room \"%s\", start offset yaw %s deg t (%s %s %s) m; observing every %zu-th frame, a %s s fit every "
+                "%s s; gates: >= %zu frames, >= %zu inliers, rms <= %s deg, spread <= %s deg / %s mm; consensus %zu of %zu "
+                "within %s deg; plausible within %s deg + %s deg/min%s%s\n",
+                what, name.c_str(), rf::fixed(rf::to_degrees(first->align.yaw), 2).c_str(), rf::fixed(first->align.t[0], 3).c_str(),
+                rf::fixed(first->align.t[1], 3).c_str(), rf::fixed(first->align.t[2], 3).c_str(), every,
+                rf::fixed(window_s, 0).c_str(), rf::fixed(fit_every_s, 0).c_str(), est.params().min_frames,
+                est.params().min_inliers, rf::fixed(est.params().max_rms_deg, 1).c_str(),
+                rf::fixed(est.params().max_spread_deg, 1).c_str(), rf::fixed(est.params().max_spread_m * 1e3, 0).c_str(),
+                est.params().consensus_min, est.params().buffer, rf::fixed(est.params().agree_deg, 1).c_str(),
+                rf::fixed(est.params().plaus_floor_deg, 1).c_str(), rf::fixed(est.params().plaus_rate_deg_min, 0).c_str(),
+                once ? (", once (after " + rf::fixed(delay_s, 0) + " s, at most " + rf::fixed(once_max_s, 0) + " s)").c_str()
+                     : "",
+                dry ? "; DRY RUN: nothing is written" : "");
+    std::fflush(stdout);
+    const auto session_over = [&] { return !alive(pid) || ring_owner() != pid; };
+    for (double w = 0; w < delay_s; w += 1.0) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        if (session_over()) {
+            std::printf("%s: the session ended\n", what);
+            return {};
+        }
+    }
+    struct Sample {
+        std::int64_t ts_ns;
+        g::Pose pose;
+    };
+    std::deque<Sample> samples;          // the observed frames' ring poses (window + still_s)
+    std::deque<align::FrameObs> obs;     // the frames that matched the map, within the window
+    std::int64_t last_fit_ns = 0, last_check_ns = 0, last_obs_ns = 0, last_loss_ns = 0, last_still_ns = 0;
+    std::size_t n = 0, observed = 0, matched = 0, skipped = 0, fits = 0, gated = 0, accepted = 0, written = 0;
+    std::optional<std::string> stopped;
+    bool ended = false, done = false;
+    const std::string ring_path = anchor::ring_path();
+    const auto cb = [&](live::LiveFrame& f) {
+        const std::int64_t now_ns = static_cast<std::int64_t>(rs::monotonic_ns());
+        if (now_ns - last_check_ns > 1'000'000'000) {
+            last_check_ns = now_ns;
+            if (session_over()) {
+                ended = true;
+                return false;
+            }
+            if (const auto why = auto_must_stop(anchor::offset_path(), pid, rs::process_id(), map_id, map_identity(dir))) {
+                stopped = why;
+                return false;
+            }
+            if (once && secs_of(now_ns) > delay_s + once_max_s) {
+                return false;
+            }
+        }
+        if (n++ % every != 0) {
+            return true;
+        }
+        if (static_cast<double>(now_ns - f.ts_ns) * 1e-9 > late_s) {
+            skipped++; // behind (the game has the cores): a late fit is harmless, a starved compositor is not
+            return true;
+        }
+        // losses: a ring sample without a position (3DoF); the ring holds ~0.4 s, the observer comes every ~0.16 s
+        if (const auto ring = anchor::HeadRing::read(ring_path)) {
+            std::int64_t loss_ns = 0;
+            for (const auto& smp : ring->samples) {
+                if (!smp.valid && smp.ts_ns != 0) {
+                    loss_ns = std::max(loss_ns, static_cast<std::int64_t>(smp.ts_ns));
+                }
+            }
+            if (loss_ns > last_loss_ns) {
+                if (last_loss_ns == 0 || loss_ns - last_loss_ns > 2'000'000'000) {
+                    std::printf("%s: t=%s s tracker loss seen in the ring: buffer cleared, gate widened for %s s\n", what,
+                                rf::fixed(secs_of(loss_ns), 1).c_str(), rf::fixed(est.params().post_loss_s, 0).c_str());
+                }
+                last_loss_ns = loss_ns;
+                est.loss(secs_of(loss_ns));
+                obs.clear();
+            }
+        }
+        observed++;
+        last_obs_ns = f.ts_ns;
+        // still (the gyro hold's regime): no ring motion against the sample still_s earlier
+        for (const Sample& s0 : samples) {
+            if (f.ts_ns - s0.ts_ns >= rs::to_i64(still_s * 1e9) && f.ts_ns - s0.ts_ns < rs::to_i64(2 * still_s * 1e9)) {
+                const auto [dm, dd] = anchor::pose_error(s0.pose, f.slam_from_body);
+                if (dm < still_m && dd < still_deg) {
+                    last_still_ns = f.ts_ns;
+                }
+                break;
+            }
+        }
+        samples.push_back({f.ts_ns, f.slam_from_body});
+        const std::int64_t keep_ns = rs::to_i64((window_s + 2 * still_s) * 1e9);
+        while (!samples.empty() && f.ts_ns - samples.front().ts_ns > keep_ns) {
+            samples.pop_front();
+        }
+        const auto feats = pipeline::frame_features(rg, f.imgs[0], f.imgs[1], orb);
+        if (auto o = align::observe(m, rg, feats, f.ts_ns, f.slam_from_body, op)) {
+            matched++;
+            obs.push_back(std::move(*o));
+        }
+        const std::int64_t win_ns = rs::to_i64(window_s * 1e9);
+        while (!obs.empty() && f.ts_ns - obs.front().ts_ns > win_ns) {
+            obs.pop_front();
+        }
+        if (f.ts_ns - last_fit_ns < rs::to_i64(fit_every_s * 1e9) || samples.size() < 2 ||
+            f.ts_ns - samples.front().ts_ns < win_ns) {
+            return true;
+        }
+        last_fit_ns = f.ts_ns;
+        fits++;
+        const std::int64_t centre_ns = f.ts_ns - win_ns / 2, win_from_ns = f.ts_ns - win_ns;
+        drift::Fit fit;
+        fit.t_s = secs_of(centre_ns);
+        fit.loss = last_loss_ns >= win_from_ns;
+        fit.still = last_still_ns >= win_from_ns;
+        const Sample* nearest = &samples.front();
+        for (const Sample& s0 : samples) {
+            if (std::llabs(s0.ts_ns - centre_ns) < std::llabs(nearest->ts_ns - centre_ns)) {
+                nearest = &s0;
+            }
+        }
+        fit.head = nearest->pose.t;
+        std::vector<const align::FrameObs*> refs;
+        for (const auto& o : obs) {
+            refs.push_back(&o);
+        }
+        fit.frames = refs.size();
+        std::optional<align::JointFit> jf;
+        if (refs.size() >= est.params().min_frames) {
+            jf = align::joint_fit(refs, bfc, jp);
+        }
+        if (jf) {
+            fit.yaw_deg = rf::to_degrees(jf->align.yaw);
+            fit.t = jf->align.t;
+            fit.frames = jf->frames;
+            fit.inliers = jf->inliers;
+            fit.rms_deg = jf->rms_deg;
+            fit.spread_deg = jf->hyp_rms_deg;
+            fit.spread_m = jf->hyp_rms_m;
+        }
+        const drift::Decision d = est.fit(fit);
+        // one line per fit, the window times as `relocalize --rec` prints its window fits, then the decision
+        if (jf) {
+            std::printf("%s: %s-%s s  %s  %3zu frames %5zu inl  rms %s deg  spread %s mm / %s deg | drift %+.2f deg, head %s "
+                        "mm, dy %+.0f mm | %s%s\n",
+                        what, rf::fixed(secs_of(win_from_ns), 1).c_str(), rf::fixed(secs_of(f.ts_ns), 1).c_str(),
+                        fmt_align(jf->align).c_str(), jf->frames, jf->inliers, rf::fixed(jf->rms_deg, 2).c_str(),
+                        rf::fixed(jf->hyp_rms_m * 1e3, 0).c_str(), rf::fixed(jf->hyp_rms_deg, 2).c_str(), d.resid_yaw_deg,
+                        rf::fixed(d.head_err_m * 1e3, 0).c_str(), d.resid_y_m * 1e3,
+                        d.verdict == drift::Verdict::Gated          ? "gated: "
+                        : d.verdict == drift::Verdict::Buffered     ? "buffered: "
+                        : d.verdict == drift::Verdict::NoConsensus  ? "no consensus: "
+                        : d.verdict == drift::Verdict::Implausible  ? "implausible: "
+                                                                    : "accepted: ",
+                        d.why.c_str());
+        } else {
+            std::printf("%s: %s-%s s  %zu matching frames of %zu observed (need %zu): no fit%s\n", what,
+                        rf::fixed(secs_of(win_from_ns), 1).c_str(), rf::fixed(secs_of(f.ts_ns), 1).c_str(), refs.size(),
+                        observed, est.params().min_frames, fit.loss ? " (loss in the window)" : fit.still ? " (still)" : "");
+        }
+        std::fflush(stdout);
+        if (d.verdict == drift::Verdict::Gated) {
+            gated++;
+        }
+        if (d.verdict != drift::Verdict::Accepted && d.verdict != drift::Verdict::Jump) {
+            return true;
+        }
+        accepted++;
+        if (d.write) {
+            const Alignment al{rf::to_radians(d.offset_yaw_deg), d.offset_t};
+            if (dry) {
+                std::printf("%s: would write offset %s%s (dry run)\n", what, fmt_align(al).c_str(), d.snap ? " snap" : "");
+            } else if (auto l = take_lease(pid, anchor::Role::Auto); !l) {
+                stopped = l.error();
+                return false;
+            } else if (auto w = anchor::write_offset_drift(anchor::offset_path(), pid, al.pose(), d.snap); !w) {
+                std::printf("%s: cannot write the offset: %s\n", what, w.error().text().c_str());
+            } else {
+                written++;
+                std::printf("%s: offset written: %s (drift %+.2f deg, change %+.2f deg / %s mm%s)\n", what,
+                            fmt_align(al).c_str(), est.target().yaw_deg, d.dyaw_deg, rf::fixed(d.dpos_m * 1e3, 0).c_str(),
+                            d.snap ? ", snap: placed at once" : ", applied while the head moves");
+            }
+        } else if (once) {
+            std::printf("confirm: the start fix holds (%s deg / %s mm off)\n", rf::fixed(std::fabs(d.dyaw_deg), 2).c_str(),
+                        rf::fixed(d.dpos_m * 1e3, 0).c_str());
+        }
+        std::fflush(stdout);
+        if (once) {
+            done = true;
+            return false;
+        }
+        return true;
+    };
+    for (;;) {
+        const auto st = live::capture("broker", once ? once_max_s + 5.0 : 1e9, cb);
+        const auto summary = [&] {
+            std::printf("%s: %zu frames observed (%zu skipped as late), %zu matched, %zu fits (%zu gated), %zu accepted, "
+                        "%zu offsets written, %zu confirmed jumps\n",
+                        what, observed, skipped, matched, fits, gated, accepted, written, est.jumps());
+        };
+        if (!st) {
+            if (session_over()) {
+                summary();
+                return {};
+            }
+            std::printf("%s: capture: %s; retrying\n", what, st.error().c_str());
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+            continue;
+        }
+        if (st->frames > 0 && st->posed == 0) {
+            std::printf("%s: %s\n", what, no_poses_text("nothing written").c_str());
+        }
+        if (stopped) {
+            std::printf("%s: stopped: %s\n", what, stopped->c_str());
+        } else if (ended) {
+            std::printf("%s: the session ended\n", what);
+        } else if (once && !done) {
+            std::printf("confirm: no agreed correction within %s s: the start fix stays\n", rf::fixed(once_max_s, 0).c_str());
+        }
+        summary();
+        return {};
+    }
+}
+
 R<void> cmd_auto(Args v) {
     auto dir_r = map_dir(v);
     if (!dir_r) {
@@ -1378,6 +1652,14 @@ R<void> cmd_auto(Args v) {
     auto confirm = num_f64(v, "--confirm", 0.0);
     if (!confirm) {
         return std::unexpected(confirm.error());
+    }
+    // PiBridge (2026-12-05): --track = the continuous drift estimator (docs/pibridge-roommap.md), --dry-run its
+    // decisions without a write, --track-every N observe every N-th tracking frame (default 4: ~6 Hz)
+    const bool track = flag(v, "--track");
+    const bool dry = flag(v, "--dry-run");
+    auto track_every = num_usize(v, "--track-every", 4);
+    if (!track_every) {
+        return std::unexpected(track_every.error());
     }
     if (auto d = done(v); !d) {
         return d;
@@ -1431,11 +1713,20 @@ R<void> cmd_auto(Args v) {
             }
             write_status(status, "ok", name, pid,
                          "Room \"" + name + "\" in place after " + rf::fixed(secs(t0), 0) + " s" + extra + ".");
+            if (track) {
+                return track_room(dir, name, pid, map_id, false, 0.0, dry, std::max<std::size_t>(*track_every, 1));
+            }
             if (*follow > 0.0) {
                 return follow_room(dir, name, pid, *follow, map_id, false);
             }
             if (*confirm > 0.0) {
-                return follow_room(dir, name, pid, *confirm, map_id, true);
+                // PIBRIDGE_ROOM_CONFIRM=old: the single 1-s fix rewritten at once (what the app's --confirm 12 did
+                // until 2026-12-05: 72 mm / 0.97 deg glided about the origin while the user turned at 44 deg/s)
+                const char* e = std::getenv("PIBRIDGE_ROOM_CONFIRM");
+                if (e != nullptr && std::string_view(e) == "old") {
+                    return follow_room(dir, name, pid, *confirm, map_id, true);
+                }
+                return track_room(dir, name, pid, map_id, true, *confirm, dry, std::max<std::size_t>(*track_every, 1));
             }
             return {};
         }

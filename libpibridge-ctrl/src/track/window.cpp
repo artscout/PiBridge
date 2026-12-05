@@ -492,6 +492,12 @@ bool WindowAccess::apply_step(Window& w, const MatrixXd& H0, const VectorXd& b, 
     for (Eigen::Index i = 0; i < H.rows(); i++) {
         H(i, i) += lambda * (1.0 + H(i, i));
     }
+    if (w.hold0_) {
+        // the oldest frame's pose (rotation, position) constant: a near-infinite diagonal leaves its step at zero
+        for (Eigen::Index i = 0; i < 6 && i < H.rows(); i++) {
+            H(i, i) += 1e12;
+        }
+    }
     const VectorXd dx = H.ldlt().solve(-b);
     if (!dx.allFinite()) {
         return false;
@@ -508,6 +514,7 @@ void Window::push(std::uint64_t t, const g::Pose& body_from_world, std::vector<V
         return;
     }
     fast_ = fast;
+    hold0_ = cfg.hold_oldest_few && frames_.size() + 1 > cfg.hold_oldest_frames && obs.size() < cfg.hold_oldest_below;
     Frame f;
     f.x = predict(steps, t);
     f.x.t = t;

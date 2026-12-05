@@ -516,6 +516,9 @@ HeadParams HeadParams::from_env() {
     if (auto v = env_f64("PIMAX_SLAM_FREEZE")) {
         p.freeze = *v != 0.0;
     }
+    if (auto v = env_f64("PIMAX_SLAM_STILL_TRK")) {
+        p.still_trk_speed = *v;
+    }
     if (auto v = env_f64("PIMAX_SLAM_STILL_REZERO")) {
         p.still.rezero = *v != 0.0;
     }
@@ -717,6 +720,19 @@ slam::TrackOutput HeadTracker::update(std::int64_t now_ns, std::optional<VioSamp
 }
 
 bool HeadTracker::still_test() const {
+    if (p.still_trk_speed > 0.0) {
+        // the cameras say whether the head moved: the tracker's pose over the window against what a drift can do
+        if (const auto b = pred.latest()) {
+            if (const auto a = pred.base_at(b->ts_ns - p.still_window_ns); a && b->ts_ns > a->ts_ns + 100'000'000) {
+                const double dt = static_cast<double>(b->ts_ns - a->ts_ns) / 1e9;
+                const double v = geom::norm(geom::sub(b->p, a->p)) / dt;
+                const double w = geom::norm(qlog(qmul(b->q, qconj(a->q)))) / dt;
+                if (v > p.still_trk_speed || w > p.still_trk_rate) {
+                    return false;
+                }
+            }
+        }
+    }
     if (still_) {
         return pred.imu_still(p.still_window_ns, p.still_exit_gyro_std, p.still_exit_accel_std);
     }
@@ -935,7 +951,7 @@ Rel HeadTracker::head(std::int64_t now_ns, std::int64_t at_ns, const Rel& rel3do
     raw.pos = geom::add(raw.pos, corr_p_);
     raw.q = qnorm(qmul(qexp(corr_r_), raw.q));
     if (current_query) {
-        freeze_step(raw);
+        freeze_step(raw, at_ns);
     } else if (frozen_) {
         raw = *frozen_;
     }
@@ -946,7 +962,7 @@ Rel HeadTracker::head(std::int64_t now_ns, std::int64_t at_ns, const Rel& rel3do
     return raw;
 }
 
-void HeadTracker::freeze_step(Rel& raw) {
+void HeadTracker::freeze_step(Rel& raw, std::int64_t at_ns) {
     const bool was = freeze_on_;
     if (!p.freeze || !still_) {
         freeze_on_ = false;
@@ -964,10 +980,19 @@ void HeadTracker::freeze_step(Rel& raw) {
             // orientation moves only by the tracker's drift (the gyro is quiet), which the old 0.04 deg deadband
             // followed step by step (-25 deg in 6 min on the desk). The position may still re-latch (the hold's
             // few-mm settling).
+            // PiBridge (2026-12-05): held, the orientation is the one at the freeze turned by the gyro since: a
+            // constant hold glued the picture to a worn head's small turns (under freeze_gyro_off, 1.1 deg/s, the
+            // freeze did not end and the live orientation was ignored), while a desk's quiet gyro keeps this constant.
             f.q = frozen_->q;
+            if (const auto d = pred.gyro_delta(freeze_t0_, at_ns)) {
+                f.q = qnorm(qmul(frozen_q0_, *d));
+            }
             if (geom::norm(geom::sub(raw.pos, frozen_->pos)) <= p.freeze_deadband_m) {
                 f.pos = frozen_->pos;
             }
+        } else {
+            frozen_q0_ = live.q;
+            freeze_t0_ = at_ns;
         }
         frozen_ = f;
         raw = f;

@@ -105,9 +105,11 @@ std::optional<std::pair<std::uint32_t, Pose>> read_offset(const std::string& pat
 /// holds the writer lease of that session.
 cam::Result<void> write_offset(const std::string& path, std::uint32_t pid, const Pose& o);
 /// PiBridge: write_offset with a fourth line `drift 1`: a drift correction of the same room (pibridge-roommap auto
-/// --follow). The tracker glides to it, keeps the user's recenter and applies its vertical (older readers ignore the
-/// line: they read the first three).
-cam::Result<void> write_offset_drift(const std::string& path, std::uint32_t pid, const Pose& o);
+/// --track / --confirm). The tracker keeps the user's recenter for it and applies it only while the head moves (yaw
+/// about the head at a fraction of the head's own turn rate, docs/pibridge-headtrack.md); older readers ignore the
+/// line: they read the first three. `snap` adds a fifth line `snap 1` (2026-12-05): the correction is too large to
+/// wait for head turns (a confirmed jump after a tracker loss) and the tracker glides it in at once.
+cam::Result<void> write_offset_drift(const std::string& path, std::uint32_t pid, const Pose& o, bool snap = false);
 /// write_offset as writer `me` (tests pass a fake writer pid).
 cam::Result<void> write_offset_as(const std::string& path, std::uint32_t pid, std::uint32_t me, const Pose& o);
 

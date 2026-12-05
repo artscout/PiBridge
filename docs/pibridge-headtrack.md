@@ -263,3 +263,70 @@ models x10 do not change it. Done the same night (output layer, `slam.cpp` / `he
 - re-zeros back off 1, 2, 4, 8, 16 s while the headset stays still (`StillParams::backoff_max` 4; each restart repeated
   the 90 s init transient). To verify live: two minutes on the desk mid-session, the room's yaw must be where it was
   when the headset is worn again.
+
+### The still state on a worn head (2026-12-05)
+
+Live: standing still was fine, but a small head turn or lean made the picture ride along. Two holds did it, both
+keyed on the gyro alone: the exact freeze (2026-11-22) held the orientation constant until the gyro passed 1.15 deg/s,
+ignoring the live orientation (meant against the desk drift, -25 deg in 6 min), and the still hold kept the position
+until the IMU's 0.5-s standard deviations rose. Two changes in `libpibridge-cam/src/headpose.cpp`:
+
+- while frozen, the output orientation is the one at the freeze turned by the bias-corrected gyro since (`Predictor::
+  gyro_delta`): a desk's quiet gyro keeps it constant as before, a worn head's small turns show;
+- the tracker's own motion vetoes the still state (`HeadParams::still_trk_speed` 1.5 cm/s, `still_trk_rate` 0.5 deg/s
+  over `still_window_ns`; `PIMAX_SLAM_STILL_TRK`, 0 = off): the cameras say whether the head moved, and a drift (3 mm/s,
+  0.1-0.2 deg/s on the desk) stays far under.
+
+On the Beat Saber IMU log of 2026-11-21 02:15 the worn head met the freeze's entry (max rate < 0.006 rad/s) in 0 % of
+0.1-s windows and its hold band in 1 % (one 3.9-s stretch); the still entry (std < 0.0035 rad/s) in 0.9 %. Live test
+pending.
+
+### Drift correction from the room map (2026-12-05)
+
+Design and offline validation: `docs/research/head-yaw-correction.md` (Basalt's yaw drifts 0.6-1.7 deg/min with either
+sign, tilt is stable; the room map is the one cross-session reference PiBridge has). Live that day (session 04:52) the
+`auto --confirm 12` rewrite (72 mm / 0.97 deg) was glided in by `World::step` about the world origin, 1-3x faster
+while the head turned at 44 deg/s, and the user saw the picture ride along with the head; a Basalt drift later moved the
+world to the right over 8 minutes with nothing to correct it. Two pieces replace that, both behind the existing
+`drift 1` offset file:
+
+- **The applier** (`tools/headtrack/src/world.{h,cpp}`, `drift_step`): a `drift 1` offset is no longer glided. Its
+  yaw is applied as a rotation about the **current head position** (the head does not move; the recenter composed
+  after it is rigid) at a rate of 0.05 x the head's own yaw rate, only while that exceeds 5 deg/s, capped at
+  1.5 deg/s, with a deadband of 0.75 deg (the relocaliser's own sigma); its horizontal translation at 0.10 x the head's
+  horizontal speed above 0.10 m/s, capped at 5 cm/s, deadband 5 cm; nothing while `HeadTracker::is_still()` or
+  `is_frozen()` (the gyro hold and the applier never act together) or while the output is 3DoF. A rotation gain of
+  1 +- 0.05 is four times inside the 20 % detection threshold of Steinicke et al. 2010 (redirected walking). The
+  vertical keeps the earlier behaviour (a drift offset's y glides at 5 cm/s; the estimator writes y = 0). The first
+  offset of a session, a new room offset (recognised or set up) and the recenter are placed / glided as before; a
+  `snap 1` fifth line (a confirmed jump) is glided in at once like a room offset. The headtrack log has one
+  `floor/anchor: drift step` line per second while a step is taken (remaining yaw and head error, applied this
+  correction and this session, the head's rates, `STILL` if ever) and one when the correction is within its deadbands.
+  `PIBRIDGE_DRIFT_GLIDE=old` restores the previous glide (`hidden` the 2026-11-20 variant) for drift offsets. The inputs
+  come through `Daemon::to_world` (`HeadMotion`: |angular velocity|, its vertical component, the horizontal speed, the
+  still/frozen flag taken under `ht_mu_`). Tests: `pibridge_headtrack` (`drift_*`, `world_applies_a_drift_offset_*`:
+  a head turning at 30 deg/s gets 0.0015 deg of world yaw per 1 ms tick = gain x its own step, the head's world
+  position unchanged to 1e-9, nothing at rest, under 5 deg/s, still, or within the deadbands; the cap at 100 deg/s).
+- **The estimator** (`pibridge-roommap auto --track`, and the gated `--confirm`; `tools/roommap/src/drift_estimator.h`,
+  `track_room` in `roommap_setup.cpp`): pooled 4-s fits every 5 s with quality gates, a 5-fit median with a 3-of-5
+  agreement test, a drift-rate plausibility limit (0.5 deg + 3 deg/min, +5 deg for 60 s after a loss and the start),
+  five implausible consensuses in a row = a confirmed jump written with `snap 1`; a write only when the filtered target
+  moved by over 0.1 deg or 5 mm from the last written one. `docs/pibridge-roommap.md` has the flags and the gates.
+
+The app still passes `auto --confirm 12`: the confirm now observes for up to 45 s after the 12 s and writes one gated,
+agreed correction (or none); `--track` must be added to the app's roommap command for the continuous estimator.
+
+**The first live test** (section F of the design), two sessions, nothing of it done yet:
+
+1. Dry run, Pimax driving: `PIBRIDGE_HEAD_SHADOW=1` with a take (`PIBRIDGE_HEAD_SHADOW_TAKE=/mnt/g/Devel/pibridge-rec
+   PIBRIDGE_HEAD_SHADOW_TAKE_ZLIB=1`) and `pibridge-roommap --backend steamvr auto --track --dry-run` (started by hand
+   after the session is up, or the app's roommap command edited): 20 min of Beat Saber. roommap.log then has every fit
+   with its window times and the estimator's decisions; `head_yawcorr_reloc.py` against the shadow log gives the
+   relocaliser's noise over a full session, the CPU cost of the observer is in the session's `*-sys.csv`.
+2. Basalt driving, correction on: `pibridge-roommap --backend steamvr auto --track` (gain 0.05, deadbands 0.75 deg /
+   5 cm, cap 1.5 deg/s are the defaults; `PIBRIDGE_DRIFT_GLIDE` unset), headtrack's stdout through `tee`. Checks: the
+   user sees no slide at rest and none while turning (ask before telling what to look for); two minutes with the
+   headset on the desk mid-session, the yaw where it was when worn again and no fit accepted with a still window; the
+   `drift` residual of the fit lines stays within +-1 deg over the session; `pibridge-roomsetup`'s boundary is where it
+   was at the end. Failure modes to look for in the logs: any `drift step` line with `STILL`, any accepted fit with a
+   still window, the count of confirmed jumps in the summary line.

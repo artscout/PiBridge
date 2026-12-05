@@ -47,6 +47,8 @@ struct ImuIn {
     bool up_ok = false;
     double still_s = 0.0;
     cam::geom::Pose world_from_head;
+    /// The hint's gyro calibration rotation (raw IMU axes -> aim frame), when the writer tells it (hint +148).
+    std::optional<cam::geom::Mat3> aim_from_raw;
 };
 
 struct ImuTrackCfg {

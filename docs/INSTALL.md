@@ -28,12 +28,12 @@ tested on Ubuntu 26.04. Skip sections 1 and 2 then; the rest of this guide still
 
 | Package | What |
 |---|---|
-| `pibridge_2.0.3_amd64.deb` | the app and every `pibridge-*` tool, the user services, the udev rule, the sound rule, the video record layer, the quad views layer, PiBridge World (one executable, no Godot needed), the EDID scripts, the patches for CustomHeadsetOpenVR and NVIDIA, the winbridge sources |
-| `pibridge-monado_2.0.3_amd64.deb` | PiBridge's Monado fork, the Monado backend's OpenXR runtime (optional; the SteamVR backend does not need it) |
+| `pibridge_2.1.1_amd64.deb` | the app and every `pibridge-*` tool, the user services, the udev rule, the sound rule, the video record layer, the quad views layer, PiBridge World (one executable, no Godot needed), the EDID scripts, the patches for CustomHeadsetOpenVR and NVIDIA, the winbridge sources |
+| `pibridge-monado_2.1.1_amd64.deb` | PiBridge's Monado fork, the Monado backend's OpenXR runtime (optional; the SteamVR backend does not need it) |
 
 Install both with apt, from the folder that holds them (apt pulls Qt 6, OpenCV, ffmpeg and the rest):
 ```
-sudo apt install ./pibridge_2.0.3_amd64.deb ./pibridge-monado_2.0.3_amd64.deb
+sudo apt install ./pibridge_2.1.1_amd64.deb ./pibridge-monado_2.1.1_amd64.deb
 ```
 
 What the packages set up on their own, so you do not:

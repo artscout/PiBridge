@@ -173,7 +173,7 @@ std::vector<Found> solve_frame(const LedFrame& f, std::span<const Cam> cams, con
     for (const Found& p : pre) {
         claim(used, p.joint);
     }
-    const auto accept = [&](const JointSolve& j) { return j.total() >= 5 && j.rms_px <= prm.tol_px; };
+    const auto accept = [&](const JointSolve& j) { return j.total() >= prm.min_total && j.rms_px <= prm.tol_px; };
     std::vector<Found> out;
     if (prior != nullptr) {
         for (const Prior& pr : *prior) {

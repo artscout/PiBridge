@@ -34,7 +34,8 @@
 // | +108 | f32[3] | mean specific force in the aim frame since the previous entry (m/s^2, accelerometer) |
 // | +120 | f32[3] | world_from_head position (the head pose at t_ns) |
 // | +132 | f32[4] | world_from_head orientation x, y, z, w |
-// | +148 | u32, u64 | reserved (0) |
+// | +148 | f32[3] | aim_from_raw: the gyro calibration's rotation (raw IMU axes -> aim frame) as a quaternion x, y, z with
+// |      |        | w >= 0 implied (PiBridge 2026-12-05; all zero = unknown, the reader falls back to the built-in calibration) |
 //
 // The IMU fields (+64..+148) are written whenever the gyro streams, also when the fuser has no pose (state 0).
 //
@@ -81,6 +82,8 @@ struct Entry {
     std::array<float, 3> f_aim{};
     std::array<float, 3> head_pos{};
     std::array<float, 4> head_quat{0.0f, 0.0f, 0.0f, 1.0f};
+    /// The gyro calibration's rotation raw -> aim as a quaternion (x, y, z; w >= 0 implied); zero = unknown.
+    std::array<float, 3> aim_from_raw{};
 };
 
 inline std::string default_path() {
@@ -127,6 +130,9 @@ inline void put_entry(std::uint8_t* p, const Entry& e) {
     for (std::size_t i = 0; i < 4; i++) {
         put(p, 132 + 4 * i, e.head_quat[i]);
     }
+    for (std::size_t i = 0; i < 3; i++) {
+        put(p, 148 + 4 * i, e.aim_from_raw[i]);
+    }
 }
 inline Entry get_entry(const std::uint8_t* p) {
     Entry e;
@@ -153,6 +159,9 @@ inline Entry get_entry(const std::uint8_t* p) {
     }
     for (std::size_t i = 0; i < 4; i++) {
         e.head_quat[i] = get<float>(p, 132 + 4 * i);
+    }
+    for (std::size_t i = 0; i < 3; i++) {
+        e.aim_from_raw[i] = get<float>(p, 148 + 4 * i);
     }
     return e;
 }

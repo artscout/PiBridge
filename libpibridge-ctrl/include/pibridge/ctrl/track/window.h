@@ -62,10 +62,14 @@ struct WindowCfg {
     double vis_w = 10.0;
     double huber = 3.0;
     double huber_fast = 2.0;
-    /// Bias prior weights (1/sigma) while there is no marginal prior. Pimax: 5e4 on both; PiBridge: the accelerometer
-    /// bias is left free enough to absorb the hint's accelerometer scale / bias error (WT_BA_W, WT_BG_W to try).
+    /// Bias prior weights (1/sigma) while there is no marginal prior: Pimax's 5e4 on both (WT_BA_W, WT_BG_W). The
+    /// accelerometer's was 10 from 2026-11-20 to 2026-12-05, to let the bias absorb the ~1 m/s^2 the hint's
+    /// accelerometer seemed to carry; that offset was the lever arm (wintrack: lever_arm) and the IMU axes 1.7-4.7
+    /// deg off ImuToDevice (imu_axes_json). With those modelled the free bias only ran away (to 5-14 m/s^2 within a
+    /// few frames of a bad relock, win1: the window then never fit better than 3 px); pinned, |ba| stays under
+    /// 0.5 m/s^2 (p99 0.4-0.8) and the fits are the best measured (update rms p50 2.1 / p90 3.6 px vs 2.3 / 4.7).
     double bias_prior_w_g = 5e4;
-    double bias_prior_w_a = 10.0;
+    double bias_prior_w_a = 5e4;
     /// Keep-static (m, rad) and zero-velocity (m/s; strict) sigmas.
     double static_p = 0.002;
     double static_r = 2.618e-3;
@@ -76,6 +80,14 @@ struct WindowCfg {
     double init_r = 0.02;
     double init_v = 0.3;
     std::size_t iterations = 5;
+    /// Pimax: with fewer than `hold_oldest_below` matched LEDs in the new frame and more than `hold_oldest_frames`
+    /// frames in the window, the oldest frame's pose is held constant through the solve (its velocity and biases
+    /// stay free): a 2-3 LED frame leaves the window's depth / scale unobservable and the whole window slid along it
+    /// (PiBridge 2026-12-05: "the velocity ran to 5-40 m/s after 2-3 LED updates"). Pimax's observable-subspace
+    /// variant for the 4+ LEDs / <= 3 per camera case is not done. WT_HOLD_OLDEST=0 off.
+    bool hold_oldest_few = false; // measured worse on win1-4 (far resets 4 -> 13 on win2); kept as an option
+    std::size_t hold_oldest_below = 4;
+    std::size_t hold_oldest_frames = 5;
 };
 
 class Window {
@@ -137,6 +149,7 @@ private:
     WinState init_;              // the acquisition's state: the first frame's prior until a marginal prior exists
     double init_scale_ = 1.0;    // see reset()
     bool fast_ = false;
+    bool hold0_ = false;         // this push: the oldest frame's pose is held (cfg.hold_oldest_few)
 
     void marginalize();
     friend struct WindowAccess;

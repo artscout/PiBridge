@@ -393,3 +393,159 @@ synthetic IMU (`--fuse`).
     the next frame: 22.6 / 43.9, 15.9 / 33.6, 41.3 / 35.7, 1.0 / 4.4 against 22.7 / 47.7, 16.2 / 33.6, 42.5 / 34.7,
     1.0 / 4.4 with 4, wrong relocks the same. On.
   - *Not done:* P2P / P1P fits with the gravity tilt for 1-2 LEDs in a cold search, the accel-bias gate by |w|.
+
+- **The IMU model and the blob labels (2026-12-05; `wintrack`, `window`, the hint):** measured on the live dumps
+  win1-4 against Pimax (`relock_quality.py`, lost = Pimax-tracked frames without our fix, summed over the 8 hands):
+  | variant | lost s | frames > 15 cm s | wrong relocks | p90 error cm (hands of win1-3) |
+  |---|---|---|---|---|
+  | before (the 2026-11-22 tracker) | 198.4 | 36.6 | 29 of 408 | 3.6-5.3 |
+  | lever arm alone | 221.5 | 43.9 | 29 of 412 | 3.8-5.5 |
+  | lever arm + ImuToDevice axes | 210.9 | 45.2 | 30 of 400 | |
+  | + Pimax's bias prior 5e4 | 236.2 | 52.5 | 32 of 407 | |
+  | + the -5.4 ms IMU shift (no labels) | 222.5 | 33.2 | 33 of 380 | 2.4-3.7 |
+  | **all of it + blob labels + 4-LED warm relocks (the new default)** | **161.7** | 37.5 | 33 of 363 | **2.4-3.8** |
+  | the same with the oldest-pose hold | 192.3 | 40.3 | 37 of 406 | |
+  The parts, each measured with the others on and off (WT_LEVER, WT_AXES, WT_BA_W, WT_IMU_SHIFT_MS, WT_LABELS,
+  WT_WARM_MIN, WT_HOLD_OLDEST):
+  - *Lever arm* (`lever_arm`): the window's position state is the controller's IMU point, as Pimax's; the LED model is
+    shifted by `ImuToDevice`'s translation (3.5 / 4.7 cm) inside the tracker and the fixes move back on the way out.
+    Pimax's logged position is that point (relock_quality adds +t to our origin: p50 1.4 cm; 0 gives 3.8, -t 7.1).
+    It halves the window's accelerometer bias (|ba| p50 0.8 / 1.4 -> 0.4 / 0.5 m/s^2: the swing's w^2 r and alpha r
+    terms were living in the bias) and makes the fits better (update rms p50 2.3 -> 2.1 px, p90 4.7 -> 3.5) but alone
+    loses more: with the bias free (weight 10) a bad relock drives it to 5-14 m/s^2 within frames and the window never
+    recovers (win1 hand 1: rms 3-4 px for seconds, then far resets). The negated lever arm: 95 s lost on win2 hand 1.
+  - *IMU axes from ImuToDevice* (`imu_axes_json`): the built-in gyro calibration's rotation plus rot_x(-52 deg) sits
+    4.65 deg (left) / 1.7 deg (right) off the model's `ImuToDevice`, i.e. 9.8 sin(4.65 deg) = 0.8 m/s^2 of gravity in
+    the left hand's "bias" (the measured |ba| of hand 0 was 0.79). The hint now carries the calibration's rotation
+    (+148, a quaternion's x y z) and the dump its 3 numbers; the tracker maps aim -> raw -> model. Alone neutral
+    (203 vs 198 s); in the full stack win1 hand 1 60.3 -> 41.1 s.
+  - *Pimax's bias prior* (`bias_prior_w_a` 5e4, was 10): valid once the two above are modelled; |ba| p99 0.4-0.8.
+  - *The -5.4 ms controller IMU shift* (`imu_shift_ms`): Pimax's value; 0 measured best in November with the model
+    origin as the state. With the lever arm the rotation terms need the timing: p90 error 2.8-5.3 -> 2.4-3.8 cm on
+    every hand; without the lever arm the shift changes nothing (3.7 / 5.4). -3 and -8 ms about the same.
+  - *Blob labels* (`labels`, Constellation item 1): blobs tracked frame to frame per camera (nearest to their last
+    place plus displacement, 50 px), carrying the (controller, LED) label of the last fit they were an inlier of for
+    60 frames; 3+ labelled blobs of one camera give P3P hypotheses (kind 4) gated at 0.6 m / 60 deg from the
+    prediction. Picked on win1 4558 times of 44k updates; none of the wrong relocks came from a label hypothesis.
+  - *4-LED warm relocks* (`warm_min_leds` 4, Constellation item 2): the warm search's `solve_frame` accepts 4-LED fits
+    (`Params::min_total`), taken when the fit leaves <= 25 % of the blobs in its LED box unexplained and sits within
+    the position gate; the tentative gate checks the next frame. Rare (1-3 per dump, 7-12 refused).
+  - *Oldest pose held on few-LED frames* (`hold_oldest_few`, Pimax's rule): measured worse (win2 hand 1 30 -> 63 s,
+    far resets 13); off.
+  - *The matcher's relock over the whole lost budget* (`relock_frames` 30, was 6; Constellation item 3): with the
+    box rule, the tentative gate and the labels guarding it, lost 161.7 -> 155.7 s on win1-4 (-2.6 / -1.1 / -2.3 /
+    0 per dump), wrong relocks 33 -> 34, frames over 15 cm 37.5 -> 36.7 s. On.
+  - *The search on every lost frame* (`search_every`, the cheap half of Constellation item 4): worse on every count
+    (lost 196.7 s, frames over 15 cm 61.8 s, wrong relocks 46): more searches are more wrong relocks, the search's
+    acceptance is the limit, not its rate. Off; the asynchronous search of item 4 is not worth building before the
+    acquisition itself finds the controller it is looking at (above).
+  - **What is left** (c2pinshift win1 hand 1, 41 s): slow or still hands with 2-3 LEDs that reach the budget and then a
+    cold search that finds nothing for seconds while 14 blobs are in view: the quad acquisition's hypotheses are all
+    rejected before scoring (of 1742 right-hand searches 313 had a candidate; a 45 deg tilt gate changed nothing, so
+    it is the fourth-blob and gyro-rotation gates or the hash lookup). Next: feed the search the true Pimax pose on
+    such a frame and see which gate refuses it.
+  - *The search against Pimax's pose (2026-12-05, later; `CT_QUAD_TRUTH`):* `acquire_quads` takes a truth file
+    (`CT_QUAD_TRUTH=FILE`, lines `frame_ns,hand,x,y,z,qx,qy,qz,qw` of `body_from_model` of the IMU-shifted model;
+    the search path names the frame with `acq_truth_frame`) and prints per search and camera a `truth` line: the
+    truth's LEDs on blobs (within `CT_QUAD_TRUTH_PX` 12 px, with their facing angles), the true blob quads and
+    whether the lookup names their LEDs, every P3P pose within 10 cm / 20 deg of the truth and the gate that refused
+    it, the truth's tilt and turn against the priors, and with `CT_QUAD_TOPK` each polished candidate. The truth
+    comes from the shadow CSV (Pimax logs the aim frame: the model frame is aim * rot_x(+52 deg); the IMU point as
+    the position); against our 7+ LED fixes it agrees to 1.4 / 1.7 cm and 3.4 / 4.8 deg p50 (hand 0 / 1 of win1),
+    so disagreements beyond that are real.
+    - *The win1 hand 1 episode (frames 798-983, 170 frames "warm found 0"):* not a gate. The two controllers hang
+      12 cm apart and the right one's LEDs project 1-10 px from the blobs the left hand's 14-LED fit (rms 0.33 px,
+      correct) owns: the blobs are shared or merged, the right hand has 0-1 blobs of its own in cameras 0 and 1
+      (`free 2.8` of 11 in camera 0; the 4 blobs at (119-133, 390-422) are not it), and the search returns before
+      the lookup on most frames (fewer than 4 free blobs). The same on 881-981. Nothing in the search can find a
+      controller whose blobs another fit has claimed; only sharing blobs between the two fits (or Pimax's way) can.
+    - *Where a true pose was refused (whole of win1, 323 searches with a P3P pose near the truth):* (1) the gyro
+      `rot` gate on hand 1 frames 251-376 (5.0 s): the prior was 117-123 deg off because the cold acquisition at
+      frame 222 (11 LEDs) was turned about the ring; the 251-376 searches had the true pose 41 times, all refused by
+      `rot`, and the warm relock at 377 (9 LEDs, 2 cameras, rms 1.8) was turned again (136 deg, 17 cm) because the
+      warm acceptance demands agreement with the poisoned prior. (2) The cold search's own choice: on hand 0 frames
+      107-246 (5.6 s) the candidate with the most matches sat 1-2 cm from the truth turned 80-178 deg (the ring's
+      near-symmetry: with 5-6 blobs in one camera the turned assignment matches the same blobs; polished rms
+      0.95-1.4 px against 0.2-0.6 for the true one), and the 3-frame confirmation then fails on candidates that
+      turn differently each frame. (3) The `tilt` gate with the truth's tilt 24-39 deg against the 20 deg gate on a
+      few 0.5 s stretches of hand 1 (the accelerometer's up during motion), and 86-133 deg twice (a wrong learnt
+      up). (4) `face` refuses many near poses, but these are hits whose quad has a far-side LED: LEDs beyond the
+      80 deg cone that land on an unclaimed blob are spread flat over 80-150 deg (coincidences), the cone is right.
+      The hash lookup is not the problem: of the quads of 4 free, truly labelled blobs the lookup named the right
+      LEDs for 75 of 77 (hand 1, camera 0), 78 of 89 (camera 1), 147 of 160 and 219 of 229 (hand 0).
+    - *Top-K candidates (`CT_QUAD_TOPK`, 4; 1 = the single best):* the K best hypotheses distinct in rotation are
+      polished and the one with the most matches within tol_px / 2 plus the other cameras' matches wins (then the
+      matches, then the rms); `CT_QUAD_TOPK_SLACK` (1) limits the alternatives to within that many matches of the
+      best. Where a true and a turned candidate were both polished the true one won 33 of 34. Measured on win1-4
+      (lost s / wrong relocks / frames over 15 cm s): the single best 155.7 / 34 / 36.7; top-4 152.2 / 37 / 37.9,
+      the whole difference on win1 (hand 1 lost 38.3 -> 34.3: the 251-376 stretch becomes 261-294, hand 0 13.9 ->
+      14.4; the three more "wrong" relocks: an 11-LED two-camera fit at rms 0.28 px at frame 152 that Pimax, 5 s into
+      the session, contradicts by 20 cm (Pimax's left pose sits 400-500 px from every blob at frames 291-293: it
+      was coasting), a relock at frame 294 whose track is identical to the single best's and is listed only by the
+      gap rule, and a 3-LED matcher relock at 896 downstream). Letting the alternatives in only when the best
+      itself passes polish (`CT_QUAD_TOPK_SWAP`, on) gives the same numbers: the three come from a different choice,
+      not from a new acceptance. By the rule (less lost time and no more wrong relocks) top-K stays **off**
+      (`CT_QUAD_TOPK` 1); the code and the truth check stay for the next round. What the truth check says the
+      acquisition needs: blobs shared between the two fits (the episode), and a way out of a poisoned gyro prior
+      (a strong fit refused as "turned" for seconds should drop the prior rather than wait out `warm_s`).
+- **Live session 2026-12-05 04:52 (12.5 min Beat Saber, our tracking, no Pimax; `win6.dump`, fuser logs
+  `fuse-20261205-{left,right}.csv`):** replay lost 6.9 s / 3.2 s; the long losses were both hands out of view for 2 s
+  (blobs 3-7 in the frame) and a hand at the frame edge with 2 LEDs. The prediction miss of the published pose, measured
+  without any truth (`pred_miss.py`: the P rows written before a fix, interpolated at the fix's time, against the fix):
+  p50 11 mm, along the motion -0.4..-1 ms (no systematic lag) in steady swings, -8 mm at over 2.5 m/s on the right
+  hand, and -9..-10 mm p50 / -27 mm p10 at swing reversals (the shown pose has not turned yet). An emulation on the
+  same logs (`reversal_carry.py`) says what the carry can do over a 40 ms frame: fix-to-fix velocity alone -41 / -48 mm
+  at reversals, with the raw accelerometer integrated -25 / -28, with the velocity at the fix known exactly (central
+  difference, hindsight) -5 / -3 mm: the IMU carry is right, the reversal miss is the velocity the fuser starts from
+  and the 15 ms spreading of the fix's step (`smooth_s`), which at a reversal spreads a real 1-3 cm step. Change:
+  `smooth_fast_mps` 2.0 (`PIBRIDGE_CTRL_SMOOTH_FAST_MPS`): the smoothing time constant shrinks with the tracker's speed
+  to zero at 2 m/s; the still constant (150 ms) is untouched. Live test pending (the fuser replay cannot measure it:
+  the log has no fix velocities, so the replay runs without the tracker's velocity).
+- **A gyro prior that strong fits contradict (2026-12-05, after the truth check above):** `prior_override_frames`
+  (WT_PRIOR_OVERRIDE, off) accepts a warm search fit of 9+ LEDs, two cameras and rms under 1 px that the gyro-carried
+  orientation refuses as turned when three consecutive searches agree with each other, and `prior_override_after`
+  (25) drops the search's rotation prior after a second of empty warm searches so such fits reach the warm branch at
+  all. Measured on win1: one override (frame 484), hand 1 lost 38.3 -> 44.4 s, wrong relocks 16 -> 14, the 251-376
+  stretch unchanged (its true poses die in the quad search before the prior is dropped, or the search finds no
+  candidate without it). Off; the code stays for an A/B. The two findings left for the acquisition: blob sharing
+  between two fits when the hands hang close (the long win1 episode), and the cold search's choice between the true
+  and the ring-turned candidate (`CT_QUAD_TOPK`, measured -3.5 s with 3 disputed wrong relocks, off).
+- **Close hands, and the lost controller's orientation (2026-12-05, later; truth from the Pimax shadow logs of win1-4,
+  `/mnt/g/Devel/pibridge-rec/tools-20261205/ctrl_*.py` with `truth_win1-4.csv`):** of 225 s Pimax-tracked time we had
+  no fix for over the 8 hands, 28 s fall where the hands' true positions are within 25 cm. Those episodes, one by one:
+  - *win1 hand 1 frames 880-924 (1.8 s):* the right controller hangs 12 cm from the left, seen nearly edge-on at the
+    image edge: its facing LEDs land 1-5 px apart and merge into two blobs per camera. The left hand's 10-13 LED fit
+    claims the right blobs (`WT_RESID_DEBUG=lo-hi` prints the fit's residual per matched LED: 0.1-0.9 px, all its
+    own), so this is not blob sharing between the fits: there is nothing to acquire from until the hand turns. Pimax
+    kept a pose there; whether optical or held is not knowable from the log. The display holds a lost hand's position
+    and carries the gyro, which is right for a hanging hand.
+  - *win1 hand 1 251-376:* the poisoned prior of the turned acquisition at 222 (above; the twin is 61-175 deg off
+    too, so the turn is not the twin's symmetry).
+  - *win1 22940-23147 (8.3 s):* both hands within 10 cm of a camera: the near gate (60 px under 5 cm, 10 px under
+    10 cm) lets the left hand's window hold a fit of 4-5 LEDs at rms 10-23 px, 6-16 cm off, for 8 s, while the
+    right hand is lost. Pimax's right-hand pose stood still while its gyro turned 33 deg: Pimax had lost it too.
+  - *win4 10122-10173 (2.8 s, both hands; also 9952-9997 and win2 19391-19428):* both hands at the image edge in one
+    camera, 10 blobs, the true quad found by the lookup on every search and every P3P pose near the truth refused by
+    `rot`: the gyro-carried prior was 58-116 deg off the truth while the gyro's own rotation matched the truth's.
+    **Cause:** the IMU buffer keeps 3 s of samples, the warm phase lasted 10 s, and the prior was the window's
+    prediction from its last frame over the buffered steps: a controller lost for longer than 3 s was searched for
+    with an orientation missing its rotation before then (on win1 hand 1 from 22940 the prior's error grows from 3 to
+    121 deg from the third second of the loss). **Fix:** `lost_pred` carries the lost hand's orientation frame by
+    frame by the gyro (`carry_r`, WT_CARRY_R=0 off), seeded from the window's prediction while that still covers the
+    loss; the win4 prior's error became a constant 26 deg (the last fit's own, a 4-LED fit at rms 42 px by the near
+    gate). The fits then found (4-5 LEDs, rms 0.03-0.12 px) were refused as "far from the prediction": the IMU-only
+    position after 6 s is 37-66 m off. Measured on win1-4 (lost s over 8 hands / relocks landing over 15 cm off):
+    base 225.4 / 21; carry 228.0 / 21 (win1 hand 1 +5.1 s: the poisoned prior of frame 222 now held exactly for the
+    whole 10 s, where the 3 s truncation had randomised it and let a turned 9-LED relock through at 377 that the
+    window then healed); carry + the position gate waived after 2 s for 5+ LED own-model fits within reach of the
+    head (`warm_pos_free_s`, WT_WARM_POS_FREE) 223.2 / 22; carry + prior override (3 frames after 25 empty
+    searches, 7 or 9 LEDs) 231.0 / 20 and 227.0 / 20; **carry + `warm_s` 5 s: 222.4 / 21**, the same with the
+    position waiver 222.3 / 21; `warm_s` 5 s without the carry 224.2 / 20. The two relocks the chosen variant adds
+    to the "wrong" count (win3 hand 1 frames 10983 and 13125) are 10-13 LED two-camera fits at rms 0.8-1.0 px that
+    Pimax, coasting after 4 s lost, contradicted by 40-58 cm for a second and then agreed with to 5 cm; the two it
+    removes (win1 376 and 981) were turned relocks of 7-9 LEDs. Default now **`carry_r` on, `warm_s` 5 s**
+    (`warm_pos_free_s` 0, prior override off). The replays are deterministic; BENCH_STOP_FRAME=N ends a replay after
+    N frames for such debug runs. What is left of the close-hands time is physics (merged blobs, the near-camera
+    gate) and the turned acquisition's prior; the near gate's garbage fits (rms 10-23 px held for 8 s) are the next
+    thing worth a rule.
+

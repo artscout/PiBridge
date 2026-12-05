@@ -2,6 +2,7 @@
 // Ported from omarchyvr pimax-hands/src/fuse.rs (MIT OR Apache-2.0).
 #include "pibridge/ctrl/fuse.h"
 #include "pibridge/ctrl/hint.h"
+#include "pibridge/cam/geom.h"
 #include "pibridge/ctrl/parity.h"
 
 #include <limits>
@@ -668,6 +669,7 @@ Config Config::pibridge() {
     // 1.7 mm either way); 15 keeps half the lag. PIBRIDGE_CTRL_SMOOTH_MS.
     c.smooth_s = 0.015;
     c.smooth_still_s = 0.15;
+    c.smooth_fast_mps = 2.0;
     return c;
 }
 
@@ -755,6 +757,9 @@ Config Config::from_env() {
     }
     if (const auto v = num("PIBRIDGE_CTRL_SMOOTH_MS"); v && *v >= 0.0) {
         c.smooth_s = *v * 1e-3;
+    }
+    if (const auto v = num("PIBRIDGE_CTRL_SMOOTH_FAST_MPS"); v && *v >= 0.0) {
+        c.smooth_fast_mps = *v;
     }
     if (const auto v = num("PIBRIDGE_CTRL_SMOOTH_STILL_MS"); v && *v >= 0.0) {
         c.smooth_still_s = *v * 1e-3;
@@ -1654,8 +1659,12 @@ std::pair<State, P> Fuser::predict(std::uint64_t t, const P& head) {
                     still_smooth_ = true;
                 }
             }
-            const double tau = still_smooth_ && cfg.smooth_still_s > cfg.smooth_s ? cfg.smooth_still_s : cfg.smooth_s;
-            const double k = std::exp(-since / tau);
+            double tau = still_smooth_ && cfg.smooth_still_s > cfg.smooth_s ? cfg.smooth_still_s : cfg.smooth_s;
+            if (!still_smooth_ && cfg.smooth_fast_mps > 0.0) {
+                // a moving hand: the step is the swing, not jitter; smooth less, none from smooth_fast_mps
+                tau *= std::max(0.0, 1.0 - norm(ext_vel_->second) / cfg.smooth_fast_mps);
+            }
+            const double k = tau > 1e-4 ? std::exp(-since / tau) : 0.0;
             p = add(p, scale(sm.dp, k));
             q = qnorm(qmul(qexp(scale(sm.dq, k)), q));
         }
@@ -1843,6 +1852,15 @@ void Fuser::write_hint(std::uint64_t t, const P& head, State s, const P& /*shown
     e.fix_ns = last_ ? last_->t : 0;
     e.state = static_cast<std::uint32_t>(s);
     const auto c = active_calib();
+    if (c) {
+        // the calibration's axes for the trackers: they map the aim frame back to the raw IMU axes and on to the
+        // model with the controller's ImuToDevice (wintrack dfa)
+        std::array<double, 4> q = cam::geom::quat_from_mat(c->axis_rotation());
+        if (q[3] < 0.0) {
+            q = {-q[0], -q[1], -q[2], -q[3]};
+        }
+        e.aim_from_raw = {static_cast<float>(q[0]), static_cast<float>(q[1]), static_cast<float>(q[2])};
+    }
     if (const auto im = imu_state(t)) {
         for (std::size_t i = 0; i < 4; i++) {
             e.qg[i] = static_cast<float>(im->q[i]);

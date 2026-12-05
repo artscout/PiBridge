@@ -4,6 +4,7 @@
 
 #include "pibridge/cam/rustfmt.h"
 #include "pibridge/ctrl/track/p3p.h"
+#include "pibridge/ctrl/track/quads.h"
 #include "pibridge/ctrl/track/trackutil.h"
 
 #include <algorithm>
@@ -225,8 +226,149 @@ WinTracker::WinTracker(WinTrackCfg c, TrackCfg fallback) : cfg(c), fallback_(fal
             cfg.warm_rot_deg_per_s = 0.0;
         }
     }
+    if (const char* e = std::getenv("WT_LEVER")) {
+        cfg.lever_arm = std::string_view(e) != "0";
+        cfg.lever_sign = std::string_view(e) == "-1" ? -1.0 : 1.0;
+    }
+    if (const char* e = std::getenv("WT_AXES")) {
+        cfg.imu_axes_json = std::string_view(e) != "0";
+    }
+    if (const char* e = std::getenv("WT_HOLD_OLDEST")) {
+        cfg.window.hold_oldest_few = std::string_view(e) != "0";
+    }
+    if (const char* e = std::getenv("WT_BA_W")) {
+        cfg.window.bias_prior_w_a = std::atof(e);
+    }
+    if (const char* e = std::getenv("WT_BG_W")) {
+        cfg.window.bias_prior_w_g = std::atof(e);
+    }
+    if (const char* e = std::getenv("WT_IMU_SHIFT_MS")) {
+        cfg.imu_shift_ms = std::atof(e);
+    }
+    if (const char* e = std::getenv("WT_ACQ_TILT")) {
+        cfg.acq_tilt_deg = std::atof(e);
+    }
+    if (const char* e = std::getenv("WT_SEARCH_EVERY")) {
+        cfg.search_every = std::string_view(e) != "0";
+    }
+    if (const char* e = std::getenv("WT_PRIOR_OVERRIDE_LEDS")) {
+        cfg.prior_override_leds = static_cast<std::size_t>(std::atoi(e));
+    }
+    if (const char* e = std::getenv("WT_CARRY_R")) {
+        cfg.carry_r = std::string_view(e) != "0";
+    }
+    if (const char* e = std::getenv("WT_WARM_POS_FREE")) {
+        cfg.warm_pos_free_s = std::atof(e);
+    }
+    if (const char* e = std::getenv("WT_PRIOR_OVERRIDE")) {
+        cfg.prior_override_frames = static_cast<std::uint32_t>(std::atoi(e));
+    }
+    if (const char* e = std::getenv("WT_PRIOR_OVERRIDE_AFTER")) {
+        cfg.prior_override_after = static_cast<std::uint32_t>(std::atoi(e));
+    }
+    if (const char* e = std::getenv("WT_LABELS")) {
+        cfg.labels = std::string_view(e) != "0";
+    }
+    if (const char* e = std::getenv("WT_WARM_MIN")) {
+        cfg.warm_min_leds = static_cast<std::size_t>(std::atoi(e));
+    }
+    if (const char* e = std::getenv("WT_WARM_BOX")) {
+        cfg.warm_box_frac = std::atof(e);
+    }
     for (Hand& h : h_) {
         h.win = Window(cfg.window);
+    }
+}
+
+std::optional<g::Mat3> aim_from_raw_of(const std::array<double, 3>& v) {
+    const double n2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if (n2 <= 0.0 || n2 > 1.0 + 1e-6) {
+        return std::nullopt;
+    }
+    return quat_to_mat({v[0], v[1], v[2], std::sqrt(std::max(0.0, 1.0 - n2))});
+}
+
+g::Mat3 WinTracker::dfa(std::size_t slot, const ImuIn* im) const {
+    if (!cfg.imu_axes_json || !axes_ready_) {
+        return device_from_aim;
+    }
+    const std::optional<g::Mat3>& afr = im != nullptr && im->aim_from_raw ? im->aim_from_raw : aim_from_raw_default[slot];
+    if (!afr) {
+        return device_from_aim;
+    }
+    return g::mat_mul(rjson_[slot], g::transpose(*afr));
+}
+
+const Rig& WinTracker::imu_rig(const Rig& rig) {
+    if (rig_src_ != &rig || !axes_ready_) {
+        for (std::size_t m = 0; m < 2 && m < rig.models.size(); m++) {
+            rjson_[m] = rig.models[m].imu_to_device.r;
+        }
+        axes_ready_ = true;
+    }
+    if (!cfg.lever_arm) {
+        lever_ = {};
+        rig_src_ = &rig;
+        return rig;
+    }
+    if (rig_src_ == &rig && imu_rig_) {
+        return *imu_rig_;
+    }
+    Rig r = rig;
+    for (std::size_t m = 0; m < 2 && m < r.models.size(); m++) {
+        const g::Vec3 L = g::scale(rig.models[m].imu_to_device.t, cfg.lever_sign);
+        lever_[m] = L;
+        for (Led& led : r.models[m].leds) {
+            led.p = g::sub(led.p, L);
+        }
+        if (rig.prm.quads[m]) {
+            QuadParams qp;
+            qp.facing_deg = rig.prm.facing_deg;
+            r.prm.quads[m] = QuadIndex::build(r.models[m], qp);
+        }
+    }
+    imu_rig_ = std::move(r);
+    rig_src_ = &rig;
+    return *imu_rig_;
+}
+
+g::Vec3 WinTracker::omega_dev(std::size_t slot, std::uint64_t t) const {
+    const auto& d = imu_[slot];
+    if (d.size() < 2) {
+        return {0.0, 0.0, 0.0};
+    }
+    std::size_t i = d.size() - 1;
+    while (i > 1 && d[i].t > t) {
+        i--;
+    }
+    const ImuIn& a = d[i - 1];
+    const ImuIn& b = d[i];
+    if (b.t <= a.t) {
+        return {0.0, 0.0, 0.0};
+    }
+    const double dt = static_cast<double>(b.t - a.t) * 1e-9;
+    const g::Mat3 D = dfa(slot, &b);
+    return g::scale(rotvec(g::mat_mul(g::mat_mul(D, g::mat_mul(g::transpose(a.qg), b.qg)), g::transpose(D))), 1.0 / dt);
+}
+
+void WinTracker::to_device(std::size_t slot, Fix& fx, std::uint64_t t) const {
+    const g::Vec3& L = lever_[slot];
+    if (g::norm(L) == 0.0) {
+        return;
+    }
+    // x_body = R x_imu + p, and the model origin sits at x_imu = -L: p_dev = p - R L
+    const g::Mat3 r = fx.found.joint.body_from_model.r;
+    const auto shift = [&](g::Pose& b) { b.t = g::sub(b.t, g::mat_vec(b.r, L)); };
+    shift(fx.found.joint.body_from_model);
+    if (fx.found.alt) {
+        shift(fx.found.alt->body_from_model);
+    }
+    if (fx.published) {
+        shift(*fx.published);
+    }
+    if (fx.velocity) {
+        // the origin moves with the IMU point plus the turn about it: v_dev = v_imu - R (w x L)
+        *fx.velocity = g::sub(*fx.velocity, g::mat_vec(r, g::cross(omega_dev(slot, t), L)));
     }
 }
 
@@ -244,10 +386,13 @@ void WinTracker::imu_push(std::size_t slot, const ImuIn& s) {
         }
     }
     auto& d = imu_[slot];
-    if (!d.empty() && s.t <= d.back().t) {
+    ImuIn in = s;
+    if (cfg.imu_shift_ms != 0.0) {
+        in.t = static_cast<std::uint64_t>(std::max(0.0, static_cast<double>(s.t) + cfg.imu_shift_ms * 1e6));
+    }
+    if (!d.empty() && in.t <= d.back().t) {
         return;
     }
-    ImuIn in = s;
     if (cfg.acc_hold && in.f_aim == g::Vec3{0.0, 0.0, 0.0}) {
         // PiBridge: the hint writes f_aim = 0 when no accelerometer sample came with the IMU sample (live 1-2.5 % of
         // samples; the recordings' logs never do); taken as a measurement it is a free fall (9.8 m/s^2 for a step)
@@ -257,10 +402,10 @@ void WinTracker::imu_push(std::size_t slot, const ImuIn& s) {
     }
     d.push_back(in);
     if (s.world_from_head.t != g::Vec3{0.0, 0.0, 0.0} || s.world_from_head.r != g::IDENTITY) {
-        head_seen_ = s.t;
+        head_seen_ = in.t;
     }
     ImuSample is;
-    is.t = s.t;
+    is.t = in.t;
     is.qg = s.qg;
     is.up_aim = s.up_aim;
     is.up_ok = s.up_ok;
@@ -270,6 +415,29 @@ void WinTracker::imu_push(std::size_t slot, const ImuIn& s) {
     while (!d.empty() && s.t - d.front().t > 3'000'000'000ull) {
         d.pop_front();
     }
+}
+
+WinState WinTracker::lost_pred(std::size_t slot, Hand& hd, std::span<const ImuStep> st, std::uint64_t t) {
+    WinState pred = hd.win.predict(st, t);
+    const std::uint64_t newest = hd.win.newest().t;
+    // carried: the carry is from this loss (after the window's newest frame), recent enough for the IMU buffer to
+    // cover the step from it, and the window's own prediction no longer covers the loss
+    const bool carried = cfg.carry_r && hd.carry_r && hd.carry_t >= newest && hd.carry_t <= t &&
+                         static_cast<double>(sat_sub(t, newest)) * 1e-9 > cfg.carry_after_s &&
+                         static_cast<double>(sat_sub(t, hd.carry_t)) * 1e-9 < 2.5;
+    if (carried) {
+        g::Mat3 r = *hd.carry_r;
+        const g::Vec3 bg = hd.win.newest().bg;
+        for (const ImuStep& k : steps(slot, hd.carry_t, t, nullptr)) {
+            r = g::mat_mul(r, g::rodrigues(g::sub(k.dtheta, g::scale(bg, k.dt))));
+        }
+        pred.r = r;
+    }
+    if (cfg.carry_r) {
+        hd.carry_r = pred.r;
+        hd.carry_t = t;
+    }
+    return pred;
 }
 
 const ImuIn* WinTracker::imu_at(std::size_t slot, std::uint64_t t) const {
@@ -301,8 +469,6 @@ std::vector<ImuStep> WinTracker::steps(std::size_t slot, std::uint64_t t0, std::
     if (d.size() < 2 || t1 <= t0) {
         return out;
     }
-    const g::Mat3& D = device_from_aim;
-    const g::Mat3 Dt = g::transpose(D);
     std::uint64_t covered_to = t0;
     g::Vec3 last_rate{0.0, 0.0, 0.0};
     g::Vec3 last_f{0.0, G, 0.0};
@@ -321,6 +487,8 @@ std::vector<ImuStep> WinTracker::steps(std::size_t slot, std::uint64_t t0, std::
         }
         const double full = static_cast<double>(b.t - a.t) * 1e-9;
         const double part = static_cast<double>(hi - lo) * 1e-9;
+        const g::Mat3 D = dfa(slot, &b);
+        const g::Mat3 Dt = g::transpose(D);
         const g::Vec3 dth_full = rotvec(g::mat_mul(g::mat_mul(D, g::mat_mul(g::transpose(a.qg), b.qg)), Dt));
         const g::Vec3 f = g::mat_vec(D, b.f_aim);
         ImuStep s;
@@ -356,7 +524,7 @@ WinTracker::ImuStats WinTracker::imu_stats(std::size_t slot, std::uint64_t t, co
     if (d.size() < 3) {
         return st;
     }
-    const g::Mat3& D = device_from_aim;
+    const g::Mat3 D = dfa(slot, imu_at(slot, t));
     const g::Mat3 Dt = g::transpose(D);
     std::vector<double> gn, an;
     double max_dev = 0.0;
@@ -407,6 +575,42 @@ WinTracker::ImuStats WinTracker::imu_stats(std::size_t slot, std::uint64_t t, co
 }
 
 // ---------------------------------------------------------------- matching (Pimax's matcher)
+
+namespace {
+/// The fraction of the free blobs inside the box of the pose's projected LEDs (15 px margin, all cameras) that the
+/// fit's `matched` inliers leave unexplained; 0 when the box holds no blob.
+double box_unexplained(const Rig& rig, const LedModel& model, const g::Pose& body_pose, const std::vector<CamObs>& obs,
+                       const std::vector<std::vector<bool>>& used, std::size_t matched, double cos_vis) {
+    std::size_t box = 0;
+    for (std::size_t ci = 0; ci < rig.cams.size() && ci < obs.size(); ci++) {
+        const g::Pose cfm = rig.cams[ci].cam_from_body.compose(body_pose);
+        double u0 = 1e9, v0 = 1e9, u1 = -1e9, v1 = -1e9;
+        std::size_t n = 0;
+        for (const Led& led : model.leds) {
+            if (const auto uv = project_visible(rig.cams[ci], cfm, led, cos_vis)) {
+                u0 = std::min(u0, uv->first);
+                v0 = std::min(v0, uv->second);
+                u1 = std::max(u1, uv->first);
+                v1 = std::max(v1, uv->second);
+                n += 1;
+            }
+        }
+        if (n == 0) {
+            continue;
+        }
+        for (std::size_t b = 0; b < obs[ci].px.size(); b++) {
+            const auto& [u, v] = obs[ci].px[b];
+            if (!used[ci][b] && u >= u0 - 15.0 && u <= u1 + 15.0 && v >= v0 - 15.0 && v <= v1 + 15.0) {
+                box += 1;
+            }
+        }
+    }
+    if (box == 0) {
+        return 0.0;
+    }
+    return static_cast<double>(box - std::min(box, matched)) / static_cast<double>(box);
+}
+} // namespace
 
 std::optional<WinTracker::Match> WinTracker::match(const Rig& rig, std::size_t slot, const WinState& pred,
                                                    const g::Pose& bfw, const std::vector<CamObs>& obs,
@@ -482,6 +686,47 @@ std::optional<WinTracker::Match> WinTracker::match(const Rig& rig, std::size_t s
     };
     std::vector<Hyp> hyps;
     hyps.push_back({pred_body, 0});
+    // PiBridge: the blobs still labelled for this controller from the last fits (cfg.labels): P3P on their triples,
+    // independent of how far the IMU prediction has run (Constellation's blob recovery)
+    if (cfg.labels) {
+        for (std::size_t ci = 0; ci < rig.cams.size() && ci < obs.size() && ci < cur_labels_.size(); ci++) {
+            std::vector<std::pair<std::size_t, std::size_t>> lab; // (led, blob)
+            for (std::size_t b = 0; b < obs[ci].px.size() && b < cur_labels_[ci].size(); b++) {
+                const auto& l = cur_labels_[ci][b];
+                if (l && l->first == slot && !used[ci][b] && obs[ci].bearing[b] && l->second < model.leds.size()) {
+                    lab.emplace_back(l->second, b);
+                }
+            }
+            if (lab.size() < 3) {
+                continue;
+            }
+            const g::Pose body_from_cam = rig.cams[ci].cam_from_body.inverse();
+            std::size_t triples = 0;
+            for (std::size_t a = 0; a < lab.size() && triples < 10 && hyps.size() < cfg.max_hyp; a++) {
+                for (std::size_t b = a + 1; b < lab.size() && triples < 10 && hyps.size() < cfg.max_hyp; b++) {
+                    for (std::size_t c = b + 1; c < lab.size() && triples < 10 && hyps.size() < cfg.max_hyp; c++) {
+                        triples += 1;
+                        const std::array<g::Vec3, 3> y{*obs[ci].bearing[lab[a].second], *obs[ci].bearing[lab[b].second],
+                                                       *obs[ci].bearing[lab[c].second]};
+                        const std::array<g::Vec3, 3> x{model.leds[lab[a].first].p, model.leds[lab[b].first].p,
+                                                       model.leds[lab[c].first].p};
+                        for (const g::Pose& cfm : p3p(y, x)) {
+                            if (cfm.t[2] <= 0.0 || g::norm(cfm.t) > 2.0) {
+                                continue;
+                            }
+                            const g::Pose bfm = body_from_cam.compose(cfm);
+                            if (g::norm(g::sub(bfm.t, pred_body.t)) > cfg.label_max_m ||
+                                angle_deg(bfm.r, pred_body.r) > cfg.label_max_deg) {
+                                continue;
+                            }
+                            hyps.push_back({bfm, 4});
+                            counts.hyp_label += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
     // P3P on triples of rough matches of one camera (the first 6 per camera)
     for (std::size_t ci = 0; ci < rig.cams.size(); ci++) {
         std::vector<const Pair*> rc;
@@ -781,6 +1026,7 @@ std::optional<WinTracker::Match> WinTracker::match(const Rig& rig, std::size_t s
     case 0: counts.pick_pred += 1; break;
     case 1: counts.pick_p3p += 1; break;
     case 2: counts.pick_p2p += 1; break;
+    case 4: counts.pick_label += 1; break;
     default: counts.pick_p1p += 1; break;
     }
     return out;
@@ -838,8 +1084,9 @@ double WinTracker::hyp_err(std::size_t slot, const Hyp& h, bool& still) const {
             if (b > a) {
                 const double dt = static_cast<double>(b - a) * 1e-9;
                 const g::Mat3 da = g::mat_mul(g::transpose(f1.qg), s.qg);
-                const g::Mat3 r = g::mat_mul(f1.r, g::mat_mul(g::mat_mul(device_from_aim, da), g::transpose(device_from_aim)));
-                const g::Vec3 fw = g::mat_vec(r, g::mat_vec(device_from_aim, s.f_aim));
+                const g::Mat3 D = dfa(slot, &s);
+                const g::Mat3 r = g::mat_mul(f1.r, g::mat_mul(g::mat_mul(D, da), g::transpose(D)));
+                const g::Vec3 fw = g::mat_vec(r, g::mat_vec(D, s.f_aim));
                 dv = g::add(dv, g::scale(g::sub(fw, g::scale(up, G)), dt));
                 covered += dt;
             }
@@ -860,7 +1107,7 @@ double WinTracker::hyp_err(std::size_t slot, const Hyp& h, bool& still) const {
             all_up = false;
             continue;
         }
-        const g::Vec3 u = g::mat_vec(g::mat_mul(h.f[k].r, device_from_aim), im->up_aim);
+        const g::Vec3 u = g::mat_vec(g::mat_mul(h.f[k].r, dfa(slot, im)), im->up_aim);
         tilt_max = std::max(tilt_max, g::angle_deg(u, up));
     }
     if (k_n == 0) {
@@ -891,7 +1138,8 @@ std::optional<std::pair<WinTracker::HypFrame, g::Vec3>> WinTracker::hyp_step(std
             continue;
         }
         const g::Mat3 da = g::mat_mul(g::transpose(l.qg), im->qg);
-        const g::Mat3 rp = g::mat_mul(l.r, g::mat_mul(g::mat_mul(device_from_aim, da), g::transpose(device_from_aim)));
+        const g::Mat3 D = dfa(slot, im);
+        const g::Mat3 rp = g::mat_mul(l.r, g::mat_mul(g::mat_mul(D, da), g::transpose(D)));
         const double dt = static_cast<double>(frame_ns - l.t) * 1e-9;
         std::optional<std::size_t> best;
         double be = 1e9;
@@ -1057,8 +1305,9 @@ void WinTracker::tent_revert(Hand& hd) {
 
 // ---------------------------------------------------------------- the frame
 
-std::vector<Fix> WinTracker::step(const Rig& rig, const LedFrame& lf, std::uint64_t frame_ns) {
+std::vector<Fix> WinTracker::step(const Rig& rig_in, const LedFrame& lf, std::uint64_t frame_ns) {
     const auto t_step = std::chrono::steady_clock::now();
+    const Rig& rig = imu_rig(rig_in); // the LED models at the IMU point (cfg.lever_arm); fixes go out via to_device
     struct StepTimer {
         Counts& c;
         std::chrono::steady_clock::time_point t0;
@@ -1079,7 +1328,7 @@ std::vector<Fix> WinTracker::step(const Rig& rig, const LedFrame& lf, std::uint6
     if ((!imu_live(0, frame_ns) && !imu_live(1, frame_ns)) || sat_sub(frame_ns, head_seen_) > 1'000'000'000) {
         counts.fallback_frames += 1;
         fallback_.wanted = wanted;
-        return fallback_.step(rig, lf, frame_ns);
+        return fallback_.step(rig_in, lf, frame_ns);
     }
     Stats& st = fallback_.stats;
     st.led_frames += 1;
@@ -1093,6 +1342,7 @@ std::vector<Fix> WinTracker::step(const Rig& rig, const LedFrame& lf, std::uint6
     for (const CamObs& o : obs) {
         used.emplace_back(o.px.size(), false);
     }
+    track_labels(obs);
     std::vector<Fix> out;
     std::vector<Found> pre;
     const auto head_at = [&](std::size_t s) {
@@ -1121,7 +1371,7 @@ std::vector<Fix> WinTracker::step(const Rig& rig, const LedFrame& lf, std::uint6
         p.s = s;
         p.bfw = head_at(s).inverse();
         p.steps = steps(s, hd.win.newest().t, frame_ns, &p.gap);
-        p.pred = hd.win.predict(p.steps, frame_ns);
+        p.pred = lost_pred(s, hd, p.steps, frame_ns);
         const auto t0 = std::chrono::steady_clock::now();
         p.m = match(rig, s, p.pred, p.bfw, obs, used);
         counts.match_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -1332,6 +1582,8 @@ std::vector<Fix> WinTracker::step(const Rig& rig, const LedFrame& lf, std::uint6
         }
         hd.last_update = frame_ns;
         hd.frames_tracked += 1;
+        hd.turned_strong = 0;
+        hd.search_empty = 0;
         hd.last_valid = p.m->count;
         hd.mode = Mode::Tracking;
         if (p.m->count >= 5) {
@@ -1361,17 +1613,41 @@ std::vector<Fix> WinTracker::step(const Rig& rig, const LedFrame& lf, std::uint6
         }
         // the learnt up for the acquisition tilt test (the controller's accelerometer in the world)
         if (const ImuIn* im = imu_at(s, frame_ns); im != nullptr && im->up_ok && p.m->count >= 8) {
-            const g::Vec3 u = g::mat_vec(g::mat_mul(x.r, device_from_aim), im->up_aim);
+            const g::Vec3 u = g::mat_vec(g::mat_mul(x.r, dfa(s, im)), im->up_aim);
             const double k = std::max(0.02, 1.0 / static_cast<double>(hd.up_n + 1));
             hd.up_w = g::normalize(g::add(g::scale(hd.up_w, 1.0 - k), g::scale(u, k)));
             hd.up_n += 1;
         }
         JointSolve j{body, p.m->per_cam, hd.win.last_vis_rms_px};
+        {
+            // WT_RESID_DEBUG=lo-hi: the fit's residual per matched LED on frames lo..hi (close-hands analysis)
+            static const char* rd = std::getenv("WT_RESID_DEBUG");
+            static unsigned long long rlo = 0, rhi = 0;
+            static bool rparsed = false;
+            if (rd != nullptr && !rparsed) {
+                std::sscanf(rd, "%llu-%llu", &rlo, &rhi);
+                rparsed = true;
+            }
+            if (rd != nullptr && frame_no_ >= rlo && frame_no_ <= rhi) {
+                std::fprintf(stderr, "wt %llu slot %zu resid n %zu rms %.2f:", static_cast<unsigned long long>(frame_no_), s,
+                             p.m->count, hd.win.last_vis_rms_px);
+                for (std::size_t ci = 0; ci < obs.size() && ci < rig.cams.size(); ci++) {
+                    const g::Pose cfm = rig.cams[ci].cam_from_body.compose(body);
+                    for (const auto& [l, b] : p.m->per_cam[ci]) {
+                        const auto uv = rig.cams[ci].intr.project(cfm.apply(model.leds[l].p));
+                        const double d = uv ? std::hypot(uv->first - obs[ci].px[b].first, uv->second - obs[ci].px[b].second) : -1.0;
+                        std::fprintf(stderr, " c%zu l%zu b%zu(%.0f,%.0f) %.1f", ci, l, b, obs[ci].px[b].first, obs[ci].px[b].second, d);
+                    }
+                }
+                std::fprintf(stderr, "\n");
+            }
+        }
         claim(used, j);
         Found f{s, j, std::nullopt, 0.0, 0};
         pre.push_back(f);
         if (!hold_fix) {
             Fix fx{s, f, p.m->count < 5, body, g::mat_vec(p.bfw.r, x.v)};
+            to_device(s, fx, frame_ns);
             st.hand[s] += 1;
             if (fx.few) {
                 st.few[s] += 1;
@@ -1441,11 +1717,11 @@ std::vector<Fix> WinTracker::step(const Rig& rig, const LedFrame& lf, std::uint6
         }
         const ImuIn* im = imu_at(s, frame_ns);
         need[s] = im != nullptr && (hd.mode == Mode::Lost || hd.mode == Mode::Initing) &&
-                  (im->still_s < 5.0 || frame_no_ % 5 == 0);
+                  (cfg.search_every || im->still_s < 5.0 || frame_no_ % 5 == 0);
         cold[s] = hd.mode == Mode::Initing;
     }
     const bool idle = out.empty() && sat_sub(frame_ns, last_fix_ns_) > 2'000'000'000;
-    if ((need[0] || need[1]) && (!idle || frame_no_ % 3 == 0)) {
+    if ((need[0] || need[1]) && (cfg.search_every || !idle || frame_no_ % 3 == 0)) {
         std::array<std::optional<OrientPrior>, 2> orient{};
         std::array<std::optional<WinState>, 2> pred{};
         for (std::size_t s = 0; s < 2; s++) {
@@ -1460,9 +1736,9 @@ std::vector<Fix> WinTracker::step(const Rig& rig, const LedFrame& lf, std::uint6
             op.rot_deg = 30.0;
             if (im->up_ok) {
                 const bool learnt = hd.up_n >= 20;
-                op.up = std::pair{g::mat_vec(device_from_aim, im->up_aim),
+                op.up = std::pair{g::mat_vec(dfa(s, im), im->up_aim),
                                   g::mat_vec(hw_r, learnt ? hd.up_w : g::Vec3{0.0, 1.0, 0.0})};
-                op.tilt_deg = learnt ? 20.0 : 75.0;
+                op.tilt_deg = learnt ? cfg.acq_tilt_deg : 75.0;
             }
             // warm: the gyro-carried orientation is known (imutrack's known()): updated within warm_s, and the last
             // update's place within the far rule of the head (the IMU-only prediction may have run off since; a
@@ -1472,10 +1748,16 @@ std::vector<Fix> WinTracker::step(const Rig& rig, const LedFrame& lf, std::uint6
                               g::norm(g::sub(hd.good_p.value_or(hd.win.newest().p), im->world_from_head.t)) <= cfg.far_m;
             if (warm) {
                 // the gyro-carried orientation (good for seconds) and the predicted position constrain the search
-                pred[s] = hd.win.predict(steps(s, hd.win.newest().t, frame_ns, nullptr), frame_ns);
+                const std::vector<ImuStep> ist = steps(s, hd.win.newest().t, frame_ns, nullptr);
+                pred[s] = lost_pred(s, hd, ist, frame_ns);
                 op.r = g::mat_mul(hw_r, pred[s]->r);
                 if (twin_[s]) {
                     op.r_twin = g::mat_mul(hw_r, g::mat_mul(pred[s]->r, g::transpose(twin_[s]->first.r)));
+                }
+                if (cfg.prior_override_frames > 0 && hd.search_empty >= cfg.prior_override_after) {
+                    // a second of warm searches found nothing: let turned fits through, the warm branch counts them
+                    op.r.reset();
+                    op.r_twin.reset();
                 }
                 cold[s] = false;
             } else {
@@ -1486,8 +1768,16 @@ std::vector<Fix> WinTracker::step(const Rig& rig, const LedFrame& lf, std::uint6
             }
         }
         const auto t2 = std::chrono::steady_clock::now();
+        Params sprm = rig.prm;
+        if (cfg.warm_min_leds < 5 && ((need[0] && !cold[0]) || (need[1] && !cold[1]))) {
+            // a warm hand may relock from 4 LEDs (cfg.warm_min_leds): the solver returns such fits; the cold hand's
+            // are refused below as before
+            sprm.min_total = cfg.warm_min_leds;
+            sprm.min_inliers = std::min(sprm.min_inliers, cfg.warm_min_leds);
+        }
+        acq_truth_frame(frame_ns); // the offline truth check of the search (CT_QUAD_TRUTH)
         const std::vector<Found> got =
-            solve_frame(lf, rig.cams, rig.models, rig.triples, rig.prm, nullptr, pre, true, &orient, &need);
+            solve_frame(lf, rig.cams, rig.models, rig.triples, sprm, nullptr, pre, true, &orient, &need);
         counts.search_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2).count();
         st.searches += 1;
         std::array<std::vector<HypFrame>, 2> cold_c;
@@ -1504,7 +1794,8 @@ std::vector<Fix> WinTracker::step(const Rig& rig, const LedFrame& lf, std::uint6
             bool best_strong = false;
             for (const Found& gf : got) {
                 const std::optional<JointSolve> j = gf.model == s ? std::optional<JointSolve>(gf.joint) : gf.alt;
-                if (!j || j->total() < 5 || j->rms_px > rig.prm.tol_px) {
+                const std::size_t need_leds = cold[s] ? 5 : std::min<std::size_t>(5, cfg.warm_min_leds);
+                if (!j || j->total() < need_leds || j->rms_px > rig.prm.tol_px) {
                     continue;
                 }
                 // not on the other controller
@@ -1580,10 +1871,30 @@ std::vector<Fix> WinTracker::step(const Rig& rig, const LedFrame& lf, std::uint6
                 } else if (e > 30.0) {
                     why = "turned";
                 }
+                if (why != nullptr && cfg.prior_override_frames > 0 && gf.model == s && j->total() >= cfg.prior_override_leds &&
+                    j->cams() >= 2 && j->rms_px <= cfg.prior_override_rms_px) {
+                    // a strong fit the prior refuses: count the consecutive search frames such fits agree with each
+                    // other; enough of them and the prior, not the fit, is the wrong one
+                    const bool follows = hd.turned_strong > 0 && frame_no_ - hd.turned_frame <= 2 && angle_deg(rw, hd.turned_r) < 10.0;
+                    hd.turned_strong = follows ? hd.turned_strong + 1 : 1;
+                    hd.turned_frame = frame_no_;
+                    hd.turned_r = rw;
+                    if (hd.turned_strong >= cfg.prior_override_frames) {
+                        if (dbg) {
+                            std::fprintf(stderr, "wt %llu slot %zu PRIOR OVERRIDE n %zu rms %.2f e %.1f deg after %u frames\n",
+                                         static_cast<unsigned long long>(frame_no_), s, j->total(), j->rms_px, e, hd.turned_strong);
+                        }
+                        jj = j;
+                        e = 0.0;
+                        why = nullptr;
+                        hd.turned_strong = 0;
+                        counts.prior_overrides += 1;
+                    }
+                }
                 const g::Vec3 pw = why == nullptr ? wh.apply(jj->body_from_model.t) : g::Vec3{0.0, 0.0, 0.0};
                 const double d = why == nullptr ? g::norm(g::sub(pw, pred[s]->p)) : 0.0;
                 if (why == nullptr && im->up_ok && hd.up_n >= 20) {
-                    const g::Vec3 u = g::mat_vec(g::mat_mul(g::mat_mul(wh.r, jj->body_from_model.r), device_from_aim), im->up_aim);
+                    const g::Vec3 u = g::mat_vec(g::mat_mul(g::mat_mul(wh.r, jj->body_from_model.r), dfa(s, im)), im->up_aim);
                     if (g::angle_deg(u, hd.up_w) > 20.0) {
                         why = "tilt";
                     }
@@ -1610,8 +1921,20 @@ std::vector<Fix> WinTracker::step(const Rig& rig, const LedFrame& lf, std::uint6
                     e > std::min(30.0, cfg.warm_rot_deg + cfg.warm_rot_deg_per_s * age)) {
                     why = "turned for the age (one camera)"; // the gyro carries the orientation to degrees per second
                 }
-                if (why == nullptr && d > 0.15 + 1.0 * age && !strong) {
+                // a long loss (cfg.warm_pos_free_s): the position prediction is metres off, the head's reach stands in
+                const bool pos_free = cfg.warm_pos_free_s > 0.0 && age > cfg.warm_pos_free_s && gf.model == s &&
+                                      jj->total() >= 5 && g::norm(g::sub(pw, wh.t)) <= cfg.far_m && pw[1] - wh.t[1] < 0.5;
+                if (why == nullptr && d > 0.15 + 1.0 * age && !strong && !pos_free) {
                     why = "far from the prediction";
+                }
+                if (why == nullptr && jj->total() < 5) {
+                    // a 4-LED fit must explain the blobs where it puts the controller (Constellation's 25 % rule)
+                    const double unexplained = box_unexplained(rig, rig.models[s], jj->body_from_model, obs, used, jj->total(),
+                                                               std::cos(rf::to_radians(cfg.visible_deg)));
+                    if (unexplained > cfg.warm_box_frac) {
+                        why = "4 LEDs with blobs unexplained";
+                        counts.relock_four_refused += 1;
+                    }
                 }
                 if (dbg) {
                     std::fprintf(stderr, "wt %llu slot %zu warmfit n %zu rms %.2f e %.1f deg d %.3f age %.2f other %.2f%s%s\n",
@@ -1634,6 +1957,9 @@ std::vector<Fix> WinTracker::step(const Rig& rig, const LedFrame& lf, std::uint6
                 std::fprintf(stderr, "wt %llu slot %zu search t %llu %s found %zu cands %zu best %s hyps %zu\n",
                              static_cast<unsigned long long>(frame_no_), s, static_cast<unsigned long long>(frame_ns),
                              cold[s] ? "cold" : "warm", got.size(), cold_c[s].size(), best ? "yes" : "no", hyps_[s].size());
+            }
+            if (!cold[s]) {
+                hd.search_empty = best ? 0 : hd.search_empty + 1;
             }
             std::optional<WinState> start;
             std::optional<JointSolve> start_j;
@@ -1658,7 +1984,7 @@ std::vector<Fix> WinTracker::step(const Rig& rig, const LedFrame& lf, std::uint6
                     start_j = acc->first.j;
                     counts.acquisitions += 1;
                     if (hd.up_n < 20 && im->up_ok) {
-                        hd.up_w = g::normalize(g::mat_vec(g::mat_mul(x.r, device_from_aim), im->up_aim));
+                        hd.up_w = g::normalize(g::mat_vec(g::mat_mul(x.r, dfa(s, im)), im->up_aim));
                     }
                 }
             } else if (best) {
@@ -1681,6 +2007,7 @@ std::vector<Fix> WinTracker::step(const Rig& rig, const LedFrame& lf, std::uint6
                 start = x;
                 start_j = *best;
                 counts.relocks += 1;
+                counts.relocks_four += best->total() < 5 ? 1 : 0;
                 counts.relocks_initing += hd.mode == Mode::Initing ? 1 : 0;
                 counts.relocks_strong += best_strong ? 1 : 0;
             }
@@ -1705,6 +2032,7 @@ std::vector<Fix> WinTracker::step(const Rig& rig, const LedFrame& lf, std::uint6
                 pre.push_back(f);
                 if (!tentative) {
                     Fix fx{s, f, false, start_j->body_from_model, g::mat_vec(bfw.r, start->v)};
+                    to_device(s, fx, frame_ns);
                     st.hand[s] += 1;
                     last_fix_ns_ = frame_ns;
                     out.push_back(std::move(fx));
@@ -1717,7 +2045,100 @@ std::vector<Fix> WinTracker::step(const Rig& rig, const LedFrame& lf, std::uint6
             }
         }
     }
+    relabel(obs, pre);
     return out;
+}
+
+void WinTracker::track_labels(const std::vector<CamObs>& obs) {
+    cur_labels_.assign(obs.size(), {});
+    for (std::size_t ci = 0; ci < obs.size(); ci++) {
+        cur_labels_[ci].assign(obs[ci].px.size(), std::nullopt);
+    }
+    if (!cfg.labels) {
+        labels_.clear();
+        return;
+    }
+    if (labels_.size() != obs.size()) {
+        labels_.assign(obs.size(), {});
+    }
+    for (std::size_t ci = 0; ci < obs.size(); ci++) {
+        auto& L = labels_[ci];
+        struct C {
+            double d;
+            std::size_t li, b;
+        };
+        std::vector<C> cand;
+        for (std::size_t li = 0; li < L.size(); li++) {
+            const double pu = L[li].u + L[li].du, pv = L[li].v + L[li].dv;
+            for (std::size_t b = 0; b < obs[ci].px.size(); b++) {
+                const double d = std::hypot(pu - obs[ci].px[b].first, pv - obs[ci].px[b].second);
+                if (d <= cfg.label_gate_px) {
+                    cand.push_back({d, li, b});
+                }
+            }
+        }
+        std::sort(cand.begin(), cand.end(), [](const C& a, const C& b) { return a.d < b.d; });
+        std::vector<bool> taken(obs[ci].px.size(), false), ltaken(L.size(), false);
+        std::vector<BlobLabel> kept;
+        for (const C& c : cand) {
+            if (taken[c.b] || ltaken[c.li]) {
+                continue;
+            }
+            taken[c.b] = true;
+            ltaken[c.li] = true;
+            BlobLabel n = L[c.li];
+            const auto& [u, v] = obs[ci].px[c.b];
+            n.du = u - n.u;
+            n.dv = v - n.v;
+            n.u = u;
+            n.v = v;
+            n.age += 1;
+            if (n.age <= cfg.label_max_age) {
+                cur_labels_[ci][c.b] = std::pair{n.slot, n.led};
+                kept.push_back(n);
+                counts.label_tracks += 1;
+            }
+        }
+        L = std::move(kept);
+    }
+}
+
+void WinTracker::relabel(const std::vector<CamObs>& obs, const std::vector<Found>& pre) {
+    if (!cfg.labels) {
+        return;
+    }
+    if (labels_.size() != obs.size()) {
+        labels_.assign(obs.size(), {});
+    }
+    for (const Found& f : pre) {
+        const std::size_t s = f.model;
+        for (std::size_t ci = 0; ci < f.joint.matches.size() && ci < obs.size(); ci++) {
+            auto& L = labels_[ci];
+            std::vector<BlobLabel> prev;
+            for (const BlobLabel& l : L) {
+                if (l.slot == s) {
+                    prev.push_back(l);
+                }
+            }
+            std::erase_if(L, [&](const BlobLabel& l) { return l.slot == s; });
+            for (const auto& [led, b] : f.joint.matches[ci]) {
+                if (b >= obs[ci].px.size()) {
+                    continue;
+                }
+                const auto& [u, v] = obs[ci].px[b];
+                BlobLabel n{s, led, u, v, 0.0, 0.0, 0};
+                for (const BlobLabel& p : prev) {
+                    if (p.led == led) {
+                        n.du = u - p.u;
+                        n.dv = v - p.v;
+                    }
+                }
+                // the blob is this hand's now, whatever it was labelled before
+                std::erase_if(L, [&](const BlobLabel& l) { return std::abs(l.u - u) < 0.5 && std::abs(l.v - v) < 0.5; });
+                L.push_back(n);
+            }
+        }
+    }
 }
 
 std::string WinTracker::describe_slots() const {

@@ -988,6 +988,10 @@ void IoSessionControl::startRoom() {
         // more a few seconds later and the start fix corrected if it was off (auto --confirm). The periodic follow
         // (auto --follow) is gone: it applied every fix's centimetre scatter as a correction (2026-11-21).
         spec.args << QStringLiteral("--confirm") << QString::number(kRoomConfirmS);
+        // PiBridge (2026-12-05): then the gated drift estimator (pooled 4-s fits every 5 s, consensus, plausibility;
+        // applied about the head at a fraction of its own turn): Basalt's yaw drift (0.6-1.7 deg/min) and the
+        // position drift it brings. PIBRIDGE_ROOM_FOLLOW=0 in the extra environment turns it off (docs/pibridge-roommap.md).
+        spec.args << QStringLiteral("--track");
     }
     // the room tool's own switches from the extra environment (PIBRIDGE_ROOM_FOLLOW, PIBRIDGE_ROOM_FOLLOW_TAU, ...)
     for (const QString& w : setup_.extraEnv) {

@@ -16,6 +16,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
@@ -58,6 +59,9 @@ struct Params {
     std::size_t min_inliers = 5;
     /// Stop the brute-force search once a hypothesis matches this many LEDs.
     std::size_t good_enough = 9;
+    /// Fewest LEDs of an accepted joint fit in solve_frame (5; the window tracker's warm search lowers it to 4 with
+    /// its own guards, PiBridge 2026-12-05).
+    std::size_t min_total = 5;
     /// PiBridge: the LED quad index per model (quads.h). When set, acquisition looks blob quads up in it instead of
     /// the brute-force triple search (PIBRIDGE_CTRL_ACQ=quads; Rig::try_load builds them).
     std::array<std::shared_ptr<const QuadIndex>, 2> quads{};
@@ -143,6 +147,12 @@ std::optional<CamSolve> acquire_quads(const LedModel& model, const QuadIndex& in
                                       std::size_t cam_idx, const CamObs& obs, const std::vector<bool>& used,
                                       const Params& prm, const RigView* all = nullptr,
                                       const OrientPrior* orient = nullptr);
+
+/// Offline truth check of the quad acquisition (PiBridge, CT_QUAD_TRUTH=FILE: lines `frame_ns,hand,x,y,z,qx,qy,qz,qw`
+/// of the true `body_from_model` of the model the search runs on; hand 0 left, 1 right). The caller names the frame
+/// before `solve_frame`; `acquire_quads` then reports, per camera, whether a P3P pose near the truth existed and
+/// which gate refused it, and how many blobs the truth's LEDs explain.
+void acq_truth_frame(std::uint64_t frame_ns);
 
 /// Brute-force acquisition of one controller in one camera (no prior). `used` marks blobs already claimed.
 std::optional<CamSolve> acquire(const LedModel& model, std::span<const std::array<std::size_t, 3>> triples,

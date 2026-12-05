@@ -20,8 +20,10 @@ VR runs on one of two backends, chosen on the Dashboard:
 Quad views (eye-tracked foveated rendering for Vulkan games) come from PiBridge's own OpenXR layer in `quadviews/`,
 built and installed with the app.
 
-**Status: alpha.** It is tested on one PC with two headsets (Pimax Crystal Super micro-OLED with the Lighthouse
-faceplate, and the original Pimax Crystal in both its tracking modes; RTX 5090, Ubuntu 26.04). Expect rough edges.
+**Status: stable release (2.1).** Lighthouse and inside-out tracking, the display, eye tracking and the room setup are
+in daily use on one PC with two headsets (Pimax Crystal Super micro-OLED, with the Lighthouse faceplate and without
+it, and the original Pimax Crystal in both its tracking modes; RTX 5090, Ubuntu 26.04). Other GPUs and distributions
+are untested; what is still being measured is marked as such in the status tables below.
 
 ## Why PiBridge exists
 
@@ -72,7 +74,7 @@ pixel font, for SteamVR's chaperone file on Linux. ZoneTweak's set dressing (the
 | Headset | Tracking | Display | Eye tracking | Status |
 |---|---|---|---|---|
 | Pimax Crystal Super (micro-OLED), Lighthouse faceplate | SteamVR Lighthouse: Index controllers, base stations | CustomHeadsetOpenVR + our patches; wake, keepalive, panel 72/90 Hz; headset audio | yes, with your own Tobii profile | **works** (one headset tested) |
-| Pimax Crystal Super, inside-out (no faceplate) | SLAM on the headset cameras (Pimax Play's engine under Wine, or Basalt), controllers by their LEDs | SteamVR via CustomHeadsetOpenVR + our patches (`pibridge-headtrack` feeds the poses), no Monado | yes | **experimental**: head tracking usable on a worn headset, controllers not checked live yet. On a USB 2.0 port or hub the tracking cameras come up as Motion-JPEG instead of YUYV (480 Mbps cannot carry the uncompressed stream), which loses the metadata block, so that path runs without device timestamps, auto-exposure and the controller cameras; a SuperSpeed port gives YUYV back. See `docs/TRACKING.md` |
+| Pimax Crystal Super, inside-out (no faceplate) | PiBridge's own tracking: Basalt on the headset cameras and IMU for the head, the controllers by their LEDs and IMU (Pimax Play's engines under Wine stay an option) | SteamVR via CustomHeadsetOpenVR + our patches (`pibridge-headtrack` feeds the poses), no Monado | yes | **works** (one headset tested, played in Beat Saber): head and controllers from our own tracker, no Pimax software needed; the controllers measured against Pimax's engine on the same frames: 1.3-1.7 cm median, recovery after a loss in 1-2 frames; the room is recognised at start and the head drift corrected from the room map. On a USB 2.0 port or hub the tracking cameras come up as Motion-JPEG instead of YUYV (480 Mbps cannot carry the uncompressed stream), which loses the metadata block, so that path runs without device timestamps, auto-exposure and the controller cameras; a SuperSpeed port gives YUYV back. See `docs/TRACKING.md` |
 | Pimax Crystal (original, "P3B"), Lighthouse (switched on by software, no faceplate swap) | SteamVR Lighthouse: Index controllers, base stations | CustomHeadsetOpenVR + our patches; 72/90/120 Hz; sound over DisplayPort, its microphone | yes (its Tobii chip, started by PiBridge) | **works** (one headset tested) |
 | Pimax Crystal (original), its own inside-out | the headset tracks itself (head and Crystal controllers); PiBridge passes the poses to CustomHeadsetOpenVR, no Monado | CustomHeadsetOpenVR + our patches | yes | **works** (one headset tested): head, controllers with all buttons and the stick, battery. Not yet: controller vibration; the controllers are drawn as Quest 2 controllers. See [docs/INSTALL.md](docs/INSTALL.md) 5.5 |
 | Pimax Dream Air | | | | protocol and device description present (from omarchyvr); not tested with PiBridge |
@@ -105,7 +107,7 @@ bytes we derive from it, never the recording.
 | SteamVR dashboard panel | works (tested in a headset) | `pibridge-overlay`: an in-VR panel with Room setup, quick room setup and one record button (START/STOP recording), toggled from Dashboard → Quick settings; [docs/OVERLAY.md](docs/OVERLAY.md) |
 | Room setup | works (tested in a headset) | `pibridge-roomsetup` (in the headset, port of ZoneTweak) and the Room page; SteamVR's chaperone file |
 | Video recording | works | `pibridge-record` into NVENC/CPU mp4: under SteamVR from a Vulkan capture layer (`tools/record-layer`) in SteamVR's compositor, under Monado from a tap in our Monado's compositor; Dashboard Record card, the overlays, PiBridge World; [docs/record.md](docs/record.md) |
-| Inside-out tracking (SLAM) | experimental | see [SLAM status](#slam-status) |
+| Inside-out tracking (SLAM) | works (played in Beat Saber; our own tracker is the default) | see [SLAM status](#slam-status) |
 
 ## SLAM status
 
@@ -128,22 +130,34 @@ two interchangeable head-tracking engines, chosen on the Tracking page:
 Oled native: the Pimax compositor geometry; Crystal Super Oled chovr: CustomHeadsetOpenVR's lens shape), both with
 each eye's axis set by a true rotation.
 
-Status on the Crystal Super (no faceplate), as of 2026-10-19:
+Status on the Crystal Super (no faceplate), as of 2026-12-05 (Beat Saber sessions of 10-20 minutes on PiBridge's
+own tracking, measured against Pimax's engines running beside it on the same frames where a number is given):
 
-- **Head tracking works on a worn headset** (Basalt, recorded and checked offline): no tracking losses, 5-7 cm drift over a take, 3-5 mm/s creep standing still, about 1 degree tilt error.
-  What made it usable: camera auto exposure with the Windows exposure and gain ranges (the images were too dark
-  before), the factory accelerometer bias plus a measured gyro bias in Basalt's calibration, and a finer feature
-  grid. The output layer's drift hold is off for the Crystal (it made the error worse: 273 mm instead of 74 mm).
-  Notes: [docs/research/slam-imu-intrinsics.md](docs/research/slam-imu-intrinsics.md).
-- **Controllers** are found by their LEDs in the cameras (`pibridge-ctrltrack`, 86-100 % of the frames in recordings) and
-  fused with their IMU; not checked live in the headset yet.
+- **Head tracking works on a worn headset** with Basalt: no losses in play, the gravity tilt stable to tenths of a
+  degree over 20 minutes, the picture steady when standing still (the output layer holds the orientation by the
+  gyro and lets the cameras say when the head really moved). What remains is Basalt's yaw drift, 0.6-1.7 degrees a
+  minute with either sign, which showed as a slow sideways shift over a long session: since 2026-12-05 the room map
+  corrects it continuously (pooled relocalisations every few seconds, applied about the head at a fraction of its own
+  turn, so it is not seen), and the room is recognised at the start of every session, so floor, centre and forward
+  come back. What made the head usable: camera auto exposure with the Windows exposure and gain ranges, the factory
+  accelerometer bias plus a measured gyro bias in Basalt's calibration, a finer feature grid
+  ([docs/research/slam-imu-intrinsics.md](docs/research/slam-imu-intrinsics.md)), and the output layer's still state
+  ([docs/pibridge-headtrack.md](docs/pibridge-headtrack.md)).
+- **Controllers work in play** (`pibridge-ctrltrack`, a sliding-window estimator after Pimax's own LED engine, with
+  PiBridge's additions): against Pimax's engine on the same live frames the fixes are 1.3-1.7 cm off at the median,
+  2.4-3.8 cm at the 90th percentile; a controller lost behind the back or at the frame edge is back within a frame or
+  two in most cases (blob labels carried frame to frame, 4-LED relocks, the matcher open for the whole lost budget); the
+  shown pose has no systematic lag in a swing, about 1 cm behind the hand at a swing's reversal (measured on the
+  fuser's own logs; the fix for it is in, awaiting a live session). The controller's IMU is modelled as Pimax does
+  (lever arm, `ImuToDevice` axes, -5.4 ms). Numbers and the method: [docs/pibridge-ctrltrack.md](docs/pibridge-ctrltrack.md).
 - **From the app:** START VR on the Dashboard (with Inside-out chosen) starts the camera broker, `pibridge-headtrack`
   and SteamVR; the Tracking page holds the settings.
 - **No Rust:** omarchyvr's Pimax libraries (headset, cameras, auto exposure, lenses, controllers, hands) are ported to
   C++, byte for byte against the Rust originals (every ported test has a C++ twin); nothing Rust is built or shipped.
   Plan and results: [docs/research/rust-port-plan.md](docs/research/rust-port-plan.md).
-- **Open:** no persistent world anchor yet (the room boundary can turn or shift between sessions), the gyro bias
-  takes about 40 s to settle after a start, and longer walking takes are still to be recorded.
+- **Open:** a controller that leaves the cameras' view for seconds comes back through a cold acquisition that can take
+  1-2 s; the room-map drift correction and the reversal fix are in their first live sessions; walking takes beyond a
+  Beat Saber play area are still to be recorded.
 
 ## Requirements
 
@@ -162,7 +176,7 @@ Status on the Crystal Super (no faceplate), as of 2026-10-19:
 From the packages (`pibridge` and, for the Monado backend, `pibridge-monado`; built with `dpkg-buildpackage`,
 [docs/PACKAGING.md](docs/PACKAGING.md)):
 ```
-sudo apt install ./pibridge_2.0.3_amd64.deb ./pibridge-monado_2.0.3_amd64.deb
+sudo apt install ./pibridge_2.1.1_amd64.deb ./pibridge-monado_2.1.1_amd64.deb
 systemctl --user daemon-reload && systemctl --user start pibridge-keepalived pibridge-eyed
 pibridge
 ```

@@ -250,11 +250,12 @@ int cmd_live(std::span<const std::string> a) {
                         is.still_s = x.still_s;
                         tracker.imu_push(s, is);
                         if (dump != nullptr) {
-                            std::fprintf(dump, "I,%zu,%llu,%.9g,%.9g,%.9g,%.9g,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g,%u,%.4g,%.7g,%.7g,%.7g,%.9g,%.9g,%.9g,%.9g\n",
+                            std::fprintf(dump, "I,%zu,%llu,%.9g,%.9g,%.9g,%.9g,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g,%u,%.4g,%.7g,%.7g,%.7g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\n",
                                          s, static_cast<unsigned long long>(x.t_ns), x.qg[0], x.qg[1], x.qg[2], x.qg[3],
                                          x.f_aim[0], x.f_aim[1], x.f_aim[2], x.up_aim[0], x.up_aim[1], x.up_aim[2],
                                          (x.flags & 2u) != 0 ? 1u : 0u, x.still_s, x.head_pos[0], x.head_pos[1], x.head_pos[2],
-                                         x.head_quat[0], x.head_quat[1], x.head_quat[2], x.head_quat[3]);
+                                         x.head_quat[0], x.head_quat[1], x.head_quat[2], x.head_quat[3],
+                                         x.aim_from_raw[0], x.aim_from_raw[1], x.aim_from_raw[2]);
                         }
                         if (itk) {
                             tr::ImuIn ii;
@@ -267,6 +268,7 @@ int cmd_live(std::span<const std::string> a) {
                             ii.world_from_head = g::Pose{
                                 tr::quat_to_mat({x.head_quat[0], x.head_quat[1], x.head_quat[2], x.head_quat[3]}),
                                 {x.head_pos[0], x.head_pos[1], x.head_pos[2]}};
+                            ii.aim_from_raw = tr::aim_from_raw_of({x.aim_from_raw[0], x.aim_from_raw[1], x.aim_from_raw[2]});
                             itk->imu_push(s, ii);
                         }
                         if (wtk) {
@@ -280,6 +282,7 @@ int cmd_live(std::span<const std::string> a) {
                             ii.world_from_head = g::Pose{
                                 tr::quat_to_mat({x.head_quat[0], x.head_quat[1], x.head_quat[2], x.head_quat[3]}),
                                 {x.head_pos[0], x.head_pos[1], x.head_pos[2]}};
+                            ii.aim_from_raw = tr::aim_from_raw_of({x.aim_from_raw[0], x.aim_from_raw[1], x.aim_from_raw[2]});
                             wtk->imu_push(s, ii);
                         }
                     }

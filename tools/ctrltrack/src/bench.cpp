@@ -26,6 +26,7 @@
 #include "pibridge/ctrl/track/blob.h"
 #include "pibridge/ctrl/track/imutrack.h"
 #include "pibridge/ctrl/track/wintrack.h"
+#include "pibridge/ctrl/fuse.h"
 #include "pibridge/ctrl/track/rig.h"
 #include "pibridge/ctrl/track/tracker.h"
 
@@ -623,6 +624,9 @@ int run_dump(const std::string& path, const tr::Rig& rig, const tr::TrackCfg& cf
     itk.device_from_aim = g::rot_x(-52.0);
     tr::WinTracker wtk(tr::WinTrackCfg{}, cfg);
     wtk.device_from_aim = g::rot_x(-52.0);
+    for (std::size_t h = 0; h < 2; h++) {
+        wtk.aim_from_raw_default[h] = pibridge::ctrl::fuse::default_calib(h).axis_rotation(); // the dumps' hint writer
+    }
     std::vector<Frame> frames;
     std::vector<FrameOut> out;
     std::string line;
@@ -633,11 +637,12 @@ int run_dump(const std::string& path, const tr::Rig& rig, const tr::TrackCfg& cf
         if (line.rfind("I,", 0) == 0) {
             std::size_t slot = 0;
             unsigned long long t = 0;
-            double qg[4], f[3], up[3], still = 0, hp[3], hq[4];
+            double qg[4], f[3], up[3], still = 0, hp[3], hq[4], afr[3] = {0.0, 0.0, 0.0};
             unsigned up_ok = 0;
-            if (std::sscanf(line.c_str(), "I,%zu,%llu,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%u,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf",
-                            &slot, &t, &qg[0], &qg[1], &qg[2], &qg[3], &f[0], &f[1], &f[2], &up[0], &up[1], &up[2], &up_ok,
-                            &still, &hp[0], &hp[1], &hp[2], &hq[0], &hq[1], &hq[2], &hq[3]) != 21 || slot > 1) {
+            const int got = std::sscanf(line.c_str(), "I,%zu,%llu,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%u,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf",
+                                        &slot, &t, &qg[0], &qg[1], &qg[2], &qg[3], &f[0], &f[1], &f[2], &up[0], &up[1], &up[2], &up_ok,
+                                        &still, &hp[0], &hp[1], &hp[2], &hq[0], &hq[1], &hq[2], &hq[3], &afr[0], &afr[1], &afr[2]);
+            if ((got != 21 && got != 24) || slot > 1) {
                 continue;
             }
             t = static_cast<unsigned long long>(static_cast<double>(t) + imu_shift_ms * 1e6);
@@ -658,6 +663,7 @@ int run_dump(const std::string& path, const tr::Rig& rig, const tr::TrackCfg& cf
             ii.up_ok = is.up_ok;
             ii.still_s = still;
             ii.world_from_head = g::Pose{rwh, {hp[0], hp[1], hp[2]}};
+            ii.aim_from_raw = tr::aim_from_raw_of({afr[0], afr[1], afr[2]}); // old dumps: none (the built-in calibration)
             itk.imu_push(slot, ii);
             wtk.imu_push(slot, ii);
             imu_n++;
@@ -701,6 +707,12 @@ int run_dump(const std::string& path, const tr::Rig& rig, const tr::TrackCfg& cf
                 truncated++;
                 continue;
             }
+            // BENCH_STOP_FRAME: stop the replay after this many frames (debug runs over a stretch near the start)
+            static const unsigned long long stop_frame =
+                std::getenv("BENCH_STOP_FRAME") != nullptr ? std::strtoull(std::getenv("BENCH_STOP_FRAME"), nullptr, 10) : 0;
+            if (stop_frame != 0 && frames.size() > stop_frame) {
+                break;
+            }
             FrameOut fo;
             const auto t0 = Clock::now();
             auto fixes = imutrack ? (wintrack ? wtk.step(rig, lf, fr.ns) : itk.step(rig, lf, fr.ns)) : tk.step(rig, lf, fr.ns);
@@ -730,11 +742,15 @@ int run_dump(const std::string& path, const tr::Rig& rig, const tr::TrackCfg& cf
                      (unsigned long long)c.miss_no_pairs, (unsigned long long)c.miss_one,
                      (unsigned long long)c.fallback_frames, (unsigned long long)c.imu_no_acc, c.updates ? c.match_ms / (double)c.updates : 0.0,
                      c.updates ? c.push_ms / (double)c.updates : 0.0, c.updates ? c.search_ms / (double)c.updates : 0.0);
+        std::fprintf(stderr, "wintrack: labels tracked %llu hyp %llu picked %llu | relocks from 4 LEDs %llu refused %llu\n",
+                     (unsigned long long)c.label_tracks, (unsigned long long)c.hyp_label, (unsigned long long)c.pick_label,
+                     (unsigned long long)c.relocks_four, (unsigned long long)c.relock_four_refused);
+        std::fprintf(stderr, "wintrack: prior overrides %llu\n", (unsigned long long)c.prior_overrides);
     }
     if (const auto p = std::getenv("BENCH_DUMP_FIXES")) {
         std::FILE* f = std::fopen(p, "w");
         if (f != nullptr) {
-            std::fprintf(f, "frame,ns,slot,x,y,z,qx,qy,qz,qw,leds,cams,rms,few,model\n");
+            std::fprintf(f, "frame,ns,slot,x,y,z,qx,qy,qz,qw,leds,cams,rms,few,model,vx,vy,vz\n");
             for (std::size_t i = 0; i < out.size(); i++) {
                 for (const auto& fx : out[i].fix) {
                     if (!fx) {
@@ -742,10 +758,11 @@ int run_dump(const std::string& path, const tr::Rig& rig, const tr::TrackCfg& cf
                     }
                     const auto& j = fx->found.joint;
                     const auto q = g::quat_from_mat(j.body_from_model.r);
-                    std::fprintf(f, "%zu,%llu,%zu,%.5f,%.5f,%.5f,%.6f,%.6f,%.6f,%.6f,%zu,%zu,%.3f,%d,%zu\n", i,
+                    const g::Vec3 v = fx->velocity.value_or(g::Vec3{0.0, 0.0, 0.0}); // body frame, m/s
+                    std::fprintf(f, "%zu,%llu,%zu,%.5f,%.5f,%.5f,%.6f,%.6f,%.6f,%.6f,%zu,%zu,%.3f,%d,%zu,%.4f,%.4f,%.4f\n", i,
                                  (unsigned long long)frames[i].ns, fx->slot, j.body_from_model.t[0], j.body_from_model.t[1],
                                  j.body_from_model.t[2], q[0], q[1], q[2], q[3], j.total(), j.cams(), j.rms_px, fx->few ? 1 : 0,
-                                 fx->found.model);
+                                 fx->found.model, v[0], v[1], v[2]);
                 }
             }
             std::fclose(f);

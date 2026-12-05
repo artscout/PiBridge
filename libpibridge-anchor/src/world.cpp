@@ -427,7 +427,7 @@ cam::Result<void> write_offset_as(const std::string& path, std::uint32_t pid, st
     return write_rename(rs::with_extension(path, "offset.tmp"), path, offset_text(pid, o));
 }
 
-cam::Result<void> write_offset_drift(const std::string& path, std::uint32_t pid, const Pose& o) {
+cam::Result<void> write_offset_drift(const std::string& path, std::uint32_t pid, const Pose& o, bool snap) {
     const std::uint32_t me = rs::process_id();
     auto g_ = LeaseLock::take(path);
     if (!g_) {
@@ -437,7 +437,8 @@ cam::Result<void> write_offset_drift(const std::string& path, std::uint32_t pid,
     if (!lease_held_by(cur, pid, me)) {
         return cam::fail(cam::IoError::custom(cam::ErrorKind::PermissionDenied, refused_text(cur, pid)));
     }
-    return write_rename(rs::with_extension(path, "offset.tmp"), path, offset_text(pid, o) + "drift 1\n");
+    return write_rename(rs::with_extension(path, "offset.tmp"), path,
+                        offset_text(pid, o) + "drift 1\n" + (snap ? "snap 1\n" : ""));
 }
 
 std::pair<double, double> pose_error(const Pose& a, const Pose& b) {
