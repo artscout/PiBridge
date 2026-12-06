@@ -9,6 +9,10 @@
 
 #pragma once
 
+#include "xrt/xrt_tracking.h"
+
+#include "util/u_time.h"
+
 #include "tracking/t_constellation.h"
 
 #include "math/m_api.h"
@@ -22,7 +26,7 @@ static const struct t_constellation_tracker_led_model_match_parameters DEFAULT_M
 };
 
 //! Rotation on X axis from LED -> IMU.
-const float pssense_imu_angle = DEG_TO_RAD(50.27f);
+const float pssense_imu_angle = DEG_TO_RAD(-50.2703f);
 
 //! The offset from the LED origin -> IMU origin, for the left controller
 static struct xrt_vec3 T_led_imu_left = {
@@ -37,11 +41,52 @@ static struct xrt_vec3 T_led_imu_right = {
     .z = -0.0060039f,
 };
 
+/*!
+ * IMU noise model for the PS VR2 controllers.
+ *
+ * @todo: Set the IMU rate programmatically based on what setting we've used.
+ */
+static const struct xrt_imu_noise_calibration PSSENSE_IMU_CALIBRATION = {
+    // .nominal_sample_interval_ns = 7500000, // 7_500_000 = 133.333hz (standard PC rate)
+    .nominal_sample_interval_ns = U_TIME_1S_IN_NS / 800, // 800hz is the highest rate in non-active mode
+    .gyro =
+        {
+            // 3e-4 (rad/s)^2 per sample
+            .noise_density = 1.5e-3,
+            // 0.5% scale factor and 0.25% cross axis error per sample
+            .scale_factor_noise_density = 4.3301270e-4,
+            .cross_axis_noise_density = 2.1650635e-4,
+            // 1900 deg/s, a saturated axis gets (100 deg/s)^2 per sample
+            .axis_saturation = 33.1612587,
+            .saturated_noise_density = 0.15114995,
+            // (0.001 deg/s)^2 per second
+            .bias_random_walk = 1.745e-5,
+            // 0.025 deg/s on factory calibrated samples
+            .bias_initial_sigma = 4.363e-4,
+        },
+    .accel =
+        {
+            // 1.08e-4 G^2 per sample
+            .noise_density = 8.8259848e-3,
+            .scale_factor_noise_density = 4.3301270e-4,
+            .cross_axis_noise_density = 2.1650635e-4,
+            // 7.8 G, a saturated axis gets (2.5 G)^2 per sample
+            .axis_saturation = 76.49187,
+            .saturated_noise_density = 2.1232020,
+            // No proper value, reasonable default
+            .bias_random_walk = 1e-3,
+            // 1 mg on factory calibrated samples
+            .bias_initial_sigma = 9.807e-3,
+        },
+    .accel_scale_random_walk = 1e-5,
+    .accel_scale_initial_sigma = 0.05,
+};
+
 /*
  * Intercepted at address 0xdde10 in the driver, within a vector in the first
  * parameter object.
  */
-static struct t_constellation_tracker_led pssense_left_leds[] = {
+static const struct t_constellation_tracker_led pssense_left_leds[] = {
     {
         .position = {-0.012054, -0.055213, 0.038152},
         .normal = {-0.176485, -0.811967, 0.556384},
@@ -163,7 +208,7 @@ static struct t_constellation_tracker_led pssense_left_leds[] = {
     },
 };
 
-static struct t_constellation_tracker_led pssense_right_leds[] = {
+static const struct t_constellation_tracker_led pssense_right_leds[] = {
     {
         .position = {0.012054, -0.055213, 0.038152},
         .normal = {0.176485, -0.811967, 0.556384},
@@ -283,4 +328,32 @@ static struct t_constellation_tracker_led pssense_right_leds[] = {
         .visibility_angle = LED_VISIBILITY_ANGLE,
         .id = 16,
     },
+};
+
+/*!
+ * Sony forgot to factor in the plastic when computing the original
+ * model, this is a fixup on top of that.
+ *
+ * This applies specifically to the right controller, and has X inverted for the left controller.
+ *
+ * Computed via a bundle adjustment of a large controller tracking dataset with CV1.
+ */
+static const struct xrt_vec3 pssense_led_emission_offsets[] = {
+    {0.000262, -0.001698, 0.000803},   // LED  0: +1.87 mm along normal
+    {0.000599, -0.001296, -0.000481},  // LED  1: +1.48 mm along normal
+    {0.001550, -0.001087, 0.000603},   // LED  2: +1.97 mm along normal
+    {0.001588, -0.000457, -0.000046},  // LED  3: +1.62 mm along normal
+    {0.001498, 0.000488, -0.000025},   // LED  4: +1.57 mm along normal
+    {0.001238, 0.000888, 0.000272},    // LED  5: +1.53 mm along normal
+    {-0.000983, -0.000921, 0.001300},  // LED  6: +1.84 mm along normal
+    {-0.001169, -0.000671, -0.000025}, // LED  7: +1.31 mm along normal
+    {-0.001315, -0.000090, -0.000021}, // LED  8: +1.28 mm along normal
+    {-0.001246, 0.000856, 0.000855},   // LED  9: +1.73 mm along normal
+    {-0.001071, 0.000414, -0.000405},  // LED 10: +1.16 mm along normal
+    {-0.000537, 0.001162, 0.000544},   // LED 11: +1.39 mm along normal
+    {-0.000372, 0.000718, -0.000602},  // LED 12: +0.94 mm along normal
+    {0.000399, 0.001257, 0.000289},    // LED 13: +1.30 mm along normal
+    {0.000331, 0.000033, -0.001030},   // LED 14: +1.04 mm along normal
+    {-0.000125, 0.000117, -0.001062},  // LED 15: +1.06 mm along normal
+    {-0.000648, 0.000286, -0.000970},  // LED 16: +1.20 mm along normal
 };

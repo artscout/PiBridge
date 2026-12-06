@@ -59,8 +59,8 @@ enum rift_variant
  * @return The number of devices created, or a negative value on error.
  */
 int
-rift_devices_create(struct os_hid_device *hmd_dev,
-                    struct os_hid_device *radio_dev,
+rift_devices_create(struct h_hid_device *hmd_dev,
+                    struct h_hid_device *radio_dev,
                     enum rift_variant variant,
                     const char *serial_number,
                     struct xrt_frame_context *xfctx,
@@ -79,8 +79,7 @@ rift_get_radio_id(struct rift_hmd *hmd, uint8_t out_radio_id[5]);
  * @param frame_start_ns When the frame's first payload packet arrived, in local monotonic time.
  * @param pts       The PTS of the frame, in the camera's own clock. Only used for logging.
  *
- * @return True when an exposure time was written. False when no exposure lines up with the frame, in which case the
- *         caller should keep whatever timestamp it already had.
+ * @return True when an exposure time was written. False when no exposure lines up with the frame.
  */
 bool
 rift_hmd_frame_timestamp_callback(void *user_data,             //

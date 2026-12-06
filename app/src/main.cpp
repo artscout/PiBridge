@@ -25,6 +25,7 @@
 #include <functional>
 #include <memory>
 
+#include "core/openxr_runtime.h"
 #include "core/runner.h"
 #include "core/state.h"
 #include "core/system.h"
@@ -72,6 +73,10 @@ void setUpFakeHome(const QString& tmp) {
 } // namespace
 
 int main(int argc, char** argv) {
+    // Steam's game container brings the active OpenXR runtime in and sees Monado's socket: a Steam started by PiBridge
+    // (steam://rungameid when none runs) inherits both (core/openxr_runtime.h); the Dashboard writes them for the login
+    // session as well
+    pibridge::app::exportSteamContainerEnv(qEnvironmentVariable("XDG_RUNTIME_DIR"));
     QString shotsDir;
     bool fake = qEnvironmentVariableIntValue("PIBRIDGE_FAKE_STATE") != 0;
     QString iconsDir;

@@ -19,6 +19,14 @@ Files: winbridge/vit/vit_interface.h libpibridge-ctrl/include/pibridge/ctrl/trac
 Copyright: Collabora, Ltd. and the Monado contributors
 License: BSL-1.0
 
+Files: third_party/xrizer/*
+Copyright: the xrizer contributors (github.com/Supreeeme/xrizer)
+License: GPL-3.0-or-later
+ xrizer (OpenVR on OpenXR), shipped as /usr/share/pibridge/xrizer/bin/linux64/vrclient.so: a separate library the
+ games load; no PiBridge code links it. Its OpenXR loader is linked in statically (Khronos OpenXR-SDK, Apache-2.0).
+ On Debian systems the full text of the GPL 3 is in /usr/share/common-licenses/GPL-3; the source is
+ third_party/xrizer in the source package.
+
 Files: app/third_party/openvr/*
 Copyright: Valve Corporation
 License: BSD-3-Clause

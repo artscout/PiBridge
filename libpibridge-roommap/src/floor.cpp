@@ -615,17 +615,33 @@ double origin_height(std::uint32_t monado_pid) {
         }
         return 0.0;
     }
-    std::optional<double> proc_env;
+    // Monado's own builders put LOCAL 1.6 m above STAGE (+ XRT_TRACKING_ORIGIN_OFFSET_Y). PiBridge's pose-shm builder
+    // (the Monado backend with pibridge-headtrack) puts it PIBRIDGE_LOCAL_ABOVE_STAGE_M above (the eye height):
+    // pibridge-headtrack writes that next to its ring (<runtime>/pibridge/monado/origin-height), then the writer's
+    // environment (unreadable for a process with capabilities, such as monado-service with cap_sys_nice), then our own.
+    if (auto b = cam::read_file(cam::path_join(anchor::backend_runtime_dir(anchor::Backend::Monado), "origin-height"))) {
+        if (auto h = rs::parse_f64(rf::trim(*b)); h && *h >= 0.5 && *h <= 2.5) {
+            return *h;
+        }
+    }
+    std::optional<double> proc_env, above;
+    const auto scan = [&](std::string_view kv) {
+        if (!rf::utf8_valid(kv)) {
+            return;
+        }
+        if (kv.starts_with("XRT_TRACKING_ORIGIN_OFFSET_Y=")) {
+            proc_env = rs::parse_f64(kv.substr(29));
+        } else if (kv.starts_with("PIBRIDGE_LOCAL_ABOVE_STAGE_M=")) {
+            above = rs::parse_f64(kv.substr(29));
+        }
+    };
     if (monado_pid != 0) {
         if (auto b = cam::read_file("/proc/" + std::to_string(monado_pid) + "/environ")) {
             std::size_t i = 0;
             const std::string& s = *b;
-            while (i <= s.size() && !proc_env) {
+            while (i <= s.size()) {
                 const std::size_t z = s.find('\0', i);
-                const std::string_view kv(s.data() + i, (z == std::string::npos ? s.size() : z) - i);
-                if (rf::utf8_valid(kv) && kv.starts_with("XRT_TRACKING_ORIGIN_OFFSET_Y=")) {
-                    proc_env = rs::parse_f64(kv.substr(29));
-                }
+                scan(std::string_view(s.data() + i, (z == std::string::npos ? s.size() : z) - i));
                 if (z == std::string::npos) {
                     break;
                 }
@@ -633,9 +649,17 @@ double origin_height(std::uint32_t monado_pid) {
             }
         }
     }
+    if (above && *above >= 0.5 && *above <= 2.5) {
+        return *above;
+    }
     std::optional<double> own;
     if (auto v = cam::env_utf8("XRT_TRACKING_ORIGIN_OFFSET_Y")) {
         own = rs::parse_f64(*v);
+    }
+    if (auto v = cam::env_utf8("PIBRIDGE_LOCAL_ABOVE_STAGE_M")) {
+        if (auto h = rs::parse_f64(*v); h && *h >= 0.5 && *h <= 2.5) {
+            return *h;
+        }
     }
     return MONADO_ORIGIN_HEIGHT + (proc_env ? *proc_env : own.value_or(0.0));
 }

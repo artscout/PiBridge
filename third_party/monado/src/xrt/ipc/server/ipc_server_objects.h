@@ -14,7 +14,47 @@
 struct xrt_space;
 struct xrt_body_tracker;
 struct xrt_hand_tracker;
+struct xrt_io_cache;
 struct ipc_client_state;
+struct xrt_allocation_collection;
+
+
+/*!
+ *
+ * Allocation collection functions.
+ *
+ */
+
+/*!
+ * Get an allocation collection by ID, must only be called from the per client
+ * thread as this function accesses the client state's memory.
+ *
+ * @ingroup ipc_server
+ */
+xrt_result_t
+ipc_server_objects_get_xac_and_validate(volatile struct ipc_client_state *ics,
+                                        uint32_t id,
+                                        struct xrt_allocation_collection **out_xac);
+
+/*!
+ * Get or assign an allocation collection ID, must only be called from the per
+ * client thread as this function accesses the client state's memory.
+ *
+ * @ingroup ipc_server
+ */
+xrt_result_t
+ipc_server_objects_get_xac_id_or_add(volatile struct ipc_client_state *ics,
+                                     struct xrt_allocation_collection *xac,
+                                     uint32_t *out_id);
+
+/*!
+ * Remove the tracked allocation collection for @p id without destroying the
+ * underlying object. Must only be called from the per client thread.
+ *
+ * @ingroup ipc_server
+ */
+xrt_result_t
+ipc_server_objects_destroy_xac(volatile struct ipc_client_state *ics, uint32_t id);
 
 
 /*
@@ -72,11 +112,14 @@ ipc_server_objects_get_xdev_id_or_add(volatile struct ipc_client_state *ics, str
  */
 
 /*!
- * Get a tracking origin by ID, must only be called from the per client
+ * Get a tracking origin by its IPC ID, must only be called from the per client
  * thread as this function accesses the client state's memory.
  *
+ * The IPC ID is a per-client-connection index into @c ics->objects.xtracks used
+ * in IPC messages, it is not @ref xrt_tracking_origin::id.
+ *
  * @param ics The client state instance.
- * @param id The tracking origin ID.
+ * @param ipc_id The tracking origin IPC ID.
  * @param out_xtrack Will be filled with the tracking origin object on success.
  * @return XRT_SUCCESS on success, some other result on failure.
  *
@@ -84,25 +127,25 @@ ipc_server_objects_get_xdev_id_or_add(volatile struct ipc_client_state *ics, str
  */
 xrt_result_t
 ipc_server_objects_get_xtrack_and_validate(volatile struct ipc_client_state *ics,
-                                           uint32_t id,
+                                           uint32_t ipc_id,
                                            struct xrt_tracking_origin **out_xtrack);
 
 /*!
- * Get a tracking origin ID for a given tracking origin object, must only be
+ * Get or allocate the IPC ID for a given tracking origin object, must only be
  * called from the per client thread as this function accesses the client
  * state's memory.
  *
  * @param ics The client state instance.
  * @param xtrack The tracking origin object.
- * @param out_id Will be filled with the tracking origin ID on success.
+ * @param out_ipc_id Will be filled with the tracking origin IPC ID on success.
  * @return XRT_SUCCESS on success, some other result on failure.
  *
  * @ingroup ipc_server
  */
 xrt_result_t
-ipc_server_objects_get_xtrack_id_or_add(volatile struct ipc_client_state *ics,
-                                        struct xrt_tracking_origin *xtrack,
-                                        uint32_t *out_id);
+ipc_server_objects_get_xtrack_ipc_id_or_add(volatile struct ipc_client_state *ics,
+                                            struct xrt_tracking_origin *xtrack,
+                                            uint32_t *out_ipc_id);
 
 
 /*
@@ -242,3 +285,37 @@ ipc_server_objects_get_xasys_id_or_add(volatile struct ipc_client_state *ics,
 
 xrt_result_t
 ipc_server_objects_destroy_xasys(volatile struct ipc_client_state *ics, uint32_t id);
+
+
+/*
+ *
+ * Input/output cache functions.
+ *
+ */
+
+/*!
+ * Get an input/output cache by ID, must only be called from the per client thread.
+ *
+ * @ingroup ipc_server
+ */
+xrt_result_t
+ipc_server_objects_get_xic_and_validate(volatile struct ipc_client_state *ics,
+                                        uint32_t id,
+                                        struct xrt_io_cache **out_xic);
+
+/*!
+ * Track a newly created input/output cache and return its ID. Takes ownership of
+ * @p xic until explicit destroy or client disconnect.
+ *
+ * @ingroup ipc_server
+ */
+xrt_result_t
+ipc_server_objects_get_xic_id_or_add(volatile struct ipc_client_state *ics, struct xrt_io_cache *xic, uint32_t *out_id);
+
+/*!
+ * Destroy a tracked input/output cache.
+ *
+ * @ingroup ipc_server
+ */
+xrt_result_t
+ipc_server_objects_destroy_xic(volatile struct ipc_client_state *ics, uint32_t id);

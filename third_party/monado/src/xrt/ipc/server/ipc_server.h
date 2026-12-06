@@ -63,16 +63,20 @@ extern "C" {
 #define IPC_MAX_CLIENT_HAND_TRACKERS 16
 #define IPC_MAX_CLIENT_APP_INSTANCES 4
 #define IPC_MAX_CLIENT_APP_SYSTEMS (IPC_MAX_CLIENT_APP_INSTANCES * 4)
+#define IPC_MAX_CLIENT_IO_CACHES 16
 #define IPC_MAX_CLIENT_SEMAPHORES 8
 #define IPC_MAX_CLIENT_SWAPCHAINS (XRT_MAX_LAYERS * 2)
+#define IPC_MAX_CLIENT_ALLOCATION_COLLECTIONS IPC_MAX_CLIENT_SWAPCHAINS
 #define IPC_MAX_CLIENT_SPACES 128
 #define IPC_MAX_CLIENT_FUTURES 128
 
 struct xrt_instance;
 struct xrt_body_tracker;
 struct xrt_hand_tracker;
+struct xrt_io_cache;
 struct xrt_compositor;
 struct xrt_compositor_native;
+struct xrt_allocation_collection;
 
 
 /*!
@@ -106,6 +110,12 @@ struct ipc_client_state
 
 	struct
 	{
+		/*!
+		 * Allocation collections tracked for IPC by id (weak references;
+		 * lifetime owned by e.g. swapchains on the server).
+		 */
+		struct xrt_allocation_collection *xacs[IPC_MAX_CLIENT_ALLOCATION_COLLECTIONS];
+
 		/*!
 		 * Array of tracking origins.
 		 *
@@ -143,6 +153,11 @@ struct ipc_client_state
 		 * Array of app systems owned by this client.
 		 */
 		struct xrt_app_system *xasys[IPC_MAX_CLIENT_APP_SYSTEMS];
+
+		/*!
+		 * Input/output caches owned by this client.
+		 */
+		struct xrt_io_cache *xics[IPC_MAX_CLIENT_IO_CACHES];
 	} objects;
 
 	//! Session for this client.
@@ -364,11 +379,14 @@ ipc_server_mainloop_deinit(struct ipc_server_mainloop *ml);
 /*!
  * Initialize the mainloop object.
  *
+ * @param ml              The mainloop to initialize.
+ * @param socket_filename Socket filename (named pipe name on Windows) in the runtime dir, ignored on Android.
+ * @param no_stdin        Don't listen on stdin for a request to stop the server.
  * @return <0 on error.
  * @public @memberof ipc_server_mainloop
  */
 int
-ipc_server_mainloop_init(struct ipc_server_mainloop *ml, bool no_stdin);
+ipc_server_mainloop_init(struct ipc_server_mainloop *ml, const char *socket_filename, bool no_stdin);
 
 /*!
  * @brief Poll the mainloop.
@@ -425,15 +443,14 @@ struct ipc_server
 	uint64_t exit_when_idle_delay_ns;
 
 	/*!
-	 * Global start of time timestamp. XrTime that is returned to apps
-	 * start from this timestamps (with an per app offset applied). In order
-	 * to ensure that all timestamps for events and other data that is
-	 * tracked by the runtime within the valid range of XrTime it is offset
-	 * to be 42 minutes in the past from start of the runtime.
+	 * Global start of time timestamp, the epoch of XrTime returned to apps.
+	 * Offset 42 minutes into the past from the start of the runtime, so
+	 * timestamps of events and other tracked data stay within the valid
+	 * range of XrTime.
 	 *
-	 * Used to get all the client's xrt_instance::startup_timestamp, to be
-	 * close to each other but not exactly the same, which is then used to
-	 * be the base of that app's XrTime start of time.
+	 * Used as every client's xrt_instance::startup_timestamp, the OpenXR
+	 * spec requires the same epoch for all simultaneous applications, see
+	 * the "Time" section of the "Fundamentals" chapter (fundamentals-time).
 	 */
 	int64_t start_of_time_timestamp_ns;
 
@@ -454,6 +471,12 @@ struct ipc_server
 		// Counter for total number of connected clients
 		uint32_t connected_client_count;
 
+		/*!
+		 * Never hold this across client socket I/O (ipc_send, ipc_receive and
+		 * the handle variants). Every client loop, new connections and the
+		 * shutdown path that cancels blocked I/O take this lock, so a client
+		 * that stops mid-message would stall the whole server.
+		 */
 		struct os_mutex lock;
 	} global_state;
 

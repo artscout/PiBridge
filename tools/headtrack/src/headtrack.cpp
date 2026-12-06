@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "headtrack.h"
+#include "pibridge/anchor/stage.h"
 #include "pibridge/ctrl/track/model.h"
 
 #include "pibridge/cam/ae.h"
@@ -228,6 +229,10 @@ Daemon::Daemon(Options o, std::function<void(std::string_view)> say) : o_(std::m
     if (const char* p = std::getenv("PIMAX_CTRL_PREDICT_MS"); p != nullptr && *p != '\0') {
         const double ms = std::strtod(p, nullptr);
         ctrl_predict_s_ = std::isnan(ms) ? 0.025 : std::clamp(ms, 0.0, 50.0) * 1e-3;
+    }
+    if (const char* p = std::getenv("PIBRIDGE_CTRL_HOLD_TRACKED_MS"); p != nullptr && *p != '\0') {
+        const double ms = std::strtod(p, nullptr);
+        ctrl_hold_tracked_s_ = std::isnan(ms) ? 0.5 : std::clamp(ms, 0.0, 5000.0) * 1e-3;
     }
     if (const char* t = std::getenv("PIBRIDGE_CTRL_IMU_TS"); t != nullptr && std::string_view(t) == "host") {
         ctrl_dev_ts_ = false;
@@ -619,6 +624,8 @@ void Daemon::camera_loop() {
     std::vector<std::vector<std::uint8_t>> tiles(o_.cams.size());
     std::vector<const std::uint8_t*> ptrs(o_.cams.size());
     std::uint64_t sets = 0, untimed = 0;
+    std::uint64_t held_back = 0;    // frame sets held back before the first one (the IMU was not quiet)
+    std::int64_t first_wait_ns = 0; // when the first frame set was ready
     // auto-exposure (pimax_camera.c ae_step over ae_capi.cpp): PIMAX_CAM_AE unset/0 off, "dry" compute only, "1" send
     const char* ae_env = std::getenv("PIMAX_CAM_AE");
     const std::string ae_mode = ae_env != nullptr ? ae_env : "";
@@ -800,6 +807,19 @@ void Daemon::camera_loop() {
                 }
             }
         }
+        // PiBridge (2026-12-06): Basalt sets its filter up at the first frame set it gets, the head taken for at rest
+        // and the accelerometer for gravity (live 13:14: a start in the hand ran away +5 m in 5 s, the tracker set up
+        // mid-motion after it never tracked right). The first frame set waits for a quiet IMU, at most 5 s.
+        if (sets == 0 && !init_quiet_.load(std::memory_order_relaxed)) {
+            const std::int64_t now = monotonic_ns();
+            if (first_wait_ns == 0) {
+                first_wait_ns = now;
+            }
+            if (now - first_wait_ns < 5'000'000'000) {
+                held_back++;
+                continue;
+            }
+        }
         // Basalt: the mid-exposure (the stamp marks the exposure start; pimax_camera.c push_slam_frames)
         std::int64_t adj = o_.cam_offset_ns;
         if (o_.exposure_mid) {
@@ -837,7 +857,11 @@ void Daemon::camera_loop() {
             }
         }
         if (++sets == 1) {
-            say_("first frame set to the engine");
+            say_(held_back == 0 ? std::string("first frame set to the engine")
+                                : "first frame set to the engine after " + std::to_string(held_back) +
+                                      " held back (" + std::to_string((monotonic_ns() - first_wait_ns) / 100'000'000 / 10) + "." +
+                                      std::to_string((monotonic_ns() - first_wait_ns) / 100'000'000 % 10) + " s: the headset was " +
+                                      (init_quiet_.load(std::memory_order_relaxed) ? "moving, now quiet)" : "moving; set up anyway)"));
         }
     }
     const auto bw = vit_ ? vit_->dropped_backward() : std::pair<std::uint64_t, std::uint64_t>{0, 0};
@@ -1083,12 +1107,37 @@ void Daemon::recenter_now(const std::string& why) {
             //  - the chaperone commit (pibridge-roomsetup --vr-standing, a client -- a driver cannot), which sets the
             //    forward/centre SteamVR Home shows and persists it. It reads the already-anchor-recentered raw head
             //    ~1 s later, so it captures the same recentre (no double shift). Without --radius it keeps the boundary.
-            if (world_) {
-                world_->request_recenter();
-            }
             // --keep-floor: the recenter moves centre / forward ONLY. The floor is the room setup's (its saved plane,
             // put into this session's raw space when the room was recognised) and must never be re-derived from the
             // head at the press: head y - a default eye height at an arbitrary posture put the floor below the real one.
+            // The Monado backend's chaperone is the stage file (libpibridge-anchor stage.h: floor / centre / forward in
+            // the room frame, applied as STAGE by the pose-shm driver). With a stage in place the recenter rewrites
+            // it (pibridge-roommap stage recenter: the head's position and heading in the room frame, the floor kept,
+            // saved into the room setup) and the live world stays the room frame: a recenter of the world here would
+            // put the head at the room's origin, which the stage then maps elsewhere. Without a stage (no room placed
+            // yet) the live world recenter is the whole recenter, as before (the driver's own recenter stays out of
+            // it: pimax_poseshm.c leaves the Pimax button to us).
+            const char* bk = std::getenv("PIBRIDGE_BACKEND");
+            if (bk != nullptr && std::string_view(bk) == "monado") {
+                if (cam::path_exists(anchor::stage_path())) {
+                    say_(why + ": recenter -> the stage (pibridge-roommap stage recenter: centre / forward, floor kept; "
+                               "the Monado backend)");
+                    std::thread([] {
+                        if (std::system("pibridge-roommap stage recenter --backend monado >/dev/null 2>&1") != 0) {
+                            // best-effort: the stage stays as it was
+                        }
+                    }).detach();
+                    return;
+                }
+                if (world_) {
+                    world_->request_recenter();
+                }
+                say_(why + ": recenter -> anchor (live, in-game; the Monado backend, no room stage yet)");
+                return;
+            }
+            if (world_) {
+                world_->request_recenter();
+            }
             say_(why + ": recenter -> anchor (live, in-game) + chaperone (--vr-standing --keep-floor)");
             std::thread([] {
                 if (std::system("pibridge-roomsetup --vr-standing --keep-floor >/dev/null 2>&1") != 0) {
@@ -1198,16 +1247,21 @@ ps::Device Daemon::controller(int side, std::int64_t now_ns) {
         if (head) {
             const ctrl::fuse::P hp = fuse_head(*head);
             std::pair<ctrl::fuse::State, ctrl::fuse::P> got;
+            double fix_age = 0.0;
             {
                 std::lock_guard l(ht_mu_);
                 got = our_fuser->get(static_cast<std::uint64_t>(now_ns), hp);
+                fix_age = our_fuser->last_fix_age(static_cast<std::uint64_t>(now_ns));
             }
             const int fstate = static_cast<int>(got.first);
             if (got.first != ctrl::fuse::State::None) {
                 got.second = to_world_pose(got.second); // our tracking frame -> the world as the apps see it
                 put(d.position, imu_point(side, got.second.q, got.second.p));
                 put(d.orientation, got.second.q);
-                d.state = got.first == ctrl::fuse::State::Optical ? 7 : 5;
+                // optical, or held but lately seen (Pimax parity: its engine's lost controller stays tracked for the
+                // lost budget): position tracked; held longer: the IMU only (position not tracked)
+                const bool recent = got.first == ctrl::fuse::State::Hold && fix_age <= ctrl_hold_tracked_s_;
+                d.state = got.first == ctrl::fuse::State::Optical || recent ? 7 : 5;
                 // PiBridge (2026-11-22): the linear velocity SteamVR predicts the position with to the display time, as
                 // for the head (it got none and poseTimeOffset 0 before: a frame of lag, which at swing reversals showed
                 // as the saber running on past the hand). While optical: the tracker's velocity carrying the fix; held:
@@ -1372,6 +1426,11 @@ ps::Device Daemon::basalt_head(std::int64_t now_ns, std::uint32_t& tracking) {
                                           slam::qrot(TO_YUP, v3(e.v)), q3};
         }
         const auto out = ht_->update(now_ns, vs);
+        init_quiet_.store(ht_->init_quiet(), std::memory_order_relaxed);
+        if (ht_->reset_waiting() && !reset_wait_said_) {
+            say_(std::string("tracker reset due (") + out.reason + "): waits for a quiet IMU (up to 5 s)");
+        }
+        reset_wait_said_ = ht_->reset_waiting();
         if ((out.events & slam::events::RESET_WANTED) != 0) {
             vit_->reset();
             say_(std::string("tracker reset (") + out.reason + ")");
@@ -1448,10 +1507,22 @@ void Daemon::optical_fixes(std::int64_t now_ns) {
             const ctrl::fuse::P fw = to_world_pose(world); // the log compares in the apps' world
             shadow_fix_[i] = ShadowFix{h.frame_ns, h.leds, h.cams, h.kind, h.blobs, h.rms_px, fw.p, fw.q};
         }
+        const bool predicted = (h.kind & 4u) != 0; // the window's IMU prediction while lost (WT_PUBLISH_LOST)
+        const bool has_vel = h.vel[0] != 0.0f || h.vel[1] != 0.0f || h.vel[2] != 0.0f;
+        // the tracker's velocity (head frame) into the world: carries the fix on to the query time
+        const Vec3 vel = slam::qrot(wh.q, Vec3{h.vel[0], h.vel[1], h.vel[2]});
         std::lock_guard l(ht_mu_);
-        if (h.vel[0] != 0.0f || h.vel[1] != 0.0f || h.vel[2] != 0.0f) {
-            // the tracker's velocity (head frame) into the world: the fuser carries the fix on to the query time
-            fuser->optical_velocity(h.frame_ns, slam::qrot(wh.q, Vec3{h.vel[0], h.vel[1], h.vel[2]}));
+        if (fuser->cfg.passthrough) {
+            // Pimax parity: the tracker's state as it is (fuse.h Config::passthrough)
+            fuser->pass_fix(h.frame_ns, world, wh, has_vel ? std::optional<Vec3>(vel) : std::nullopt, predicted,
+                            h.rms_px, h.leds);
+            continue;
+        }
+        if (predicted) {
+            continue; // the fuser's own hold covers a lost controller
+        }
+        if (has_vel) {
+            fuser->optical_velocity(h.frame_ns, vel);
         }
         fuser->optical(h.frame_ns, world, wh, h.rms_px, h.leds);
     }
@@ -1488,6 +1559,11 @@ ctrl::fuse::Config fuse_config() {
     ctrl::fuse::Config c = ctrl::fuse::Config::from_env();
     if (std::getenv("PIBRIDGE_CTRL_KEEP_S") == nullptr) {
         c.keep_tau_s = 0.0;
+    }
+    // Pimax parity (2026-12-06): the window tracker's state is shown as it is (fuse.h Config::passthrough);
+    // PIBRIDGE_CTRL_PASSTHROUGH=0 brings back the fuser's own carry, gates and hold
+    if (const char* e = std::getenv("PIBRIDGE_CTRL_PASSTHROUGH"); e == nullptr || *e == '\0') {
+        c.passthrough = true;
     }
     return c;
 }

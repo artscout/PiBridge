@@ -28,7 +28,7 @@ public:
     MainWindow(StateSource& source, Runner& runner, Actions::ToolFinder findTool, QWidget* parent = nullptr);
 
     // Tracking: the tracking mode and the inside-out settings (pages/tracking.h).
-    enum Page { Dashboard, Apps, Performance, Tracking, Room, Logs, About, Display, Recording, VrHome, PageCount };
+    enum Page { Dashboard, Apps, Performance, Tracking, Room, Logs, About, Display, Recording, VrHome, Developer, PageCount };
     void showPage(int page);
     static QString pageSlug(int page);
     QWidget* page(int page) const;

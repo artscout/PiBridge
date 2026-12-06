@@ -17,6 +17,7 @@ configure_file(
 
 add_library(
 	aux_util STATIC
+	u_allocation_collection.h
 	u_autoexpgain.c
 	u_autoexpgain.h
 	u_bitwise.c
@@ -93,6 +94,8 @@ add_library(
 	u_misc.h
 	u_native_images.h
 	u_native_images_debug.h
+	u_native_images_xac.c
+	u_native_images_xac.h
 	u_pacing.h
 	u_pacing_app.c
 	u_pacing_compositor.c
@@ -125,6 +128,10 @@ add_library(
 	u_trace_marker.h
 	u_tracked_imu_3dof.c
 	u_tracked_imu_3dof.h
+	u_tracking_origin.c
+	u_tracking_origin.h
+	u_tracking_origin_id.c
+	u_tracking_origin_id.h
 	u_var.cpp
 	u_var.h
 	u_vector.cpp
@@ -216,9 +223,7 @@ if(XRT_FEATURE_DEBUG_GUI)
 	endif()
 
 	if(XRT_HAVE_SDL2)
-		target_link_libraries(
-			aux_util_debug_gui PRIVATE st_gui_base xrt-external-imgui-sdl2
-			)
+		target_link_libraries(aux_util_debug_gui PRIVATE st_gui_sdl2)
 
 		if(XRT_BUILD_DRIVER_QWERTY)
 			target_link_libraries(

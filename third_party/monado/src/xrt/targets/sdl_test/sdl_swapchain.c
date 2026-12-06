@@ -1,4 +1,5 @@
 // Copyright 2022-2023, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -13,22 +14,44 @@
 #include "ogl/ogl_helpers.h"
 
 
+static void
+unref_native_images(struct xrt_image_native *native_images, uint32_t count)
+{
+	for (uint32_t i = 0; i < count; i++) {
+		// DXGI handles can't be closed.
+		if (!native_images[i].is_dxgi_handle) {
+			u_graphics_buffer_unref(&native_images[i].handle);
+		}
+	}
+}
 
 static void
-post_init_setup(struct sdl_swapchain *ssc, struct sdl_program *sp, const struct xrt_swapchain_create_info *info)
+post_init_setup(struct sdl_swapchain *ssc,
+                struct sdl_program *sp,
+                const struct xrt_swapchain_create_info *info,
+                struct xrt_image_native *native_images)
 {
 	ST_DEBUG(sp, "CREATE");
 
 	sdl_make_current(sp);
 
 	struct ogl_import_results results = XRT_STRUCT_INIT;
-	bool bret = ogl_import_from_native(  //
-	    ssc->base.base.images,           // native_images
-	    ssc->base.base.base.image_count, // native_count
-	    info,                            // info
-	    &results);                       // results
-	assert(bret);
-	(void)bret;
+	if (native_images != NULL) {
+		bool bret = ogl_import_from_native(  //
+		    native_images,                   // native_images
+		    ssc->base.base.base.image_count, // native_count
+		    info,                            // info
+		    &results);                       // results
+		assert(bret);
+		(void)bret;
+	} else {
+		bool bret = ogl_import_from_allocation_collection( //
+		    ssc->base.base.xac,                            // xac
+		    info,                                          // info
+		    &results);                                     // results
+		assert(bret);
+		(void)bret;
+	}
 
 	sdl_make_uncurrent(sp);
 
@@ -108,7 +131,7 @@ sdl_swapchain_create(struct xrt_compositor *xc,
 	}
 
 	// Init SDL fields and create OpenGL resources.
-	post_init_setup(ssc, sp, info);
+	post_init_setup(ssc, sp, info, NULL);
 
 	// Correctly setup refcounts, init sets refcount to zero.
 	xrt_swapchain_reference(out_xsc, &ssc->base.base.base);
@@ -126,6 +149,19 @@ sdl_swapchain_import(struct xrt_compositor *xc,
 	struct sdl_program *sp = from_comp(xc);
 	xrt_result_t xret;
 
+	if (native_image_count > XRT_MAX_SWAPCHAIN_IMAGES) {
+		return XRT_ERROR_ALLOCATION;
+	}
+
+	// comp_swapchain_import_init consumes the handles, keep references for the OpenGL import.
+	struct xrt_image_native gl_native_images[XRT_MAX_SWAPCHAIN_IMAGES] = XRT_STRUCT_INIT;
+	for (uint32_t i = 0; i < native_image_count; i++) {
+		gl_native_images[i] = native_images[i];
+		if (!gl_native_images[i].is_dxgi_handle) {
+			gl_native_images[i].handle = u_graphics_buffer_ref(native_images[i].handle);
+		}
+	}
+
 	struct sdl_swapchain *ssc = U_TYPED_CALLOC(struct sdl_swapchain);
 
 	xret = comp_swapchain_import_init( //
@@ -137,12 +173,14 @@ sdl_swapchain_import(struct xrt_compositor *xc,
 	    native_images,                 //
 	    native_image_count);           //
 	if (xret != XRT_SUCCESS) {
+		unref_native_images(gl_native_images, native_image_count);
 		free(ssc);
 		return xret;
 	}
 
 	// Init SDL fields and create OpenGL resources.
-	post_init_setup(ssc, sp, info);
+	post_init_setup(ssc, sp, info, gl_native_images);
+	unref_native_images(gl_native_images, native_image_count);
 
 	// Correctly setup refcounts, init sets refcount to zero.
 	xrt_swapchain_reference(out_xsc, &ssc->base.base.base);

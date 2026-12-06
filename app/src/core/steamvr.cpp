@@ -6,6 +6,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -119,6 +120,13 @@ QString openVrRuntimeDir(const QString& vrpathFile) {
     const QJsonArray rt = doc.object().value(QStringLiteral("runtime")).toArray();
     if (rt.isEmpty() || !rt.first().isString() || rt.first().toString().isEmpty()) {
         return {};
+    }
+    // SteamVR's folder: the first entry that is one (bin/vrstartup.sh). While "Monado directly" runs, runtime[0] is
+    // Monado's st-openvr (core/openvr_runtime.h) and SteamVR's stays behind it; without a SteamVR entry, the first.
+    for (const QJsonValue& v : rt) {
+        if (v.isString() && QFileInfo(QDir::cleanPath(v.toString()) + QStringLiteral("/bin/vrstartup.sh")).isFile()) {
+            return QDir::cleanPath(v.toString());
+        }
     }
     return QDir::cleanPath(rt.first().toString());
 }

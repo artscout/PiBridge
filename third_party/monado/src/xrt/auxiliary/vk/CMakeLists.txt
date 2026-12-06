@@ -56,9 +56,13 @@ add_library(
 	vk_helpers.h
 	vk_image_allocator.c
 	vk_image_allocator.h
+	vk_image_collection.c
+	vk_image_collection.h
 	vk_image_readback_to_xf_pool.c
 	vk_image_readback_to_xf_pool.h
 	vk_mini_helpers.h
+	vk_pretty_print.c
+	vk_pretty_print.h
 	vk_queue_builder.c
 	vk_queue_builder.h
 	vk_queue_family.c

@@ -171,6 +171,34 @@ WinTracker::WinTracker(WinTrackCfg c, TrackCfg fallback) : cfg(c), fallback_(fal
     if (const char* e = std::getenv("WT_RELOCK_FRAMES")) {
         cfg.relock_frames = static_cast<std::uint32_t>(std::atoi(e));
     }
+    if (const char* e = std::getenv("WT_PIMAX_TEST")) {
+        cfg.pimax_test = std::string_view(e) != "0";
+        cfg.pimax_test_and = std::string_view(e) == "2";
+    }
+    if (const char* e = std::getenv("WT_PT_GRAV_RAD")) {
+        cfg.pt_grav_rad = std::atof(e);
+    }
+    if (const char* e = std::getenv("WT_TWIN_COS")) {
+        cfg.twin_cos = std::atof(e);
+    }
+    if (const char* e = std::getenv("WT_TWIN_FRAC")) {
+        cfg.twin_frac = std::atof(e);
+    }
+    if (const char* e = std::getenv("WT_TWIN_WINDOW")) {
+        cfg.twin_window = static_cast<std::size_t>(std::atoi(e));
+    }
+    if (const char* e = std::getenv("WT_TWIN_SPAN")) {
+        cfg.twin_span = static_cast<std::size_t>(std::atoi(e));
+    }
+    if (const char* e = std::getenv("WT_TWIN_FRAMES")) {
+        cfg.twin_frames = static_cast<std::size_t>(std::atoi(e));
+    }
+    if (const char* e = std::getenv("WT_TWIN_MOTION")) {
+        cfg.twin_motion = std::atof(e);
+    }
+    if (const char* e = std::getenv("WT_PUBLISH_LOST")) {
+        cfg.publish_lost = std::string_view(e) != "0";
+    }
     if (const char* e = std::getenv("WT_FAR_LAST")) {
         cfg.far_from_last = std::string_view(e) != "0";
     }
@@ -248,6 +276,9 @@ WinTracker::WinTracker(WinTrackCfg c, TrackCfg fallback) : cfg(c), fallback_(fal
     if (const char* e = std::getenv("WT_ACQ_TILT")) {
         cfg.acq_tilt_deg = std::atof(e);
     }
+    if (const char* e = std::getenv("WT_ACQ_CARRY")) {
+        cfg.acq_carry_deg = std::atof(e);
+    }
     if (const char* e = std::getenv("WT_SEARCH_EVERY")) {
         cfg.search_every = std::string_view(e) != "0";
     }
@@ -265,6 +296,9 @@ WinTracker::WinTracker(WinTrackCfg c, TrackCfg fallback) : cfg(c), fallback_(fal
     }
     if (const char* e = std::getenv("WT_PRIOR_OVERRIDE_AFTER")) {
         cfg.prior_override_after = static_cast<std::uint32_t>(std::atoi(e));
+    }
+    if (const char* e = std::getenv("WT_LABEL_DEG")) {
+        cfg.label_max_deg = std::atof(e);
     }
     if (const char* e = std::getenv("WT_LABELS")) {
         cfg.labels = std::string_view(e) != "0";
@@ -1034,6 +1068,256 @@ std::optional<WinTracker::Match> WinTracker::match(const Rig& rig, std::size_t s
 
 // ---------------------------------------------------------------- acquisition hypotheses (imutrack's port)
 
+std::optional<double> WinTracker::twin_cos(std::size_t slot, const Hand& hd, double& motion) const {
+    motion = 0.0;
+    const auto& d = imu_[slot];
+    const auto& o = hd.tw;
+    if (o.size() < cfg.twin_frames / 2 || d.empty()) {
+        return std::nullopt;
+    }
+    const g::Vec3 up = hd.up_n >= 20 ? hd.up_w : g::Vec3{0.0, 1.0, 0.0};
+    const auto horiz = [&](const g::Vec3& v) { return g::sub(v, g::scale(up, g::dot(v, up))); };
+    double dot = 0.0, nv = 0.0, ni = 0.0;
+    std::size_t k_n = 0;
+    const std::size_t sp = std::max<std::size_t>(1, cfg.twin_span);
+    for (std::size_t k = 0; k + 2 * sp < o.size(); k++) {
+        const auto& f0 = o[k];
+        const auto& f1 = o[k + sp];
+        const auto& f2 = o[k + 2 * sp];
+        const double dt0 = static_cast<double>(f1.t - f0.t) * 1e-9;
+        const double dt1 = static_cast<double>(f2.t - f1.t) * 1e-9;
+        if (dt0 <= 1e-3 || dt1 <= 1e-3 || dt0 > 0.1 * static_cast<double>(sp) || dt1 > 0.1 * static_cast<double>(sp)) {
+            continue;
+        }
+        const g::Vec3 dvv = g::sub(g::scale(g::sub(f2.p, f1.p), 1.0 / dt1), g::scale(g::sub(f1.p, f0.p), 1.0 / dt0));
+        const std::uint64_t ta = f0.t + (f1.t - f0.t) / 2;
+        const std::uint64_t tb = f1.t + (f2.t - f1.t) / 2;
+        g::Vec3 dvi{0.0, 0.0, 0.0};
+        double covered = 0.0;
+        std::uint64_t prev = 0;
+        auto it = std::lower_bound(d.begin(), d.end(), ta, [](const ImuIn& e, std::uint64_t x) { return e.t < x; });
+        if (it != d.begin()) {
+            --it;
+        }
+        for (; it != d.end(); ++it) {
+            const ImuIn& s = *it;
+            if (s.t <= ta || prev == 0) {
+                prev = s.t;
+                continue;
+            }
+            const std::uint64_t a = std::max(prev, ta);
+            const std::uint64_t b = std::min(s.t, tb);
+            prev = s.t;
+            if (b > a) {
+                const double dt = static_cast<double>(b - a) * 1e-9;
+                const g::Mat3 D = dfa(slot, &s);
+                const g::Mat3 r = g::mat_mul(f1.r, g::mat_mul(g::mat_mul(D, g::mat_mul(g::transpose(f1.qg), s.qg)), g::transpose(D)));
+                dvi = g::add(dvi, g::scale(g::mat_vec(r, g::mat_vec(D, s.f_aim)), dt));
+                covered += dt;
+            }
+            if (s.t >= tb) {
+                break;
+            }
+        }
+        if (covered < 0.8 * static_cast<double>(tb - ta) * 1e-9) {
+            continue;
+        }
+        const g::Vec3 hv = horiz(dvv), hi = horiz(dvi);
+        dot += g::dot(hv, hi);
+        nv += g::dot(hv, hv);
+        ni += g::dot(hi, hi);
+        k_n += 1;
+    }
+    if (k_n < 6 || nv <= 0.0 || ni <= 0.0) {
+        return std::nullopt;
+    }
+    motion = std::sqrt(ni / static_cast<double>(k_n));
+    return dot / std::sqrt(nv * ni);
+}
+
+void WinTracker::twin_watch(std::size_t slot, Hand& hd, std::uint64_t frame_ns) {
+    const ImuIn* im = imu_at(slot, frame_ns);
+    if (cfg.twin_cos == 0.0 || im == nullptr || hd.win.empty()) {
+        hd.tw.clear();
+        hd.tw_cos.clear();
+        return;
+    }
+    if (!hd.tw.empty() && (frame_ns <= hd.tw.back().t || frame_ns - hd.tw.back().t > 100'000'000ull)) {
+        hd.tw.clear();
+        hd.tw_cos.clear();
+    }
+    const WinState& x = hd.win.newest();
+    hd.tw.push_back(Hand::TwinObs{frame_ns, x.p, x.r, im->qg});
+    while (hd.tw.size() > cfg.twin_frames) {
+        hd.tw.pop_front();
+    }
+    double motion = 0.0;
+    const auto c = twin_cos(slot, hd, motion);
+    if (wt_debug() && c) {
+        std::fprintf(stderr, "wt %llu slot %zu twin cos %.2f motion %.2f\n", static_cast<unsigned long long>(frame_no_),
+                     slot, *c, motion);
+    }
+    if (!c || motion < cfg.twin_motion) {
+        return; // too little motion to tell: the run stands
+    }
+    hd.tw_cos.push_back(*c);
+    while (hd.tw_cos.size() > cfg.twin_window) {
+        hd.tw_cos.pop_front();
+    }
+    if (hd.tw_cos.size() < cfg.twin_window) {
+        return;
+    }
+    double neg = 0.0, sum = 0.0;
+    for (const double x : hd.tw_cos) {
+        neg += x < 0.0 ? 1.0 : 0.0;
+        sum += x;
+    }
+    const double n = static_cast<double>(hd.tw_cos.size());
+    if (neg / n < cfg.twin_frac || sum / n > cfg.twin_cos) {
+        return;
+    }
+    // the yaw twin: drop it, and let the next acquisition through only on the other side of the vertical
+    const g::Vec3 up = hd.up_n >= 20 ? hd.up_w : g::Vec3{0.0, 1.0, 0.0};
+    g::Mat3 flip{};
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            flip[i][j] = 2.0 * up[i] * up[j] - (i == j ? 1.0 : 0.0);
+        }
+    }
+    hd.acq_r = g::mat_mul(flip, x.r);
+    hd.acq_t = hd.acq_since = frame_ns;
+    hd.acq_refused = 0;
+    hd.mode = Mode::Initing;
+    hd.frames_tracked = 0;
+    hd.tw.clear();
+    hd.tw_cos.clear();
+    counts.twin_drops += 1;
+    static const bool twin_log = std::getenv("WT_TWIN_LOG") != nullptr;
+    if (wt_debug() || twin_log) {
+        std::fprintf(stderr, "wt %llu slot %zu TWIN dropped cos %.2f motion %.2f\n",
+                     static_cast<unsigned long long>(frame_no_), slot, *c, motion);
+    }
+}
+
+bool WinTracker::pimax_test(std::size_t slot, const Hyp& h) const {
+    const auto& d = imu_[slot];
+    const std::size_t n = h.f.size();
+    if (n < 3 || d.empty()) {
+        return false;
+    }
+    const HypFrame& F0 = h.f[n - 3];
+    const HypFrame& F1 = h.f[n - 2];
+    const HypFrame& F2 = h.f[n - 1];
+    const g::Vec3 GV{0.0, G, 0.0};
+    const g::Vec3& L = lever_[slot];
+    const auto imu_p = [&](const HypFrame& f) { return g::add(f.p, g::mat_vec(f.r, L)); }; // the IMU point
+    // preintegration over [ta, tb] in the IMU (device) frame of ta: dp, dv; and the first / last specific force
+    struct Pre {
+        g::Vec3 dp{0.0, 0.0, 0.0}, dv{0.0, 0.0, 0.0}, first{0.0, 0.0, 0.0}, last{0.0, 0.0, 0.0};
+        double covered = 0.0;
+        bool any = false;
+    };
+    const auto pre = [&](const HypFrame& fa, std::uint64_t tb) {
+        Pre p;
+        std::uint64_t prev = 0;
+        auto it = std::lower_bound(d.begin(), d.end(), fa.t, [](const ImuIn& e, std::uint64_t x) { return e.t < x; });
+        if (it != d.begin()) {
+            --it;
+        }
+        for (; it != d.end(); ++it) {
+            const ImuIn& s = *it;
+            if (s.t <= fa.t || prev == 0) {
+                prev = s.t;
+                continue;
+            }
+            const std::uint64_t a = std::max(prev, fa.t);
+            const std::uint64_t b = std::min(s.t, tb);
+            prev = s.t;
+            if (b > a) {
+                const double dt = static_cast<double>(b - a) * 1e-9;
+                const g::Mat3 D = dfa(slot, &s);
+                const g::Vec3 f_dev = g::mat_vec(D, s.f_aim);
+                const g::Mat3 rr = g::mat_mul(g::mat_mul(D, g::mat_mul(g::transpose(fa.qg), s.qg)), g::transpose(D));
+                const g::Vec3 acc = g::mat_vec(rr, f_dev);
+                p.dp = g::add(p.dp, g::add(g::scale(p.dv, dt), g::scale(acc, 0.5 * dt * dt)));
+                p.dv = g::add(p.dv, g::scale(acc, dt));
+                p.covered += dt;
+                if (!p.any) {
+                    p.first = f_dev;
+                }
+                p.last = f_dev;
+                p.any = true;
+            }
+            if (s.t >= tb) {
+                break;
+            }
+        }
+        return p;
+    };
+    const Pre P0 = pre(F0, F1.t);
+    const Pre P1 = pre(F1, F2.t);
+    const double dt0 = static_cast<double>(F1.t - F0.t) * 1e-9;
+    const double dt1 = static_cast<double>(F2.t - F1.t) * 1e-9;
+    if (!P0.any || !P1.any || dt0 <= 1e-3 || dt1 <= 1e-3 || P0.covered < 0.8 * dt0 || P1.covered < 0.8 * dt1) {
+        return false;
+    }
+    // the hypothesis' orientation is world_from_model; the IMU frame is the device frame (model = device)
+    const g::Mat3& R0 = F0.r;
+    const g::Mat3& R1 = F1.r;
+    const g::Vec3 p0 = imu_p(F0), p1 = imu_p(F1), p2 = imu_p(F2);
+    const g::Vec3 v0 = g::scale(g::sub(g::add(g::sub(p1, p0), g::scale(GV, 0.5 * dt0 * dt0)), g::mat_vec(R0, P0.dp)), 1.0 / dt0);
+    const g::Vec3 v1 = g::scale(g::sub(g::add(g::sub(p2, p1), g::scale(GV, 0.5 * dt1 * dt1)), g::mat_vec(R1, P1.dp)), 1.0 / dt1);
+    const g::Vec3 v1_pred = g::add(g::sub(v0, g::scale(GV, dt0)), g::mat_vec(R0, P0.dv));
+    const g::Vec3 vis_v = g::scale(g::sub(p2, p1), 1.0 / dt1);
+    const g::Vec3 a_vis = g::scale(g::sub(vis_v, g::scale(g::sub(p1, p0), 1.0 / dt0)), 2.0 / (dt0 + dt1));
+    const g::Vec3 acc_1 = g::mat_vec(g::transpose(R1), g::add(a_vis, GV));
+    const g::Vec3 acc_m = g::scale(g::add(P0.last, P1.first), 0.5);
+    const auto ang = [](const g::Vec3& a, const g::Vec3& b) {
+        const double na = g::norm(a), nb = g::norm(b);
+        return na < 1e-9 || nb < 1e-9 ? 0.0 : std::acos(std::clamp(g::dot(a, b) / (na * nb), -1.0, 1.0));
+    };
+    const double am = g::norm(acc_m);
+    static const bool pt_debug = std::getenv("WT_PT_DEBUG") != nullptr;
+    if (pt_debug) {
+        double gmax = 0.0;
+        for (const HypFrame* f : {&F0, &F1, &F2}) {
+            if (const ImuIn* im = imu_at(slot, f->t)) {
+                gmax = std::max(gmax, ang(g::mat_vec(f->r, g::mat_vec(dfa(slot, im), im->f_aim)), GV));
+            }
+        }
+        std::fprintf(stderr, "pt %llu slot %zu |acc_m| %.2f grav_max %.2f |acc1-accm| %.2f | v1 %.2f ang(v1,pred) %.2f rel %.2f ang(acc) %.2f ang(vis,v1) %.2f\n",
+                     static_cast<unsigned long long>(frame_no_), slot, am, gmax, g::norm(g::sub(acc_1, acc_m)), g::norm(v1),
+                     ang(v1, v1_pred), g::norm(v1) > 1e-6 ? g::norm(g::sub(v1, v1_pred)) / g::norm(v1) : -1.0,
+                     ang(acc_1, acc_m), ang(vis_v, v1));
+    }
+    if (am >= G - 1.0 && am <= G + 1.0) {
+        bool ok = g::norm(g::sub(acc_1, acc_m)) < 5.0;
+        for (const HypFrame* f : {&F0, &F1, &F2}) {
+            const ImuIn* im = imu_at(slot, f->t);
+            if (im == nullptr || ang(g::mat_vec(f->r, g::mat_vec(dfa(slot, im), im->f_aim)), GV) > 0.3) {
+                ok = false;
+            }
+        }
+        if (ok) {
+            return true;
+        }
+    }
+    // PiBridge: in motion too the accelerometer may not point more than 0.6 rad off the hypothesis' up (the hand's own
+    // acceleration rarely tilts it further): live 11:36 a right-hand hypothesis 61 deg off passed Pimax's moving test
+    // and was shown 40 deg wrong for 20 s (WT_PT_GRAV_RAD, 0 = Pimax's test alone)
+    if (cfg.pt_grav_rad > 0.0) {
+        for (const HypFrame* f : {&F0, &F1, &F2}) {
+            const ImuIn* im = imu_at(slot, f->t);
+            if (im == nullptr || ang(g::mat_vec(f->r, g::mat_vec(dfa(slot, im), im->f_aim)), GV) > cfg.pt_grav_rad) {
+                return false;
+            }
+        }
+    }
+    const double nv1 = g::norm(v1);
+    return nv1 > 1e-6 && ang(v1, v1_pred) < 0.1 && g::norm(g::sub(v1, v1_pred)) / nv1 < 0.25 && ang(acc_1, acc_m) < 0.3 &&
+           ang(vis_v, v1) < 0.3;
+}
+
 double WinTracker::hyp_err(std::size_t slot, const Hyp& h, bool& still) const {
     still = false;
     const auto& d = imu_[slot];
@@ -1193,7 +1477,13 @@ std::optional<std::pair<WinTracker::HypFrame, g::Vec3>> WinTracker::hyp_step(std
         }
         bool still = false;
         const double e = hyp_err(slot, hs[i], still);
-        if (e >= 0.0) {
+        if (cfg.pimax_test && !pimax_test(slot, hs[i])) {
+            continue;
+        }
+        if (cfg.pimax_test && !cfg.pimax_test_and) {
+            // Pimax accepts on the test alone: the score only orders the passing hypotheses
+            sc.push_back({i, e >= 0.0 ? std::min(e, 0.49) : 0.0, still});
+        } else if (e >= 0.0) {
             sc.push_back({i, e, still});
         }
     }
@@ -1210,13 +1500,50 @@ std::optional<std::pair<WinTracker::HypFrame, g::Vec3>> WinTracker::hyp_step(std
     if (sc.empty()) {
         return std::nullopt;
     }
-    const Score& b = sc.front();
+    Hand& hd = h_[slot];
+    bool carry = cfg.acq_carry_deg > 0.0 && hd.acq_r.has_value();
+    // a cold acquisition turned against the gyro-carried orientation of the last update: on win6 the ring's near
+    // symmetries (turned 120-145 deg about the world vertical, not the ring's own twin) passed the three-frame test
+    const auto is_twin = [&](const g::Mat3& r) { return angle_deg(r, *hd.acq_r) > cfg.acq_carry_deg; };
+    std::size_t bi = 0;
+    if (carry) {
+        while (bi < sc.size() && sc[bi].e <= thr && is_twin(hs[sc[bi].i].f.back().r)) {
+            bi += 1;
+        }
+        if (bi > 0 && (bi == sc.size() || sc[bi].e > thr)) {
+            counts.hyp_carry_refused += 1;
+            if (wt_debug()) {
+                std::fprintf(stderr, "wt %llu slot %zu hyp CARRY refused e %.2f turned %.1f deg (%u)\n",
+                             static_cast<unsigned long long>(frame_no_), slot, sc.front().e,
+                             angle_deg(hs[sc.front().i].f.back().r, *hd.acq_r), hd.acq_refused + 1);
+            }
+            if (hd.acq_refused++ == 0) {
+                hd.acq_refused_t = frame_ns;
+            }
+            if (static_cast<double>(frame_ns - hd.acq_refused_t) * 1e-9 < cfg.acq_carry_patience_s) {
+                return std::nullopt;
+            }
+            // refused for longer than the true pose took to show on win6 (0.6-0.8 s): the carry is the wrong one (a
+            // fit of the other controller refused on win5 left both hands without a fix for minutes) -- drop it
+            hd.acq_r.reset();
+            counts.acq_carry_dropped += 1;
+            carry = false;
+            bi = 0;
+        }
+    }
+    if (bi >= sc.size()) {
+        bi = 0;
+    }
+    const Score& b = sc[bi];
     if (b.e > thr) {
         counts.hyp_motion_fail += 1;
         return std::nullopt;
     }
     const HypFrame& bf = hs[b.i].f.back();
-    for (std::size_t k = 1; k < sc.size(); k++) {
+    for (std::size_t k = 0; k < sc.size(); k++) {
+        if (k == bi || (carry && is_twin(hs[sc[k].i].f.back().r))) {
+            continue; // the carry already tells the twin apart
+        }
         const HypFrame& of = hs[sc[k].i].f.back();
         if (g::norm(g::sub(of.p, bf.p)) < 0.08 && sc[k].e < 1.6 * b.e + 0.05 && hs[b.i].f.size() < 12) {
             if (wt_debug()) {
@@ -1588,7 +1915,13 @@ std::vector<Fix> WinTracker::step(const Rig& rig_in, const LedFrame& lf, std::ui
         hd.mode = Mode::Tracking;
         if (p.m->count >= 5) {
             hd.good_p = hd.win.newest().p;
+            if (!hold_fix && hd.frames_tracked >= cfg.acq_carry_min_frames) {
+                hd.acq_r = hd.win.newest().r;
+                hd.acq_t = hd.acq_since = frame_ns;
+                hd.acq_refused = 0;
+            }
         }
+        twin_watch(s, hd, frame_ns);
         // the lost threshold for the next loss
         hd.lost_threshold = cfg.lost_default;
         if (p.m->count < 4) {
@@ -1677,8 +2010,23 @@ std::vector<Fix> WinTracker::step(const Rig& rig_in, const LedFrame& lf, std::ui
     // 2. lost and initing controllers
     std::array<bool, 2> need{false, false};
     std::array<bool, 2> cold{false, false};
+    bool hyps_any = false;
     for (std::size_t s = 0; s < 2; s++) {
         Hand& hd = h_[s];
+        if (hd.acq_r && hd.acq_t < frame_ns) {
+            // carry the last update's orientation on by the gyro (cfg.acq_carry_deg)
+            bool gap = !imu_live(s, frame_ns);
+            const std::vector<ImuStep> st = gap ? std::vector<ImuStep>{} : steps(s, hd.acq_t, frame_ns, &gap);
+            if (gap || static_cast<double>(frame_ns - hd.acq_since) * 1e-9 > cfg.acq_carry_max_s) {
+                hd.acq_r.reset();
+            } else {
+                const g::Vec3 bg = hd.win.empty() ? g::Vec3{0.0, 0.0, 0.0} : hd.win.newest().bg;
+                for (const ImuStep& k : st) {
+                    hd.acq_r = g::mat_mul(*hd.acq_r, g::rodrigues(g::sub(k.dtheta, g::scale(bg, k.dt))));
+                }
+                hd.acq_t = frame_ns;
+            }
+        }
         if (!wanted[s] || !imu_live(s, frame_ns) || hd.last_update == frame_ns) {
             continue;
         }
@@ -1710,18 +2058,35 @@ std::vector<Fix> WinTracker::step(const Rig& rig_in, const LedFrame& lf, std::ui
                 }
             } else {
                 hd.lost_count += 1;
+                if (cfg.publish_lost) {
+                    const WinState x = cfg.far_from_last
+                                           ? hd.win.predict(steps(s, hd.win.newest().t, frame_ns, nullptr), frame_ns)
+                                           : pr;
+                    const g::Pose bfw = head_at(s).inverse();
+                    const g::Pose body{g::mat_mul(bfw.r, x.r), bfw.apply(x.p)};
+                    Found f{s, JointSolve{body, {}, 0.0}, std::nullopt, 0.0, 0};
+                    Fix fx{s, f, false, body, g::mat_vec(bfw.r, x.v)};
+                    fx.predicted = true;
+                    to_device(s, fx, frame_ns);
+                    out.push_back(std::move(fx));
+                }
             }
         }
         if (hd.mode == Mode::Initing) {
             counts.initing_frames += 1;
         }
         const ImuIn* im = imu_at(s, frame_ns);
+        // a hand with acquisition hypotheses is searched on every frame: they live 0.5 s and need three frames, so
+        // the idle cadence (every 3rd x every 5th frame = 0.6 s) never let one complete -- a still controller with
+        // nothing else tracked was never acquired (win5 after a perturbation: both hands without a fix for 13 min)
+        const bool hyps_live = !hyps_[s].empty();
         need[s] = im != nullptr && (hd.mode == Mode::Lost || hd.mode == Mode::Initing) &&
-                  (cfg.search_every || im->still_s < 5.0 || frame_no_ % 5 == 0);
+                  (cfg.search_every || im->still_s < 5.0 || frame_no_ % 5 == 0 || hyps_live);
+        hyps_any = hyps_any || (need[s] && hyps_live);
         cold[s] = hd.mode == Mode::Initing;
     }
     const bool idle = out.empty() && sat_sub(frame_ns, last_fix_ns_) > 2'000'000'000;
-    if ((need[0] || need[1]) && (cfg.search_every || !idle || frame_no_ % 3 == 0)) {
+    if ((need[0] || need[1]) && (cfg.search_every || !idle || frame_no_ % 3 == 0 || hyps_any)) {
         std::array<std::optional<OrientPrior>, 2> orient{};
         std::array<std::optional<WinState>, 2> pred{};
         for (std::size_t s = 0; s < 2; s++) {

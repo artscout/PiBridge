@@ -77,6 +77,13 @@ endif()
 # engine lives below one install prefix (app/src/core/paths.h libDir()). Reached only when XRT_FEATURE_STEAMVR_PLUGIN
 # is on (this subdirectory is added under that guard in src/xrt/targets/CMakeLists.txt), and the tree is assembled by
 # the driver_monado target in this file. GNUInstallDirs (top-level CMakeLists.txt) provides CMAKE_INSTALL_LIBDIR.
+# Let a deployment bundle the driver's direct dependencies next to the .so.
+if(LINUX)
+	set_target_properties(
+		driver_monado PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN"
+		)
+endif()
+
 install(
 	DIRECTORY "${PROJECT_BINARY_DIR}/steamvr-monado"
 	DESTINATION "${CMAKE_INSTALL_LIBDIR}/pibridge"

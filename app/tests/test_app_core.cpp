@@ -4,6 +4,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QTemporaryDir>
 #include <array>
 #include <atomic>
@@ -17,6 +18,8 @@
 #include "core/actions.h"
 #include "core/conf.h"
 #include "core/gazeshm.h"
+#include "core/openvr_runtime.h"
+#include "core/openxr_runtime.h"
 #include "core/paths.h"
 #include "core/presets.h"
 #include "core/runner.h"
@@ -546,8 +549,126 @@ TEST(steamvr_vrpath_file_and_runtime) {
     writeAll(file, R"({"config":["/c"],"external_drivers":["/d"],"jsonid":"vrpathreg",
                       "runtime":["/games/steamapps/common/SteamVR/", "/other/SteamVR"],"version":1})");
     CHECK(openVrRuntimeDir(file) == QStringLiteral("/games/steamapps/common/SteamVR")); // the first, cleaned
+    // Monado's OpenVR client first (a Monado session): SteamVR's folder is the one with bin/vrstartup.sh
+    const QString monado = home.path() + QStringLiteral("/.local/share/pibridge/st-openvr");
+    const QString steamvr = home.path() + QStringLiteral("/Steam/steamapps/common/SteamVR");
+    writeAll(monado + QStringLiteral("/bin/linux64/vrclient.so"), "x");
+    writeAll(steamvr + QStringLiteral("/bin/vrstartup.sh"), "#!/bin/sh");
+    writeAll(file, QStringLiteral(R"({"runtime":["%1","%2"],"version":1})").arg(monado, steamvr).toUtf8());
+    CHECK(openVrRuntimeDir(file) == steamvr);
     qputenv("XDG_CONFIG_HOME", QFile::encodeName(home.path() + QStringLiteral("/xdg")));
     CHECK(openVrPathsFile() == home.path() + QStringLiteral("/xdg/openvr/openvrpaths.vrpath"));
+}
+
+TEST(monado_openvr_client_in_the_vrpath_file) {
+    TempHome home;
+    const QString file = openVrPathsFile();
+    // what a folder is
+    const QString steamvr = home.path() + QStringLiteral("/Steam/steamapps/common/SteamVR");
+    writeAll(steamvr + QStringLiteral("/bin/vrstartup.sh"), "#!/bin/sh");
+    CHECK(openVrKindOf(steamvr) == OpenVrKind::SteamVr);
+    CHECK(openVrKindOf(home.path() + QStringLiteral("/nothing")) == OpenVrKind::None);
+    const QString build = home.path() + QStringLiteral("/build");
+    writeAll(build + QStringLiteral("/st-openvr/bin/linux64/vrclient.so"), "client");
+    writeAll(build + QStringLiteral("/st-openvr/bin/version.txt"), "1716600417\n");
+    CHECK(openVrKindOf(build + QStringLiteral("/st-openvr")) == OpenVrKind::Monado);
+    CHECK(openVrKindOf(home.path() + QStringLiteral("/xrizer")) == OpenVrKind::None);
+    writeAll(home.path() + QStringLiteral("/xrizer/bin/linux64/vrclient.so"), "x");
+    CHECK(openVrKindOf(home.path() + QStringLiteral("/xrizer")) == OpenVrKind::Other);
+    // the Monado build's folder: a build tree, an installed prefix, none
+    CHECK(monadoOpenVrDirFor(build + QStringLiteral("/src/xrt/targets/service/monado-service")) == build + QStringLiteral("/st-openvr"));
+    const QString prefix = home.path() + QStringLiteral("/usr/lib/pibridge/monado");
+    CHECK(monadoOpenVrDirFor(prefix + QStringLiteral("/bin/monado-service")).isEmpty());
+    writeAll(prefix + QStringLiteral("/share/st-openvr/bin/linux64/vrclient.so"), "client");
+    CHECK(monadoOpenVrDirFor(prefix + QStringLiteral("/bin/monado-service")) == prefix + QStringLiteral("/share/st-openvr"));
+    CHECK(monadoOpenVrDirFor(QString()).isEmpty());
+    {
+        // xrizer first (under the data home or <prefix>/share/pibridge), st-openvr when asked for or without xrizer
+        const QString data = home.path() + QStringLiteral("/data");
+        const QString svc = build + QStringLiteral("/src/xrt/targets/service/monado-service");
+        CHECK(xrizerDirFor(QString(), data).isEmpty());
+        CHECK(sessionOpenVrDirFor(svc, QStringLiteral("xrizer"), QString(), data) == build + QStringLiteral("/st-openvr"));
+        QDir().mkpath(data + QStringLiteral("/pibridge/xrizer/bin/linux64"));
+        QFile x(data + QStringLiteral("/pibridge/xrizer/bin/linux64/vrclient.so"));
+        CHECK(x.open(QIODevice::WriteOnly));
+        x.close();
+        CHECK(xrizerDirFor(QString(), data) == data + QStringLiteral("/pibridge/xrizer"));
+        CHECK(sessionOpenVrDirFor(svc, QStringLiteral("xrizer"), QString(), data) == data + QStringLiteral("/pibridge/xrizer"));
+        CHECK(sessionOpenVrDirFor(svc, QStringLiteral("monado"), QString(), data) == build + QStringLiteral("/st-openvr"));
+    }
+    // staged under the home folder (the Steam container sees that), only when changed
+    const QString stage = openVrStageDir(home.path() + QStringLiteral("/data"));
+    CHECK(stage == home.path() + QStringLiteral("/data/pibridge/st-openvr"));
+    auto st = stageMonadoOpenVr(build + QStringLiteral("/st-openvr"), stage);
+    CHECK(st.has_value());
+    CHECK(*st == stage);
+    CHECK(readAll(stage + QStringLiteral("/bin/linux64/vrclient.so")) == "client");
+    CHECK(readAll(stage + QStringLiteral("/bin/version.txt")) == "1716600417\n");
+    CHECK(openVrKindOf(stage) == OpenVrKind::Monado);
+    const QDateTime before = QFileInfo(stage + QStringLiteral("/bin/linux64/vrclient.so")).lastModified();
+    CHECK(stageMonadoOpenVr(build + QStringLiteral("/st-openvr"), stage).has_value());
+    CHECK(QFileInfo(stage + QStringLiteral("/bin/linux64/vrclient.so")).lastModified() == before); // untouched
+    CHECK(!stageMonadoOpenVr(home.path() + QStringLiteral("/nothing"), stage).has_value());
+    // the vrpath file: first in, out again, SteamVR back when the list would be empty
+    CHECK(openVrRuntimes(file).isEmpty());
+    CHECK(setOpenVrRuntime(file, stage).has_value()); // no file yet: created
+    CHECK(openVrRuntimes(file) == QStringList{stage});
+    writeAll(file, QStringLiteral(R"({"config":["/c"],"jsonid":"vrpathreg","runtime":["%1"],"version":1})").arg(steamvr).toUtf8());
+    CHECK(setOpenVrRuntime(file, stage).has_value());
+    CHECK(openVrRuntimes(file) == (QStringList{stage, steamvr}));
+    CHECK(setOpenVrRuntime(file, stage).has_value()); // again: not twice
+    CHECK(openVrRuntimes(file) == (QStringList{stage, steamvr}));
+    CHECK(openVrRuntimeDir(file) == steamvr); // SteamVR's lookup still finds SteamVR
+    CHECK(readAll(file).contains("\"config\"")); // the other keys stay
+    CHECK(dropOpenVrRuntime(file, stage).has_value());
+    CHECK(openVrRuntimes(file) == QStringList{steamvr});
+    CHECK(dropOpenVrRuntime(file, stage).has_value()); // nothing to do
+    writeAll(file, QStringLiteral(R"({"runtime":["%1"],"version":1})").arg(stage).toUtf8());
+    CHECK(dropOpenVrRuntime(file, stage, steamvr).has_value());
+    CHECK(openVrRuntimes(file) == QStringList{steamvr});
+    writeAll(file, "{ broken");
+    CHECK(!setOpenVrRuntime(file, stage).has_value());
+    // the Steam container's variables for the login session
+    CHECK(steamContainerEnv(QStringLiteral("/run/user/1000/")) ==
+          (QStringList{QStringLiteral("PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1"),
+                       QStringLiteral("PRESSURE_VESSEL_FILESYSTEMS_RW=/run/user/1000/monado_comp_ipc")}));
+    CHECK(steamContainerEnv(QString()) == QStringList{QStringLiteral("PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1")});
+    const QString envFile = steamContainerEnvFile(home.path() + QStringLiteral("/cfg"));
+    CHECK(envFile == home.path() + QStringLiteral("/cfg/environment.d/60-pibridge-steam.conf"));
+    auto w = writeSteamContainerEnv(envFile, QStringLiteral("/run/user/1000"));
+    CHECK(w.has_value() && *w);
+    CHECK(readAll(envFile).contains("PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1\nPRESSURE_VESSEL_FILESYSTEMS_RW=/run/user/1000/monado_comp_ipc\n"));
+    w = writeSteamContainerEnv(envFile, QStringLiteral("/run/user/1000"));
+    CHECK(w.has_value() && !*w); // unchanged
+    // our own environment: the socket path added to what the user has, once
+    qputenv("PRESSURE_VESSEL_FILESYSTEMS_RW", "/mnt/games");
+    exportSteamContainerEnv(QStringLiteral("/run/user/1000"));
+    exportSteamContainerEnv(QStringLiteral("/run/user/1000"));
+    CHECK(qEnvironmentVariable("PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES") == QStringLiteral("1"));
+    CHECK(qEnvironmentVariable("PRESSURE_VESSEL_FILESYSTEMS_RW") == QStringLiteral("/mnt/games:/run/user/1000/monado_comp_ipc"));
+    qunsetenv("PRESSURE_VESSEL_FILESYSTEMS_RW");
+    qunsetenv("PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES");
+    // Steam's environment from a fake /proc: both needed, the socket anywhere in the list
+    const QString proc = home.path() + QStringLiteral("/proc");
+    const QString rt = QStringLiteral("/run/user/1000");
+    CHECK(!steamContainerEnvOk(rt, proc).has_value());
+    writeAll(proc + QStringLiteral("/42/comm"), "steam\n");
+    const auto environ = [](std::initializer_list<const char*> kvs) {
+        QByteArray b;
+        for (const char* kv : kvs) {
+            b.append(kv).append('\0');
+        }
+        return b;
+    };
+    writeAll(proc + QStringLiteral("/42/environ"), environ({"HOME=/h", "PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1",
+                                                            "PRESSURE_VESSEL_FILESYSTEMS_RW=/mnt/games:/run/user/1000/monado_comp_ipc"}));
+    CHECK(steamContainerEnvOk(rt, proc) == std::optional<bool>(true));
+    writeAll(proc + QStringLiteral("/42/environ"), environ({"HOME=/h", "PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1"}));
+    CHECK(steamContainerEnvOk(rt, proc) == std::optional<bool>(false)); // the socket is missing
+    writeAll(proc + QStringLiteral("/42/environ"), environ({"HOME=/h", "PRESSURE_VESSEL_FILESYSTEMS_RW=/run/user/1000/monado_comp_ipc"}));
+    CHECK(steamContainerEnvOk(rt, proc) == std::optional<bool>(false)); // the import is missing
+    writeAll(proc + QStringLiteral("/42/environ"), environ({"HOME=/h"}));
+    CHECK(steamContainerEnvOk(rt, proc) == std::optional<bool>(false));
 }
 
 TEST(steamvr_library_path) {

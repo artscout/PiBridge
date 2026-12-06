@@ -150,13 +150,14 @@ public: // Methods
 		this->tracker = std::make_unique<ConstellationTracker>(&params);
 
 		for (auto &device : this->dataset.devices) {
+			// These datasets carry no IMU samples, so there is nothing for an IMU calibration to describe.
 			t_constellation_tracker_device_params device_params = {
 			    .led_model = device.led_model,
-			    // @todo support tracking sources in dataset files by interpolating the tracking source pose
-			    //       in the samples.
-			    .tracking_source = nullptr,
 			    .imu_sink = nullptr,
+			    .imu_calibration = {},
 			};
+			// safe value to not trip assert, no imu samples are even pushed
+			device_params.imu_calibration.nominal_sample_interval_ns = U_TIME_1MS_IN_NS;
 
 			this->tracker->addDevice(&device_params, &stub_device);
 		}

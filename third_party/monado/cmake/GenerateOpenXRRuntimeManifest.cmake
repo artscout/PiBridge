@@ -52,13 +52,13 @@ The following functions are provided by this module:
 get_filename_component(_OXR_MANIFEST_CMAKE_DIR "${CMAKE_CURRENT_LIST_FILE}"
                        PATH)
 set(_OXR_MANIFEST_SCRIPT
-    "${_OXR_MANIFEST_CMAKE_DIR}/generate_openxr_runtime_manifest.py"
+    "${_OXR_MANIFEST_CMAKE_DIR}/openxr_runtime/generate_openxr_runtime_manifest.py"
     CACHE INTERNAL "" FORCE)
 set(_OXR_MANIFEST_TEMPLATE
-    "${_OXR_MANIFEST_CMAKE_DIR}/openxr_manifest.in.json"
+    "${_OXR_MANIFEST_CMAKE_DIR}/openxr_runtime/openxr_manifest.in.json"
     CACHE INTERNAL "" FORCE)
 set(_OXR_MANIFEST_INSTALL_SCRIPT
-    "${_OXR_MANIFEST_CMAKE_DIR}/GenerateOpenXRRuntimeManifest.cmake.in"
+    "${_OXR_MANIFEST_CMAKE_DIR}/openxr_runtime/GenerateOpenXRRuntimeManifest.cmake.in"
     CACHE INTERNAL "" FORCE)
 
 function(generate_openxr_runtime_manifest_buildtree)
@@ -105,6 +105,22 @@ function(generate_openxr_runtime_manifest_buildtree)
         )
 endfunction()
 
+# SHARED and MODULE libraries can have different prefixes and suffixes, such as
+# .dylib and .so on Apple, so pick the ones that match the target.
+function(_genmanifest_library_filename target out_var)
+    set(_kind MODULE)
+    if(TARGET ${target})
+        get_target_property(_type ${target} TYPE)
+        if(_type STREQUAL "SHARED_LIBRARY")
+            set(_kind LIBRARY)
+        endif()
+    endif()
+    set(${out_var}
+        "${CMAKE_SHARED_${_kind}_PREFIX}${target}${CMAKE_SHARED_${_kind}_SUFFIX}"
+        PARENT_SCOPE
+        )
+endfunction()
+
 function(generate_openxr_runtime_manifest_at_install)
     set(options ABSOLUTE_RUNTIME_PATH)
     set(oneValueArgs
@@ -140,14 +156,10 @@ function(generate_openxr_runtime_manifest_at_install)
         set(_genmanifest_COMPONENT Unspecified)
     endif()
 
-    set(_runtime_filename
-        "${CMAKE_SHARED_MODULE_PREFIX}${_genmanifest_RUNTIME_TARGET}${CMAKE_SHARED_MODULE_SUFFIX}"
-        )
+    _genmanifest_library_filename(${_genmanifest_RUNTIME_TARGET} _runtime_filename)
     set(_libmonado_filename)
     if(_genmanifest_LIBMONADO)
-        set(_libmonado_filename
-            "${CMAKE_SHARED_MODULE_PREFIX}${_genmanifest_LIBMONADO}${CMAKE_SHARED_MODULE_SUFFIX}"
-            )
+        _genmanifest_library_filename(${_genmanifest_LIBMONADO} _libmonado_filename)
     endif()
 
     set(_manifest_file

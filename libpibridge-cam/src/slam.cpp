@@ -543,6 +543,15 @@ const char* Supervisor::consistent(const TrackSample& prev, const TrackSample& s
             return "non-finite pose";
         }
     }
+    // PiBridge (2026-12-06): the tracker's own frame starts at the head (Basalt's filter is set up at the identity):
+    // a pose this far above, below or away from it is a landmark-less tracker integrating the IMU (live 13:14: +5 m
+    // in 5 s at a start in the hand), however smooth the ride. Held where it is until the reset (a quiet IMU).
+    if (guard_.max_rise_m > 0.0 && std::fabs(s.pos[1]) > guard_.max_rise_m) {
+        return "position runaway (vertical)";
+    }
+    if (guard_.max_range_m > 0.0 && geom::norm(s.pos) > guard_.max_range_m) {
+        return "position runaway";
+    }
     const double dt = static_cast<double>(s.ts_ns - prev.ts_ns) / 1e9;
     const double speed = geom::norm(geom::sub(s.pos, prev.pos)) / rf::fmax(dt, 1e-3);
     if (speed > p_.max_speed_m_s) {
@@ -645,6 +654,12 @@ TrackOutput Supervisor::update(std::uint64_t now_ns, std::optional<TrackSample> 
             rejects += 1;
             lose(now_ns, check);
             ev |= events::LOST;
+        } else if (check == nullptr && reset_since_loss_ && geom::norm(s.pos) > still_p_.rezero_max_m) {
+            // a restarted tracker starts at its own origin: this one did not (a diverged start), nothing is aligned to it
+            rejects += 1;
+            good_run_ = 0;
+            reason_ = rezeroing_ ? "re-zeroed: the fresh tracker started far from its origin"
+                                 : "reset: the fresh tracker started far from its origin";
         } else if (check == nullptr) {
             good_run_ += 1;
             const std::uint32_t need = rezeroing_ ? still_p_.rezero_poses : p_.acquire_poses;
@@ -679,10 +694,18 @@ TrackOutput Supervisor::update(std::uint64_t now_ns, std::optional<TrackSample> 
     } else {
         still_ref_.reset();
     }
+    reset_waiting_ = false;
     if (state_ == TrackState::Lost && p_.reset_after_ns > 0 && sat_sub(now_ns, lost_since_ns_) > p_.reset_after_ns &&
         (last_reset_ns_ == 0 || sat_sub(now_ns, last_reset_ns_) > p_.reset_every_ns)) {
-        last_reset_ns_ = now_ns;
-        ev |= request_reset();
+        // PiBridge (2026-12-06): Basalt sets its attitude up from the accelerometer and starts at rest: set up while
+        // the head moves it takes the motion for gravity and tracks wrong from then on (live 13:14, the constant
+        // drift). The reset waits for a quiet IMU, at most reset_wait_ns past its due time.
+        reset_waiting_ = !reset_ok_ && guard_.reset_wait_ns > 0 &&
+                         sat_sub(now_ns, lost_since_ns_) <= p_.reset_after_ns + guard_.reset_wait_ns;
+        if (!reset_waiting_) {
+            last_reset_ns_ = now_ns;
+            ev |= request_reset();
+        }
     }
     return output(ev);
 }
@@ -697,7 +720,7 @@ std::uint32_t Supervisor::request_reset() {
     return events::RESET_WANTED;
 }
 
-std::uint32_t Supervisor::rezero(std::uint64_t now_ns) {
+std::uint32_t Supervisor::rezero(std::uint64_t now_ns, bool runaway) {
     if (last_) {
         const TrackSample l = *last_;
         held_pos_ = head_world(l.pos, l.q);
@@ -711,7 +734,9 @@ std::uint32_t Supervisor::rezero(std::uint64_t now_ns) {
     rezeroing_ = true;
     // The driver tells a re-zero by the "re-zeroed" prefix. Three in a row (only with the PiBridge back-off): the
     // cameras see too little to hold a position (dark or plain view), in plain words for the status line.
-    reason_ = rezero_streak_ >= 3 ? "re-zeroed: cameras see too little" : "re-zeroed while still";
+    reason_ = runaway             ? "re-zeroed: the tracker ran away (no landmarks)"
+              : rezero_streak_ >= 3 ? "re-zeroed: cameras see too little"
+                                    : "re-zeroed while still";
     return events::REZEROED | request_reset();
 }
 
@@ -740,6 +765,7 @@ std::uint32_t Supervisor::hold_still(std::uint64_t now_ns) {
         const Vec3 r = still_anchor_.value_or(head_slam);
         still_anchor_.reset();
         still_ref_ = std::pair{r, geom::add(qrot(w_q_, r), w_t_)};
+        still_ref_ns_ = now_ns;
         if (!still_fix_) {
             still_fix_ = qnorm(qmul(qmul(tilt_, qmul(w_q_, qnorm(l.q))), qconj(qnorm(l.q3dof))));
         }
@@ -750,14 +776,20 @@ std::uint32_t Supervisor::hold_still(std::uint64_t now_ns) {
     const double drift = geom::norm(geom::sub(head_slam, ref_slam));
     // PiBridge back-off (backoff_max 0 = the Rust interval): 1, 2, 4 ... s while the headset stays still.
     const std::uint64_t every = still_p_.reset_every_ns << std::min(rezero_streak_, std::min(still_p_.backoff_max, 16u));
-    if (drift > still_p_.reset_m && (last_still_reset_ns_ == 0 || sat_sub(now_ns, last_still_reset_ns_) > every)) {
+    // PiBridge (2026-12-06): a tracker that moves away from the hold at a runaway's speed has no landmarks (live
+    // 13:03: 0.06 m/s^2, -27 m in 30 s); the back-off is for a tracker that tracks and creeps (3 mm/s). The hold
+    // masks the runaway; the reset comes at once (one per reset_every_ns).
+    const double since_s = static_cast<double>(sat_sub(now_ns, still_ref_ns_)) / 1e9;
+    const bool runaway = guard_.still_speed_m_s > 0.0 && since_s >= 0.3 && drift / since_s > guard_.still_speed_m_s;
+    const std::uint64_t gap = runaway ? still_p_.reset_every_ns : every;
+    if (drift > still_p_.reset_m && (last_still_reset_ns_ == 0 || sat_sub(now_ns, last_still_reset_ns_) > gap)) {
         last_still_reset_ns_ = now_ns;
         still_resets += 1;
         if (still_p_.backoff_max > 0) {
             rezero_streak_ += 1;
         }
         if (still_p_.rezero) {
-            return rezero(now_ns);
+            return rezero(now_ns, runaway);
         }
         // Old behaviour: held at target (lose() takes the head position with the adjusted alignment), 3DoF until the
         // fresh tracker world is acquired again at that position.

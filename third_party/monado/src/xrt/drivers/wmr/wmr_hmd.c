@@ -22,7 +22,7 @@
 #include "xrt/xrt_tracking.h"
 
 #include "os/os_time.h"
-#include "os/os_hid.h"
+#include "hid/h_hid.h"
 
 #include "math/m_api.h"
 #include "math/m_mathinclude.h"
@@ -494,11 +494,11 @@ hololens_sensors_read_packets(struct wmr_hmd *wh)
 
 	// Block for 100ms
 	os_mutex_lock(&wh->hid_lock);
-	int size = os_hid_read(wh->hid_hololens_sensors_dev, buffer, sizeof(buffer), 100);
+	int size = h_hid_read(wh->hid_hololens_sensors_dev, buffer, sizeof(buffer), 100);
 	os_mutex_unlock(&wh->hid_lock);
 
 	if (size < 0) {
-		WMR_ERROR(wh, "Error reading from Hololens Sensors device. Call to os_hid_read returned %i", size);
+		WMR_ERROR(wh, "Error reading from Hololens Sensors device. Call to h_hid_read returned %i", size);
 		return false;
 	}
 	if (size == 0) {
@@ -579,11 +579,11 @@ control_read_packets(struct wmr_hmd *wh)
 
 	// Do not block
 	os_mutex_lock(&wh->hid_lock);
-	int size = os_hid_read(wh->hid_control_dev, buffer, sizeof(buffer), 0);
+	int size = h_hid_read(wh->hid_control_dev, buffer, sizeof(buffer), 0);
 	os_mutex_unlock(&wh->hid_lock);
 
 	if (size < 0) {
-		WMR_ERROR(wh, "Error reading from companion (HMD control) device. Call to os_hid_read returned %i",
+		WMR_ERROR(wh, "Error reading from companion (HMD control) device. Call to h_hid_read returned %i",
 		          size);
 		return false;
 	}
@@ -695,7 +695,7 @@ hololens_sensors_enable_imu(struct wmr_hmd *wh)
 	DRV_TRACE_MARKER();
 
 	os_mutex_lock(&wh->hid_lock);
-	int size = os_hid_write(wh->hid_hololens_sensors_dev, hololens_sensors_imu_on, sizeof(hololens_sensors_imu_on));
+	int size = h_hid_write(wh->hid_hololens_sensors_dev, hololens_sensors_imu_on, sizeof(hololens_sensors_imu_on));
 	os_mutex_unlock(&wh->hid_lock);
 
 	if (size <= 0) {
@@ -707,7 +707,7 @@ hololens_sensors_enable_imu(struct wmr_hmd *wh)
 #define HID_SEND(hmd, HID, DATA, STR)                                                                                  \
 	do {                                                                                                           \
 		os_mutex_lock(&hmd->hid_lock);                                                                         \
-		int _ret = os_hid_set_feature(HID, DATA, sizeof(DATA));                                                \
+		int _ret = h_hid_set_feature(HID, DATA, sizeof(DATA));                                                 \
 		os_mutex_unlock(&hmd->hid_lock);                                                                       \
 		if (_ret < 0) {                                                                                        \
 			WMR_ERROR(wh, "Send (%s): %i", STR, _ret);                                                     \
@@ -717,7 +717,7 @@ hololens_sensors_enable_imu(struct wmr_hmd *wh)
 #define HID_GET(hmd, HID, DATA, STR)                                                                                   \
 	do {                                                                                                           \
 		os_mutex_lock(&hmd->hid_lock);                                                                         \
-		int _ret = os_hid_get_feature(HID, DATA[0], DATA, sizeof(DATA));                                       \
+		int _ret = h_hid_get_feature(HID, DATA[0], DATA, sizeof(DATA));                                        \
 		os_mutex_unlock(&hmd->hid_lock);                                                                       \
 		if (_ret < 0) {                                                                                        \
 			WMR_ERROR(wh, "Get (%s): %i", STR, _ret);                                                      \
@@ -732,7 +732,7 @@ wmr_hmd_activate_reverb(struct wmr_hmd *wh)
 {
 	DRV_TRACE_MARKER();
 
-	struct os_hid_device *hid = wh->hid_control_dev;
+	struct h_hid_device *hid = wh->hid_control_dev;
 
 	WMR_TRACE(wh, "Activating HP Reverb G1/G2 HMD...");
 
@@ -806,7 +806,7 @@ wmr_hmd_screen_enable_reverb(struct wmr_hmd *wh, bool enable)
 {
 	DRV_TRACE_MARKER();
 
-	struct os_hid_device *hid = wh->hid_control_dev;
+	struct h_hid_device *hid = wh->hid_control_dev;
 
 	unsigned char cmd[2] = {0x04, 0x00};
 	if (enable) {
@@ -826,7 +826,7 @@ wmr_hmd_activate_odyssey_plus(struct wmr_hmd *wh)
 {
 	DRV_TRACE_MARKER();
 
-	struct os_hid_device *hid = wh->hid_control_dev;
+	struct h_hid_device *hid = wh->hid_control_dev;
 
 	WMR_TRACE(wh, "Activating Odyssey HMD...");
 
@@ -872,7 +872,7 @@ wmr_hmd_screen_enable_odyssey_plus(struct wmr_hmd *wh, bool enable)
 {
 	DRV_TRACE_MARKER();
 
-	struct os_hid_device *hid = wh->hid_control_dev;
+	struct h_hid_device *hid = wh->hid_control_dev;
 
 	unsigned char cmd[2] = {0x12, 0x00};
 	if (enable) {
@@ -907,13 +907,13 @@ wmr_config_command_sync(struct wmr_hmd *wh, unsigned char type, unsigned char *b
 {
 	DRV_TRACE_MARKER();
 
-	struct os_hid_device *hid = wh->hid_hololens_sensors_dev;
+	struct h_hid_device *hid = wh->hid_hololens_sensors_dev;
 
 	unsigned char cmd[64] = {0x02, type};
-	os_hid_write(hid, cmd, sizeof(cmd));
+	h_hid_write(hid, cmd, sizeof(cmd));
 
 	do {
-		int size = os_hid_read(hid, buf, len, 100);
+		int size = h_hid_read(hid, buf, len, 100);
 		if (size < 1) {
 			return -1;
 		}
@@ -930,11 +930,9 @@ wmr_read_config_part(struct wmr_hmd *wh, unsigned char type, unsigned char *data
 {
 	DRV_TRACE_MARKER();
 
-	unsigned char buf[33];
-	int offset = 0;
-	int size;
+	unsigned char buf[33] = {0};
 
-	size = wmr_config_command_sync(wh, 0x0b, buf, sizeof(buf));
+	int size = wmr_config_command_sync(wh, 0x0b, buf, sizeof(buf));
 	if (size != 33 || buf[0] != 0x02) {
 		WMR_ERROR(wh, "Failed to issue command 0b: %02x %02x %02x", buf[0], buf[1], buf[2]);
 		return -1;
@@ -946,6 +944,7 @@ wmr_read_config_part(struct wmr_hmd *wh, unsigned char type, unsigned char *data
 		return -1;
 	}
 
+	int offset = 0;
 	while (true) {
 		size = wmr_config_command_sync(wh, 0x08, buf, sizeof(buf));
 		if (size != 33 || (buf[1] != 0x01 && buf[1] != 0x02)) {
@@ -974,24 +973,20 @@ wmr_read_config_raw(struct wmr_hmd *wh, uint8_t **out_data, size_t *out_size)
 {
 	DRV_TRACE_MARKER();
 
-	unsigned char meta[84];
-	uint8_t *data;
-	int size;
-	int data_size;
-
-	size = wmr_read_config_part(wh, 0x06, meta, sizeof(meta));
+	unsigned char meta[84] = {0};
+	int size = wmr_read_config_part(wh, 0x06, meta, sizeof(meta));
 	WMR_DEBUG(wh, "(0x06, meta) => %d", size);
-
-	if (size < 0) {
-		return -1;
-	}
 
 	/*
 	 * No idea what the other 64 bytes of metadata are, but the first two
 	 * seem to be little endian size of the data store.
 	 */
-	data_size = meta[0] | (meta[1] << 8);
-	data = calloc(1, data_size + 1);
+	if (size < 2) {
+		return -1;
+	}
+
+	int data_size = meta[0] | (meta[1] << 8);
+	uint8_t *data = calloc(1, data_size + 1);
 	if (!data) {
 		return -1;
 	}
@@ -1219,7 +1214,7 @@ wmr_hmd_destroy(struct xrt_device *xdev)
 	os_cond_destroy(&wh->controller_status_cond);
 
 	if (wh->hid_hololens_sensors_dev != NULL) {
-		os_hid_destroy(wh->hid_hololens_sensors_dev);
+		h_hid_destroy(wh->hid_hololens_sensors_dev);
 		wh->hid_hololens_sensors_dev = NULL;
 	}
 
@@ -1228,7 +1223,7 @@ wmr_hmd_destroy(struct xrt_device *xdev)
 		if (wh->hmd_desc && wh->hmd_desc->deinit_func) {
 			wh->hmd_desc->deinit_func(wh);
 		}
-		os_hid_destroy(wh->hid_control_dev);
+		h_hid_destroy(wh->hid_control_dev);
 		wh->hid_control_dev = NULL;
 	}
 
@@ -1554,7 +1549,7 @@ wmr_hmd_guess_camera_orientation(struct wmr_hmd *wh)
 static int
 wmr_hmd_hand_track(struct wmr_hmd *wh,
                    struct t_stereo_camera_calibration *stereo_calib,
-                   struct xrt_hand_masks_sink *masks_sink,
+                   struct xrt_device_masks_sink *masks_sink,
                    struct xrt_slam_sinks **out_sinks,
                    struct xrt_device **out_device)
 {
@@ -1669,25 +1664,25 @@ static bool
 wmr_hmd_setup_trackers(struct wmr_hmd *wh, struct xrt_slam_sinks *out_sinks, struct xrt_device **out_handtracker)
 {
 	// We always have at least 3dof HMD tracking
-	bool dof3_enabled = true;
+	const bool dof3_enabled = true;
 
 	// Decide whether to initialize the SLAM tracker
-	bool slam_wanted = debug_get_bool_option_wmr_slam();
+	const bool slam_wanted = debug_get_bool_option_wmr_slam();
 #ifdef XRT_FEATURE_SLAM
-	bool slam_supported = true;
+	const bool slam_supported = true;
 #else
-	bool slam_supported = false;
+	const bool slam_supported = false;
 #endif
-	bool slam_enabled = slam_supported && slam_wanted;
+	const bool slam_enabled = slam_supported && slam_wanted;
 
 	// Decide whether to initialize the hand tracker
-	bool hand_wanted = debug_get_bool_option_wmr_handtracking();
+	const bool hand_wanted = debug_get_bool_option_wmr_handtracking();
 #ifdef XRT_BUILD_DRIVER_HANDTRACKING
-	bool hand_supported = true;
+	const bool hand_supported = true;
 #else
-	bool hand_supported = false;
+	const bool hand_supported = false;
 #endif
-	bool hand_enabled = hand_supported && hand_wanted;
+	const bool hand_enabled = hand_supported && hand_wanted;
 
 	wh->base.supported.orientation_tracking = dof3_enabled || slam_enabled;
 	wh->base.supported.position_tracking = slam_enabled;
@@ -1733,7 +1728,7 @@ wmr_hmd_setup_trackers(struct wmr_hmd *wh, struct xrt_slam_sinks *out_sinks, str
 	// Initialize hand tracker
 	struct xrt_slam_sinks *hand_sinks = NULL;
 	struct xrt_device *hand_device = NULL;
-	struct xrt_hand_masks_sink *masks_sink = slam_sinks ? slam_sinks->hand_masks : NULL;
+	struct xrt_device_masks_sink *masks_sink = slam_sinks ? slam_sinks->masks[0] : NULL;
 	if (wh->tracking.hand_enabled) {
 		int hand_status = wmr_hmd_hand_track(wh, stereo_calib, masks_sink, &hand_sinks, &hand_device);
 		if (hand_status != 0 || hand_sinks == NULL || hand_device == NULL) {
@@ -1746,7 +1741,7 @@ wmr_hmd_setup_trackers(struct wmr_hmd *wh, struct xrt_slam_sinks *out_sinks, str
 
 	// Setup sinks depending on tracking configuration
 	struct xrt_slam_sinks entry_sinks = {0};
-	if (slam_enabled && hand_enabled) {
+	if (slam_sinks && hand_sinks) {
 		struct xrt_frame_sink *entry_cam0_sink = NULL;
 		struct xrt_frame_sink *entry_cam1_sink = NULL;
 
@@ -1756,9 +1751,9 @@ wmr_hmd_setup_trackers(struct wmr_hmd *wh, struct xrt_slam_sinks *out_sinks, str
 		entry_sinks = *slam_sinks;
 		entry_sinks.cams[0] = entry_cam0_sink;
 		entry_sinks.cams[1] = entry_cam1_sink;
-	} else if (slam_enabled) {
+	} else if (slam_sinks) {
 		entry_sinks = *slam_sinks;
-	} else if (hand_enabled) {
+	} else if (hand_sinks) {
 		entry_sinks = *hand_sinks;
 	} else {
 		entry_sinks = (struct xrt_slam_sinks){0};
@@ -1816,8 +1811,8 @@ get_compositor_info_wmr(struct xrt_device *xdev,
 
 void
 wmr_hmd_create(enum wmr_headset_type hmd_type,
-               struct os_hid_device *hid_holo,
-               struct os_hid_device *hid_ctrl,
+               struct h_hid_device *hid_holo,
+               struct h_hid_device *hid_ctrl,
                struct xrt_prober_device *dev_holo,
                enum u_logging_level log_level,
                struct xrt_device **out_hmd,
@@ -2061,7 +2056,7 @@ bool
 wmr_hmd_send_controller_packet(struct wmr_hmd *hmd, const uint8_t *buffer, uint32_t buf_size)
 {
 	os_mutex_lock(&hmd->hid_lock);
-	int ret = os_hid_write(hmd->hid_hololens_sensors_dev, buffer, buf_size);
+	int ret = h_hid_write(hmd->hid_hololens_sensors_dev, buffer, buf_size);
 	os_mutex_unlock(&hmd->hid_lock);
 
 	return ret != -1 && (uint32_t)(ret) == buf_size;
@@ -2073,7 +2068,7 @@ int
 wmr_hmd_read_sync_from_controller(struct wmr_hmd *hmd, uint8_t *buffer, uint32_t buf_size, int timeout_ms)
 {
 	os_mutex_lock(&hmd->hid_lock);
-	int res = os_hid_read(hmd->hid_hololens_sensors_dev, buffer, buf_size, timeout_ms);
+	int res = h_hid_read(hmd->hid_hololens_sensors_dev, buffer, buf_size, timeout_ms);
 	os_mutex_unlock(&hmd->hid_lock);
 
 	return res;

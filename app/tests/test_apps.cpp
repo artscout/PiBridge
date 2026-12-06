@@ -224,6 +224,26 @@ TEST(steam_library_reads_every_library_and_skips_tools_and_unfinished_installs) 
     CHECK(lib.games[3].cover.isEmpty());
 }
 
+TEST(steam_library_counts_a_game_with_a_vr_runtime_in_its_folder_as_vr) {
+    // SteamVR's list names few games (2 of ~33 on a live machine, 2026-12-06): the folder decides too. Breadth first,
+    // so a deep data tree before the library does not use up the file budget (Elite Dangerous).
+    FakeSteam fs;
+    const QString desk = fs.lib2 + QStringLiteral("/steamapps/common/Desk Game");
+    for (int i = 0; i < 6; i++) {
+        writeAll(desk + QStringLiteral("/Data/a/b/c/d/f%1.bin").arg(i), "x");
+    }
+    writeAll(desk + QStringLiteral("/Products/x/Openvr/win64/openvr_api.dll"), "dll");
+    const SteamLibrary lib = readSteamLibrary(fs.root);
+    bool seen = false;
+    for (const SteamGame& g : lib.games) {
+        if (g.appId == QStringLiteral("900003")) {
+            seen = true;
+            CHECK(g.vr && g.api == SteamVrApi::OpenVr);
+        }
+    }
+    CHECK(seen);
+}
+
 TEST(steam_library_without_vr_list_or_steam) {
     FakeSteam fs;
     QFile::remove(fs.root + QStringLiteral("/config/steamapps.vrmanifest"));
@@ -679,7 +699,9 @@ struct LaunchRig {
     AppLauncher launcher{runner, procs, ready, [this] { return vrserver; }, QStringLiteral("/logs"),
                          [this] { return now; }};
     OwnApp app;
+    QStringList pointed; // the OpenXR runtime files the launcher pointed the system at (Steam games on Monado)
     LaunchRig() {
+        launcher.setOpenXrPointer([this](const QString& j) { pointed << j; });
         app.id = QStringLiteral("sim");
         app.name = QStringLiteral("Sim");
         app.exec = QStringLiteral("/games/sim");
@@ -855,6 +877,8 @@ namespace {
 struct FakeRuntime : AppRuntime {
     AppTarget t = AppTarget::Monado;
     MonadoReadiness m;
+    bool openvr = false; // the Monado build has st-openvr
+    bool monadoOpenVr() const override { return openvr; }
     bool canStart = true;
     QString cannot = QStringLiteral("SteamVR is running. Close it first.");
     int starts = 0;
@@ -910,8 +934,17 @@ TEST(monado_readiness_steps_in_plain_words) {
     in.message = QStringLiteral("Monado exited (code 1)");
     CHECK(evaluateMonadoReady(in).words == QStringLiteral("Tracking stopped: Monado exited (code 1)"));
     CHECK(steamBlockedWhy(AppTarget::SteamVr).isEmpty());
-    CHECK(steamBlockedWhy(AppTarget::Monado) ==
-          QStringLiteral("Steam games run through SteamVR; stop \"Monado directly\" on the Development page first."));
+    CHECK(steamBlockedWhy(AppTarget::SteamVr, SteamVrApi::OpenVr).isEmpty());
+    // Monado: an OpenXR game (or one whose API is not known) starts on the active runtime; a game with the SteamVR
+    // API only with the Monado build's OpenVR client
+    CHECK(steamBlockedWhy(AppTarget::Monado).isEmpty());
+    CHECK(steamBlockedWhy(AppTarget::Monado, SteamVrApi::OpenXr).isEmpty());
+    CHECK(steamBlockedWhy(AppTarget::Monado, SteamVrApi::Both).isEmpty());
+    CHECK(steamBlockedWhy(AppTarget::Monado, SteamVrApi::OpenVr, true).isEmpty());
+    CHECK(steamBlockedWhy(AppTarget::Monado, SteamVrApi::OpenVr) ==
+          QStringLiteral("This game uses the SteamVR API (OpenVR) and there is no OpenVR client for Monado "
+                         "(xrizer, or st-openvr in the Monado build), so it cannot start on Monado; install xrizer "
+                         "or switch the VR backend to SteamVR to play it."));
     CHECK(monadoSocketPath(QStringLiteral("/run/user/1")) == QStringLiteral("/run/user/1/monado_comp_ipc"));
 }
 
@@ -1062,20 +1095,69 @@ TEST(monado_mode_errors_cancel_and_timeout) {
     }
 }
 
-TEST(monado_mode_refuses_steam_games_without_starting_anything) {
+TEST(monado_mode_refuses_openvr_steam_games_without_the_openvr_client) {
     LaunchRig r;
     FakeRuntime rt;
     rt.set(RecState::Recording);
     r.launcher.setRuntime(&rt);
-    CHECK(!r.launcher.launchSteam(QStringLiteral("620980"), true));
-    CHECK(!r.launcher.launchSteam(QStringLiteral("8"), false));
+    CHECK(!r.launcher.launchSteam(QStringLiteral("620980"), true, SteamVrApi::OpenVr));
     CHECK(r.runner.calls.empty());
     const AppRunState s = r.launcher.steamState(QStringLiteral("620980"), {});
-    CHECK(s.run == AppRun::Error && s.message == steamBlockedWhy(AppTarget::Monado));
+    CHECK(s.run == AppRun::Error && s.message == steamBlockedWhy(AppTarget::Monado, SteamVrApi::OpenVr));
+    CHECK(r.launcher.steamBlocked(SteamVrApi::OpenVr) == s.message);
+    // with the client: it starts, and the OpenXR runtime points at Monado too (xrizer reaches Monado through it)
+    rt.openvr = true;
+    CHECK(r.launcher.steamBlocked(SteamVrApi::OpenVr).isEmpty());
+    CHECK(r.launcher.launchSteam(QStringLiteral("620980"), true, SteamVrApi::OpenVr));
+    CHECK(r.runner.calls.size() == 1 && r.runner.calls[0].line() == QStringLiteral("steam steam://rungameid/620980"));
+    CHECK(!r.pointed.isEmpty());
     // SteamVR mode: unchanged
     rt.t = AppTarget::SteamVr;
     CHECK(r.launcher.launchSteam(QStringLiteral("8"), false));
-    CHECK(r.runner.calls.size() == 1 && r.runner.calls[0].line() == QStringLiteral("steam steam://rungameid/8"));
+    CHECK(r.runner.calls.size() == 2 && r.runner.calls[1].line() == QStringLiteral("steam steam://rungameid/8"));
+}
+
+TEST(monado_mode_starts_openxr_steam_games_once_monado_is_ready) {
+    LaunchRig r;
+    FakeRuntime rt;
+    r.launcher.setRuntime(&rt);
+    // Monado ready: the active OpenXR runtime is pointed at it, then Steam starts the game
+    rt.set(RecState::Recording);
+    CHECK(r.launcher.launchSteam(QStringLiteral("620980"), true, SteamVrApi::OpenXr));
+    CHECK(r.runner.calls.size() == 1 && r.runner.calls[0].line() == QStringLiteral("steam steam://rungameid/620980"));
+    CHECK(r.pointed == QStringList{QStringLiteral("/m/openxr_monado-dev.json")});
+    CHECK(r.launcher.steamState(QStringLiteral("620980"), {}).run == AppRun::Starting);
+    // tracking off: Play starts it and waits, the tile shows Monado's words, then the game starts
+    rt.set(RecState::Idle);
+    rt.m = evaluateMonadoReady(MonadoInputs{QStringLiteral("/m/openxr_monado-dev.json"), RecState::Idle, false, true, {}});
+    CHECK(r.launcher.launchSteam(QStringLiteral("8"), true, SteamVrApi::Both));
+    CHECK(rt.starts == 1);
+    AppRunState s = r.launcher.steamState(QStringLiteral("8"), {});
+    CHECK(s.run == AppRun::StartingTracking && s.message == QStringLiteral("Starting tracking..."));
+    CHECK(r.runner.calls.size() == 1);
+    r.launcher.pollMonado();
+    CHECK(r.launcher.steamState(QStringLiteral("8"), {}).run == AppRun::StartingTracking);
+    rt.set(RecState::Recording);
+    r.launcher.pollMonado();
+    CHECK(r.runner.calls.size() == 2 && r.runner.calls[1].line() == QStringLiteral("steam steam://rungameid/8"));
+    CHECK(r.pointed.size() == 2);
+    // a non-VR game starts at once, whatever Monado does
+    rt.set(RecState::Idle);
+    CHECK(r.launcher.launchSteam(QStringLiteral("9"), false));
+    CHECK(r.runner.calls.size() == 3);
+    // Cancel while waiting, and the wait gives up when the session fails
+    rt.set(RecState::Starting);
+    CHECK(r.launcher.launchSteam(QStringLiteral("10"), true, SteamVrApi::OpenXr));
+    CHECK(r.launcher.steamState(QStringLiteral("10"), {}).run == AppRun::StartingTracking);
+    CHECK(r.launcher.cancelSteam(QStringLiteral("10")));
+    CHECK(r.launcher.steamState(QStringLiteral("10"), {}).run == AppRun::Idle);
+    CHECK(r.launcher.launchSteam(QStringLiteral("11"), true, SteamVrApi::OpenXr));
+    rt.set(RecState::Failed);
+    rt.m.words = QStringLiteral("Tracking stopped: Monado exited (code 1)");
+    r.launcher.pollMonado();
+    s = r.launcher.steamState(QStringLiteral("11"), {});
+    CHECK(s.run == AppRun::Error && s.message == QStringLiteral("Tracking stopped: Monado exited (code 1)"));
+    CHECK(r.runner.calls.size() == 3);
 }
 
 TEST(inside_out_starts_steamvr_through_tracking_never_through_steam) {

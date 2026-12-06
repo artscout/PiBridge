@@ -305,6 +305,23 @@ struct HeadParams {
     /// A desk drift is 3 mm/s and 0.1-0.2 deg/s, far under. PIMAX_SLAM_STILL_TRK = the speed (0 = off).
     double still_trk_speed = 0.015;
     double still_trk_rate = 0.5 * 3.14159265358979323846264338327950288 / 180.0;
+    /// PiBridge (2026-12-06): that veto holds only while the IMU has been desk-quiet for less than this (s). A worn
+    /// head is never desk-quiet for long; a headset quiet for longer lies on the desk, and its tracker's motion is
+    /// drift or a runaway (live 2026-12-05 13:03: a fresh landmark-less tracker ran away at 0.06 m/s^2, the veto took
+    /// that for head motion, the hold released and the output followed it to -27 m). 0 = the veto always ...
+    double still_trk_veto_s = 3.0;
+    /// ... and only for tracker speeds under this (m/s): no lean of a desk-quiet head is faster, a runaway soon is.
+    double still_trk_runaway = 0.3;
+    /// Runaway and restart guards (slam::GuardParams; PIBRIDGE_SLAM_GUARD=0 turns them off).
+    slam::GuardParams guard{};
+    /// A tracker restart (and the first start) waits for an IMU this quiet: the largest bias-corrected gyro rate
+    /// (rad/s) and the accelerometer's per-axis standard deviation (m/s^2) over reset_quiet_window_ns (Basalt takes
+    /// the accelerometer for gravity and the head for at rest when it sets its filter up).
+    double reset_quiet_gyro_max = 0.3;
+    /// See reset_quiet_gyro_max.
+    double reset_quiet_accel_std = 0.2;
+    /// See reset_quiet_gyro_max.
+    std::int64_t reset_quiet_window_ns = 300'000'000;
     /// Exact pose freeze (PIMAX_SLAM_FREEZE, 0 = off): while the headset lies still and the bias-corrected gyro stays
     /// under freeze_gyro_on, the output pose (position AND orientation) is one fixed value with zero velocities. It
     /// ends when the gyro passes freeze_gyro_off (hysteresis) or the still state ends, and the pose then slides on
@@ -450,6 +467,11 @@ public:
     slam::TrackOutput update(std::int64_t now_ns, std::optional<VioSample> s);
     /// The headset counted as lying still at the last update (desk-quiet; never a worn head).
     bool is_still() const { return still_; }
+    /// PiBridge (2026-12-06): the IMU was quiet enough at the last update for the tracker to be set up (HeadParams
+    /// reset_quiet_*): the first frame set waits for it, a reset after a loss too (slam::GuardParams::reset_wait_ns).
+    bool init_quiet() const { return init_quiet_; }
+    /// A tracker reset is due and waits for a quiet IMU.
+    bool reset_waiting() const { return sup.reset_waiting(); }
     /// Current gravity tilt correction (world-frame rotation applied to the tracked output).
     Quat tilt() const { return tilt_; }
     /// Camera image brightness (auto-exposure trimmed mean 0..255 of the darker pair; nullopt = unknown): a dark image
@@ -516,6 +538,10 @@ private:
     double speed_ = 0.0;
     double ang_speed_ = 0.0;
     bool still_ = false;
+    // PiBridge (2026-12-06): since when the IMU has been desk-quiet (nullopt = it is not), and whether it is quiet
+    // enough for a tracker restart (init_quiet()).
+    std::optional<std::int64_t> quiet_since_ns_;
+    bool init_quiet_ = false;
     // Exact freeze engaged, and the pose it holds.
     bool freeze_on_ = false;
     std::optional<Rel> frozen_;

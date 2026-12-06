@@ -410,6 +410,29 @@ oxr_session_enumerate_formats(struct oxr_logger *log,
 	                    oxr_session_success_result(sess));
 }
 
+#ifdef OXR_HAVE_EXT_enumerate_swapchain_formats2
+XrResult
+oxr_session_enumerate_formats2(struct oxr_logger *log,
+                               struct oxr_session *sess,
+                               XrSwapchainFormatsEnumerateInfoEXT *enumerateInfo,
+                               uint32_t formatCapacityInput,
+                               uint32_t *formatCountOutput,
+                               int64_t *formats)
+{
+	if (enumerateInfo == NULL) {
+		return oxr_error(log, XR_ERROR_VALIDATION_FAILURE, "(enumerateInfo == NULL) cannot be null");
+	}
+	if (enumerateInfo->type != XR_TYPE_SWAPCHAIN_FORMATS_ENUMERATE_INFO_EXT) {
+		return oxr_error(log, XR_ERROR_VALIDATION_FAILURE, "(enumerateInfo->type) invalid");
+	}
+	if (enumerateInfo->next != NULL) {
+		return oxr_error(log, XR_ERROR_VALIDATION_FAILURE, "(enumerateInfo->next) must be NULL");
+	}
+
+	return oxr_session_enumerate_formats(log, sess, formatCapacityInput, formatCountOutput, formats);
+}
+#endif
+
 XrResult
 oxr_session_begin(struct oxr_logger *log, struct oxr_session *sess, const XrSessionBeginInfo *beginInfo)
 {
@@ -734,9 +757,9 @@ oxr_session_poll(struct oxr_logger *log, struct oxr_session *sess)
 			break;
 		case XRT_SESSION_EVENT_PERFORMANCE_CHANGE:
 #ifdef OXR_HAVE_EXT_performance_settings
-			oxr_event_push_XrEventDataPerfSettingsEXTX(
-			    log, sess, xse.performance.domain, xse.performance.sub_domain, xse.performance.from_level,
-			    xse.performance.to_level);
+			oxr_event_push_XrEventDataPerfSettingsEXT(log, sess, xse.performance.domain,
+			                                          xse.performance.sub_domain,
+			                                          xse.performance.from_level, xse.performance.to_level);
 #endif // OXR_HAVE_EXT_performance_settings
 			break;
 		case XRT_SESSION_EVENT_PASSTHRU_STATE_CHANGE:
@@ -1255,7 +1278,7 @@ oxr_session_allocate_and_init(struct oxr_logger *log,
 	}
 
 	// Needs to happen early due to mutex.
-	ret = oxr_session_action_context_init(&sess->action_context);
+	ret = oxr_session_action_context_init(&sess->action_context, sys->xsysd, sys->xso);
 	if (ret != XR_SUCCESS) {
 		return oxr_error(log, ret, "Failed to initialize action context");
 	}
@@ -1312,7 +1335,7 @@ oxr_create_xrt_session_and_native_compositor(struct oxr_logger *log,
                                              const struct xrt_session_info *xsi,
                                              struct oxr_session *sess)
 {
-	if (sess->sys->xsysc == NULL) {
+	if (sess == NULL || sess->sys == NULL || sess->sys->xsysc == NULL) {
 		return oxr_error(log, XR_ERROR_RUNTIME_FAILURE,
 		                 "The system compositor wasn't created, can't create native compositor!");
 	}
@@ -1546,6 +1569,10 @@ oxr_session_create_impl(struct oxr_logger *log,
 		ret = oxr_session_allocate_and_init(log, sys, OXR_SESSION_GRAPHICS_EXT_HEADLESS, out_session);
 		OXR_CHECK_XR_SUCCESS(log, ret, "Failed to allocate session");
 
+		if (*out_session == NULL) {
+			return oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "Failed to allocate session");
+		}
+
 		(*out_session)->compositor = NULL;
 		(*out_session)->create_swapchain = NULL;
 
@@ -1592,6 +1619,8 @@ oxr_session_create(struct oxr_logger *log,
 			(void)cleanup_result;
 		}
 		return ret;
+	} else if (sess == NULL) {
+		return oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "Failed to create XrSession");
 	}
 
 	int64_t now = os_monotonic_get_ns();

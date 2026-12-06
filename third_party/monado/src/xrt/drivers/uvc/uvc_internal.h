@@ -58,6 +58,8 @@ struct uvc_fs
 	bool skip_frame;
 	//! The current sequence ID of this stream.
 	uint64_t sequence_id;
+	//! The amount of frames dropped due to a timestamp callback failure.
+	uint64_t frames_dropped_from_timestamp_callback;
 
 	//! Time at which we started skipping frames
 	timepoint_ns skip_frame_start;

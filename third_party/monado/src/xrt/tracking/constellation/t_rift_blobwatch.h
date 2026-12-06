@@ -49,6 +49,10 @@ struct t_rift_blobwatch_params
 	 * large areas of brightness, such as the sun or a window, from being considered as a single large blob.
 	 */
 	uint16_t max_blob_width;
+	/*!
+	 * The camera calibration of the camera this refers to.
+	 */
+	struct t_camera_calibration camera_calibration;
 };
 
 /*!
@@ -60,17 +64,6 @@ t_rift_blobwatch_create(const struct t_rift_blobwatch_params *params,
                         struct t_blob_sink *blob_sink,
                         struct xrt_frame_sink **out_frame_sink,
                         struct t_blobwatch **out_blobwatch);
-
-#ifdef XRT_FEATURE_RERUN
-/*!
- * Sets data to allow the blobwatch to send data to Rerun.
- */
-void
-t_rift_blobwatch_set_rerun_data(struct t_blobwatch *tbw,
-                                struct t_constellation_tracker *tracker,
-                                uint32_t mosaic_index,
-                                uint32_t camera_index);
-#endif
 
 #ifdef __cplusplus
 }

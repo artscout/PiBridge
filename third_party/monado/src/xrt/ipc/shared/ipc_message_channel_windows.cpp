@@ -51,6 +51,23 @@
  *
  */
 
+/*!
+ * Handles go over the pipe as 64-bit values so 32- and 64-bit processes agree. Only the lower 32 bits are
+ * significant between them, and sign-extending keeps INVALID_HANDLE_VALUE valid.
+ */
+static int64_t
+handle_to_wire(HANDLE handle)
+{
+	return static_cast<int64_t>(reinterpret_cast<intptr_t>(handle));
+}
+
+//! Inverse of @ref handle_to_wire.
+static HANDLE
+handle_from_wire(int64_t wire)
+{
+	return reinterpret_cast<HANDLE>(static_cast<intptr_t>(wire));
+}
+
 static HANDLE
 open_target_process_dup_handle(struct ipc_message_channel *imc)
 {
@@ -142,7 +159,19 @@ ipc_receive_handles(
 	if (rc != XRT_SUCCESS) {
 		return rc;
 	}
-	return ipc_receive(imc, out_handles, handle_count * sizeof(*out_handles));
+	if (!handle_count) {
+		return ipc_receive(imc, out_handles, 0);
+	}
+
+	std::vector<int64_t> wire(handle_count);
+	rc = ipc_receive(imc, wire.data(), wire.size() * sizeof(*wire.data()));
+	if (rc != XRT_SUCCESS) {
+		return rc;
+	}
+	for (uint32_t i = 0; i < handle_count; i++) {
+		out_handles[i] = handle_from_wire(wire[i]);
+	}
+	return XRT_SUCCESS;
 }
 
 xrt_result_t
@@ -166,7 +195,7 @@ ipc_send_handles(
 	}
 
 	HANDLE current_process = GetCurrentProcess();
-	std::vector<HANDLE> v;
+	std::vector<int64_t> v;
 	v.reserve(handle_count);
 	for (uint32_t i = 0; i < handle_count; i++) {
 		HANDLE handle;
@@ -180,7 +209,7 @@ ipc_send_handles(
 			CloseHandle(target_process);
 			return XRT_ERROR_IPC_FAILURE;
 		}
-		v.push_back(handle);
+		v.push_back(handle_to_wire(handle));
 	}
 	CloseHandle(target_process);
 	return ipc_send(imc, v.data(), v.size() * sizeof(*v.data()));

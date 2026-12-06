@@ -325,96 +325,6 @@ prepare_mock_image_locked(struct vk_bundle *vk, VkCommandBuffer cmd, VkImage dst
 
 /*
  *
- * Scratch image.
- *
- */
-
-XRT_CHECK_RESULT static bool
-create_scratch_image_and_view(struct vk_bundle *vk, VkExtent2D extent, struct render_scratch_color_image *rsci)
-{
-	VkResult ret;
-
-	VkFormat srgb_format = VK_FORMAT_R8G8B8A8_SRGB;
-	VkFormat unorm_format = VK_FORMAT_R8G8B8A8_UNORM;
-	VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
-
-	VkDeviceMemory device_memory = VK_NULL_HANDLE;
-	VkImage image = VK_NULL_HANDLE;
-	VkImageView srgb_view = VK_NULL_HANDLE;
-	VkImageView unorm_view = VK_NULL_HANDLE;
-
-	// Both usages are common.
-	VkImageUsageFlags unorm_usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-
-	// Very few cards support SRGB storage.
-	VkImageUsageFlags srgb_usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-
-	// Combination of both.
-	VkImageUsageFlags image_usage = unorm_usage | srgb_usage;
-
-	ret = vk_create_image_mutable_rgba( //
-	    vk,                             // vk_bundle
-	    extent,                         // extent
-	    image_usage,                    // usage
-	    &device_memory,                 // out_device_memory
-	    &image);                        // out_image
-	VK_CHK_WITH_RET(ret, "vk_create_image_mutable_rgba", false);
-
-	VK_NAME_DEVICE_MEMORY(vk, device_memory, "render_scratch_color_image device_memory");
-	VK_NAME_IMAGE(vk, image, "render_scratch_color_image image");
-
-	VkImageSubresourceRange subresource_range = {
-	    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-	    .baseMipLevel = 0,
-	    .levelCount = VK_REMAINING_MIP_LEVELS,
-	    .baseArrayLayer = 0,
-	    .layerCount = VK_REMAINING_ARRAY_LAYERS,
-	};
-
-	ret = vk_create_view_usage( //
-	    vk,                     // vk_bundle
-	    image,                  // image
-	    view_type,              // type
-	    srgb_format,            // format
-	    srgb_usage,             // image_usage
-	    subresource_range,      // subresource_range
-	    &srgb_view);            // out_image_view
-	VK_CHK_WITH_RET(ret, "vk_create_view_usage", false);
-
-	VK_NAME_IMAGE_VIEW(vk, srgb_view, "render_scratch_color_image image view srgb");
-
-	ret = vk_create_view_usage( //
-	    vk,                     // vk_bundle
-	    image,                  // image
-	    view_type,              // type
-	    unorm_format,           // format
-	    unorm_usage,            // image_usage
-	    subresource_range,      // subresource_range
-	    &unorm_view);           // out_image_view
-	VK_CHK_WITH_RET(ret, "vk_create_view_usage", false);
-
-	VK_NAME_IMAGE_VIEW(vk, unorm_view, "render_scratch_color_image image view unorm");
-
-	rsci->device_memory = device_memory;
-	rsci->image = image;
-	rsci->srgb_view = srgb_view;
-	rsci->unorm_view = unorm_view;
-
-	return true;
-}
-
-static void
-teardown_scratch_color_image(struct vk_bundle *vk, struct render_scratch_color_image *rsci)
-{
-	D(ImageView, rsci->unorm_view);
-	D(ImageView, rsci->srgb_view);
-	D(Image, rsci->image);
-	DF(Memory, rsci->device_memory);
-}
-
-
-/*
- *
  * 'Exported' renderer functions.
  *
  */
@@ -1086,7 +996,7 @@ render_resources_get_timestamps(struct render_resources *r, uint64_t *out_gpu_st
 	struct vk_bundle *vk = r->vk;
 	VkResult ret = VK_SUCCESS;
 
-	// Simple pre-check, needed by vk_convert_timestamps_to_host_ns.
+	// Simple pre-check, needed by vk_convert_device_timestamps_to_host_ns.
 	if (!vk->has_EXT_calibrated_timestamps && !vk->has_KHR_calibrated_timestamps) {
 		return false;
 	}
@@ -1114,7 +1024,7 @@ render_resources_get_timestamps(struct render_resources *r, uint64_t *out_gpu_st
 	 * Convert from GPU context to CPU context, has to be
 	 * done fairly quickly after timestamps has been made.
 	 */
-	ret = vk_convert_timestamps_to_host_ns(vk, 2, timestamps);
+	ret = vk_convert_device_timestamps_to_host_ns(vk, 2, timestamps);
 	if (ret != VK_SUCCESS) {
 		return false;
 	}
@@ -1169,51 +1079,4 @@ render_resources_get_duration(struct render_resources *r, uint64_t *out_gpu_dura
 	*out_gpu_duration_ns = (uint64_t)(duration_ticks * vk->features.timestamp_period);
 
 	return true;
-}
-
-
-/*
- *
- * 'Exported' scratch functions.
- *
- */
-
-bool
-render_scratch_images_ensure(struct render_resources *r, struct render_scratch_images *rsi, VkExtent2D extent)
-{
-	if (rsi->extent.width == extent.width &&         //
-	    rsi->extent.height == extent.height &&       //
-	    rsi->color[0].srgb_view != VK_NULL_HANDLE && //
-	    rsi->color[0].unorm_view != VK_NULL_HANDLE) {
-		return true;
-	}
-
-	render_scratch_images_fini(r, rsi);
-
-	for (uint32_t i = 0; i < r->view_count; i++) {
-		bool bret = create_scratch_image_and_view( //
-		    r->vk,                                 //
-		    extent,                                //
-		    &rsi->color[i]);                       //
-		if (!bret) {
-			render_scratch_images_fini(r, rsi);
-			return false;
-		}
-	}
-
-	rsi->extent = extent;
-
-	return true;
-}
-
-void
-render_scratch_images_fini(struct render_resources *r, struct render_scratch_images *rsi)
-{
-	struct vk_bundle *vk = r->vk;
-
-	for (uint32_t i = 0; i < r->view_count; i++) {
-		teardown_scratch_color_image(vk, &rsi->color[i]);
-	}
-
-	U_ZERO(&rsi->extent);
 }

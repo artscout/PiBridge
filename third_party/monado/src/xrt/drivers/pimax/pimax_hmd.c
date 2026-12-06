@@ -961,18 +961,6 @@ pimax_hmd_end_feature(struct xrt_device *xdev, enum xrt_device_feature_type type
 	return XRT_SUCCESS;
 }
 
-static struct xrt_binding_input_pair eye_gaze_inputs_pimax[] = {
-    {XRT_INPUT_GENERIC_EYE_GAZE_POSE, XRT_INPUT_GENERIC_EYE_GAZE_POSE},
-};
-
-static struct xrt_binding_profile pimax_hmd_binding_profiles[] = {
-    {
-        .name = XRT_DEVICE_EYE_GAZE_INTERACTION,
-        .inputs = eye_gaze_inputs_pimax,
-        .input_count = ARRAY_SIZE(eye_gaze_inputs_pimax),
-    },
-};
-
 static xrt_result_t
 pimax_hmd_get_view_poses(struct xrt_device *xdev,
                          const struct xrt_vec3 *default_eye_relation,
@@ -1091,8 +1079,6 @@ pimax_hmd_create(const char *name, struct xrt_device *out_ctrls[2])
 		hmd->base.supported.eye_gaze = true;
 		hmd->base.begin_feature = pimax_hmd_begin_feature;
 		hmd->base.end_feature = pimax_hmd_end_feature;
-		hmd->base.binding_profiles = pimax_hmd_binding_profiles;
-		hmd->base.binding_profile_count = ARRAY_SIZE(pimax_hmd_binding_profiles);
 		HMD_INFO(hmd, "PIMAX_EYE=1: eye gaze pose exposed (XR_EXT_eye_gaze_interaction)");
 	}
 

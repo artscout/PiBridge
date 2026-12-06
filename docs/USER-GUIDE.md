@@ -152,9 +152,12 @@ Your Steam games and your own programs, shown as cover tiles like a game library
 - **ADD APP...** adds a program of your own: its path, arguments, working folder, environment and icon, and whether to
   use foveated rendering (quad views) for it. **EDIT** on its tile changes it later.
 - **PLAY** on a tile. If VR is not running yet, PiBridge starts it first and waits until it is fully ready, then
-  launches the game. Your own apps show **STOP** while running. On the Monado backend Steam games show **NEEDS
-  STEAMVR** and stay off; your own OpenXR programs run on Monado. (PiBridge World's Apps page in the headset can also
-  start Steam's OpenXR games, switching the system's OpenXR runtime for them.)
+  launches the game. Your own apps show **STOP** while running. On the Monado backend Steam games run on Monado
+  too, without SteamVR: OpenXR games directly, games made for SteamVR through **xrizer**, which PiBridge ships and
+  puts in place for the session (it turns their SteamVR calls into OpenXR). Most such games work; some may not yet
+  (xrizer is young): play those on the SteamVR backend. Only without xrizer do they show **NEEDS STEAMVR**.
+  (PiBridge World's Apps page in the headset lists and starts Steam games too: **Find Steam games** once, and the
+  list stays for the next time.)
 
 ### VR Home
 

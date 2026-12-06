@@ -49,8 +49,13 @@ session: with OpenXR on and SteamVR as the system runtime, Godot would start Ste
   Crystal controllers; on Valve Index controllers the **left** system button (the right one is the recenter button),
   or the left B:
   - *Apps*: tiles with **Run** and **Edit**: your apps (PiBridge's `~/.config/pibridge/apps.toml`, the same list as
-    the app's Apps page) and the Steam games that use OpenXR (games with only the SteamVR API cannot run on Monado and are not listed). A Steam game starts
-    through Steam, with the system's OpenXR runtime pointed at this Monado first (the app's VR backend choice sets it).
+    the app's Apps page) and the installed Steam VR games, 4 to a row. **Find Steam games** (later **Look again**)
+    walks every Steam library on a thread (breadth first, up to 100 000 entries: the runtime libraries sit near the
+    top of a game's folder) and reads which API each game has (OpenXR loader / openvr_api); the list is kept in
+    `~/.config/pibridge/steam-games.json`, so the page has it at once on the next start, and a manifest copied into two
+    libraries is listed once. OpenXR games always; games with the SteamVR API (tile *Steam · OpenVR*) while the
+    session's OpenVR client is in place (xrizer, [app.md](app.md) "Steam games"). A Steam game starts through Steam,
+    with the system's OpenXR runtime pointed at this Monado first (both kinds: xrizer reaches Monado through it).
     *Add an app*: a name and the program, typed with the keyboard on the panel (Shift lit while on, for one capital;
     the keyboard closes with the page).
   - *Headset*: IPD (the lens motors at once), volume, refresh rate and lens profile (after restart).

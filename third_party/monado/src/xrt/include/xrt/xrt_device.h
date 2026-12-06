@@ -49,6 +49,16 @@ struct xrt_device_id
 };
 
 /*!
+ * Value of an @ref xrt_device_id that has not been assigned.
+ *
+ * @ingroup xrt_iface
+ * @relates xrt_device_id
+ */
+// clang-format off
+#define XRT_DEVICE_ID_INVALID XRT_C11_COMPOUND(struct xrt_device_id){0}
+// clang-format on
+
+/*!
  * A per-lens/display view information.
  *
  * @ingroup xrt_iface
@@ -133,6 +143,23 @@ struct xrt_device_compositor_info
 	 * @note alignas for 32 bit client support, see @ref ipc-design
 	 */
 	XRT_ALIGNAS(8) int64_t scanout_time_ns;
+
+	/*!
+	 * Whether or not the device has an estimation on the @ref first_pixel_out_to_photons_ns field.
+	 */
+	bool has_first_pixel_out_to_photons;
+	/*!
+	 * The time between when the first pixel is scanned out, and when photons are emitted to the display.
+	 * A device may choose to update this at will, and so the value read here should be polled whenever it is needed
+	 * instead of being cached.
+	 *
+	 * This is used to fine-tune when poses are predicted for a display time.
+	 *
+	 * Any value 0 or higher is valid, with negative values being treated as if there was no value present.
+	 *
+	 * @note alignas for 32 bit client support, see @ref ipc-design
+	 */
+	XRT_ALIGNAS(8) int64_t first_pixel_out_to_photons_ns;
 };
 
 /*!
@@ -247,45 +274,6 @@ struct xrt_output
 
 
 /*!
- * A binding pair, going @p from a binding point to a @p device input.
- *
- * @ingroup xrt_iface
- */
-struct xrt_binding_input_pair
-{
-	enum xrt_input_name from;   //!< From which name.
-	enum xrt_input_name device; //!< To input on the device.
-};
-
-/*!
- * A binding pair, going @p from a binding point to a @p device output.
- *
- * @ingroup xrt_iface
- */
-struct xrt_binding_output_pair
-{
-	enum xrt_output_name from;   //!< From which name.
-	enum xrt_output_name device; //!< To output on the device.
-};
-
-/*!
- * A binding profile, has lists of binding pairs to goes from device in @p name
- * to the device it hangs off on.
- *
- * @ingroup xrt_iface
- */
-struct xrt_binding_profile
-{
-	//! Device this binding emulates.
-	enum xrt_device_name name;
-
-	struct xrt_binding_input_pair *inputs;
-	size_t input_count;
-	struct xrt_binding_output_pair *outputs;
-	size_t output_count;
-};
-
-/*!
  * Higher level features for devices.
  */
 enum xrt_device_feature_type
@@ -373,11 +361,6 @@ struct xrt_device
 
 	//! Always set, pointing to the tracking system for this device.
 	struct xrt_tracking_origin *tracking_origin;
-
-	//! Number of bindings in xrt_device::binding_profiles
-	size_t binding_profile_count;
-	// Array of alternative binding profiles.
-	struct xrt_binding_profile *binding_profiles;
 
 	//! Number of inputs.
 	size_t input_count;

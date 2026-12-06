@@ -86,7 +86,7 @@ rift_s_hmd_handle_report(struct rift_s_hmd *hmd, timepoint_ns local_ts, rift_s_h
 		/* Avoid wrap-around on 32-bit device times */
 		dt = report->timestamp - hmd->last_imu_timestamp32;
 	} else {
-		hmd->last_imu_timestamp_ns = (timepoint_ns)(report->timestamp) * OS_NS_PER_USEC;
+		hmd->last_imu_timestamp_ns = (timepoint_ns)(report->timestamp) * U_TIME_1US_IN_NS;
 		hmd->last_imu_timestamp32 = report->timestamp;
 	}
 
@@ -95,7 +95,7 @@ rift_s_hmd_handle_report(struct rift_s_hmd *hmd, timepoint_ns local_ts, rift_s_h
 	 * is USB packet arrival time, which is after the last IMU sample was captured,
 	 * so calculate the correct imu timestamp accordingly */
 	uint64_t packet_duration_us = (n_samples - 1) * TICK_LEN_US + dt;
-	uint64_t end_imu_timestamp_ns = hmd->last_imu_timestamp_ns + (OS_NS_PER_USEC * packet_duration_us);
+	uint64_t end_imu_timestamp_ns = hmd->last_imu_timestamp_ns + (U_TIME_1US_IN_NS * packet_duration_us);
 
 	rift_s_tracker_clock_update(hmd->tracker, end_imu_timestamp_ns, local_ts);
 
@@ -143,7 +143,7 @@ rift_s_hmd_handle_report(struct rift_s_hmd *hmd, timepoint_ns local_ts, rift_s_h
 		// Send the sample to the pose tracker
 		rift_s_tracker_imu_update(hmd->tracker, hmd->last_imu_timestamp_ns, &accel, &gyro);
 
-		hmd->last_imu_timestamp_ns += (uint64_t)dt * OS_NS_PER_USEC;
+		hmd->last_imu_timestamp_ns += (uint64_t)dt * U_TIME_1US_IN_NS;
 		hmd->last_imu_timestamp32 += dt;
 		dt = TICK_LEN_US;
 	}
@@ -159,7 +159,7 @@ rift_s_compute_distortion(struct xrt_device *xdev, uint32_t view, float u, float
 
 #if 0
 static int
-dump_fw_block(struct os_hid_device *handle, uint8_t block_id) {
+dump_fw_block(struct h_hid_device *handle, uint8_t block_id) {
 	int res;
 	char *data = NULL;
 	int len;
@@ -229,7 +229,7 @@ rift_s_hmd_create(struct rift_s_system *sys, const unsigned char *hmd_serial_no,
 
 	hmd->last_imu_timestamp_ns = 0;
 
-	struct os_hid_device *hid_hmd = rift_s_system_hid_handle(hmd->sys);
+	struct h_hid_device *hid_hmd = rift_s_system_hid_handle(hmd->sys);
 
 	RIFT_S_DEBUG("Configuring firmware provided proximity sensor threshold %u", config->proximity_threshold);
 
@@ -346,7 +346,7 @@ rift_s_hmd_set_proximity(struct rift_s_hmd *hmd, bool prox_sensor)
 {
 	/* Enable the screen if the prox sensor is triggered, or turn it off otherwise. */
 	if (prox_sensor != hmd->display_on) {
-		struct os_hid_device *hid_hmd = rift_s_system_hid_handle(hmd->sys);
+		struct h_hid_device *hid_hmd = rift_s_system_hid_handle(hmd->sys);
 
 		rift_s_set_screen_enable(hid_hmd, prox_sensor);
 		hmd->display_on = prox_sensor;

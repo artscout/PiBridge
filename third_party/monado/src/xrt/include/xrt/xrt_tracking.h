@@ -12,14 +12,18 @@
 
 #define XRT_TRACKING_NAME_LEN 256
 
-#define XRT_TRACKING_MAX_CAMS 8
-#define XRT_TRACKING_FOR_EACH_CAM(_) _(0) _(1) _(2) _(3) _(4) _(5) _(6) _(7)
+#define XRT_TRACKING_MAX_FRAME_SOURCES 8
+#define XRT_TRACKING_FOR_EACH_FRAME_SOURCE(_) _(0) _(1) _(2) _(3) _(4) _(5) _(6) _(7)
 
 #define XRT_TRACKING_MAX_IMUS 3
 #define XRT_TRACKING_FOR_EACH_IMU(_) _(0) _(1) _(2)
 
+#define XRT_TRACKING_MAX_MASK_SINKS 2
+#define XRT_TRACKING_FOR_EACH_MASK_SINK(_) _(0) _(1)
+
 #include "xrt/xrt_defines.h"
 
+#include "xrt/xrt_system.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -75,12 +79,48 @@ enum xrt_tracking_type
 };
 
 /*!
+ * A unique identifier for an @ref xrt_tracking_origin instance.
+ *
+ * Each tracking origin is assigned a 64-bit ID in the Monado service process,
+ * or in the application process for in-process setups. For out-of-process
+ * clients the ID is synchronized over the IPC layer, so every client connected
+ * to the same service refers to a given tracking origin by the same value.
+ *
+ * The ID is intended for hash maps, caches, and similar lookups. Unlike a
+ * memory pointer it is never reused after the tracking origin is destroyed.
+ *
+ * A value of zero is invalid and means the tracking origin ID has not been
+ * assigned, matching the zero-initialized state of the struct.
+ */
+struct xrt_tracking_origin_id
+{
+	uint64_t val;
+};
+
+/*!
+ * Value of an @ref xrt_tracking_origin_id that has not been assigned.
+ *
+ * @relates xrt_tracking_origin_id
+ */
+// clang-format off
+#define XRT_TRACKING_ORIGIN_ID_INVALID XRT_C11_COMPOUND(struct xrt_tracking_origin_id){0}
+// clang-format on
+
+/*!
  * A tracking system or device origin.
  *
  * Tracking systems will typically extend this structure.
  */
 struct xrt_tracking_origin
 {
+	/*!
+	 * Instance identifier, see @ref xrt_tracking_origin_id. Assigned by
+	 * whatever allocates the tracking origin, normally the driver. Must be
+	 * set before the tracking origin is handed to the rest of the system
+	 * and not changed afterwards.
+	 */
+	struct xrt_tracking_origin_id id;
+
 	//! For debugging.
 	char name[XRT_TRACKING_NAME_LEN];
 
@@ -143,6 +183,54 @@ struct xrt_imu_sample
 };
 
 /*!
+ * Noise model and bias calibration of one IMU sensor, in that sensor's units (rad/s or m/s^2), called "unit" below.
+ */
+struct xrt_imu_sensor_calibration
+{
+	//! Noise density at rest, in unit/sqrt(Hz).
+	double noise_density;
+	//! Noise density per unit of reading on the same axis, the scale factor error, in 1/sqrt(Hz).
+	double scale_factor_noise_density;
+	//! Noise density per unit of reading on the other axes, the cross axis error, in 1/sqrt(Hz).
+	double cross_axis_noise_density;
+	//! Reading past which an axis is saturated, in unit.
+	double axis_saturation;
+	//! Noise density of a saturated axis, in unit/sqrt(Hz).
+	double saturated_noise_density;
+	//! Bias random walk, in unit/sqrt(s).
+	double bias_random_walk;
+	//! Standard deviation of the bias before anything has been observed, in unit.
+	double bias_initial_sigma;
+};
+
+/*!
+ * IMU noise model and bias calibration, the noise density grows with the reading on each axis.
+ *
+ * @note This doesn't contain bias/scale itself,
+ *       that should be applied by the drivers before sending to trackers.
+ */
+struct xrt_imu_noise_calibration
+{
+	/*!
+	 * The nominal interval between samples, in host time.
+	 *
+	 * This should only be used for sizing data buffers, so if you don't know for sure,
+	 * err on the side of using a high-end rate/low-end interval.
+	 */
+	int64_t nominal_sample_interval_ns;
+
+	//! Gyroscope calibration, in rad/s.
+	struct xrt_imu_sensor_calibration gyro;
+	//! Accelerometer calibration, in m/s^2.
+	struct xrt_imu_sensor_calibration accel;
+
+	//! Accelerometer scale random walk, in 1/sqrt(s).
+	double accel_scale_random_walk;
+	//! Standard deviation of the accelerometer scale before anything has been observed, unitless.
+	double accel_scale_initial_sigma;
+};
+
+/*!
  * Pose sample.
  */
 struct xrt_pose_sample
@@ -154,17 +242,16 @@ struct xrt_pose_sample
 /*!
  * Masks (bounding boxes) of different hands from current views
  */
-struct xrt_hand_masks_sample
+struct xrt_device_masks_sample
 {
-	struct xrt_hand_masks_sample_camera
+	struct xrt_device_masks_sample_camera
 	{
-		bool enabled; //!< Whether any hand mask for this camera is being reported
-		struct xrt_hand_masks_sample_hand
+		struct xrt_device_masks_sample_device
 		{
 			bool enabled;             //!< Whether a mask for this hand is being reported
 			struct xrt_rect_f32 rect; //!< The mask itself in pixel coordinates
-		} hands[2];
-	} views[XRT_TRACKING_MAX_CAMS];
+		} devices[XRT_SYSTEM_MAX_DEVICES];
+	} views[XRT_TRACKING_MAX_FRAME_SOURCES];
 };
 
 /*!
@@ -196,13 +283,13 @@ struct xrt_pose_sink
 };
 
 /*!
- * @interface xrt_hand_masks_sink
+ * @interface xrt_device_masks_sink
  *
- * An object to push @ref xrt_hand_masks_sample to.
+ * An object to push @ref xrt_device_masks_sample to.
  */
-struct xrt_hand_masks_sink
+struct xrt_device_masks_sink
 {
-	void (*push_hand_masks)(struct xrt_hand_masks_sink *, struct xrt_hand_masks_sample *hand_masks);
+	void (*push_device_masks)(struct xrt_device_masks_sink *, struct xrt_device_masks_sample *device_masks);
 };
 
 
@@ -214,10 +301,12 @@ struct xrt_slam_sinks
 {
 	int cam_count;
 	int imu_count;
-	struct xrt_frame_sink *cams[XRT_TRACKING_MAX_CAMS];
+	struct xrt_frame_sink *cams[XRT_TRACKING_MAX_FRAME_SOURCES];
 	struct xrt_imu_sink *imus[XRT_TRACKING_MAX_IMUS];
-	struct xrt_pose_sink *gt; //!< Can receive ground truth poses if available
-	struct xrt_hand_masks_sink *hand_masks;
+	//! Can receive ground truth poses if available
+	struct xrt_pose_sink *gt;
+	//! SLAM masks, one per optical tracker (so they can push masks asynchronously).
+	struct xrt_device_masks_sink *masks[XRT_TRACKING_MAX_MASK_SINKS];
 };
 
 /*!
@@ -334,11 +423,11 @@ xrt_sink_push_pose(struct xrt_pose_sink *sink, struct xrt_pose_sample *sample)
 	sink->push_pose(sink, sample);
 }
 
-//! @public @memberof xrt_hand_masks_sink
+//! @public @memberof xrt_device_masks_sink
 XRT_NONNULL_ALL static inline void
-xrt_sink_push_hand_masks(struct xrt_hand_masks_sink *sink, struct xrt_hand_masks_sample *hand_masks)
+xrt_sink_push_device_masks(struct xrt_device_masks_sink *sink, struct xrt_device_masks_sample *device_masks)
 {
-	sink->push_hand_masks(sink, hand_masks);
+	sink->push_device_masks(sink, device_masks);
 }
 
 //! @public @memberof xrt_tracked_psmv

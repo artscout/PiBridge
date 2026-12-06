@@ -7,11 +7,13 @@
  * @ingroup ipc_server
  */
 
+#include "xrt/xrt_allocation_collection.h"
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_tracking.h"
 #include "xrt/xrt_space.h"
 #include "xrt/xrt_body_tracker.h"
 #include "xrt/xrt_hand_tracker.h"
+#include "xrt/xrt_io_cache.h"
 
 #include "shared/ipc_protocol.h"
 #include "server/ipc_server.h"
@@ -19,6 +21,96 @@
 
 #include <assert.h>
 #include <string.h>
+
+
+/*
+ *
+ * Helpers
+ *
+ */
+
+static inline void
+volatile_reference_xac(struct xrt_allocation_collection *volatile *dst, struct xrt_allocation_collection *src)
+{
+	xrt_allocation_collection_reference((struct xrt_allocation_collection **)dst, src);
+}
+
+
+/*
+ *
+ * Allocation collection functions.
+ *
+ */
+
+xrt_result_t
+ipc_server_objects_get_xac_and_validate(volatile struct ipc_client_state *ics,
+                                        uint32_t id,
+                                        struct xrt_allocation_collection **out_xac)
+{
+	if (id >= IPC_MAX_CLIENT_ALLOCATION_COLLECTIONS) {
+		IPC_ERROR(ics->server, "Invalid allocation collection ID %u (>= IPC_MAX_CLIENT_ALLOCATION_COLLECTIONS)",
+		          id);
+		return XRT_ERROR_IPC_FAILURE;
+	}
+
+	struct xrt_allocation_collection *xac = ics->objects.xacs[id];
+	if (xac == NULL) {
+		IPC_ERROR(ics->server, "Allocation collection ID %u not found (NULL)", id);
+		return XRT_ERROR_IPC_FAILURE;
+	}
+
+	*out_xac = xac;
+
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+ipc_server_objects_get_xac_id_or_add(volatile struct ipc_client_state *ics,
+                                     struct xrt_allocation_collection *xac,
+                                     uint32_t *out_id)
+{
+	assert(out_id != NULL);
+	assert(xac != NULL);
+
+	// Check if the allocation collection is already tracked.
+	for (uint32_t index = 0; index < IPC_MAX_CLIENT_ALLOCATION_COLLECTIONS; index++) {
+		if (ics->objects.xacs[index] == xac) {
+			*out_id = index;
+			return XRT_SUCCESS;
+		}
+	}
+
+	// If not, find a free slot and track it.
+	for (uint32_t index = 0; index < IPC_MAX_CLIENT_ALLOCATION_COLLECTIONS; index++) {
+		if (ics->objects.xacs[index] == NULL) {
+			volatile_reference_xac(&ics->objects.xacs[index], xac);
+			*out_id = index;
+			return XRT_SUCCESS;
+		}
+	}
+
+	IPC_ERROR(ics->server, "Failed to find available slot for allocation collection");
+	return XRT_ERROR_IPC_FAILURE;
+}
+
+xrt_result_t
+ipc_server_objects_destroy_xac(volatile struct ipc_client_state *ics, uint32_t id)
+{
+	if (id >= IPC_MAX_CLIENT_ALLOCATION_COLLECTIONS) {
+		IPC_ERROR(ics->server, "Invalid allocation collection ID %u (>= IPC_MAX_CLIENT_ALLOCATION_COLLECTIONS)",
+		          id);
+		return XRT_ERROR_IPC_FAILURE;
+	}
+
+	if (ics->objects.xacs[id] == NULL) {
+		IPC_ERROR(ics->server, "Client tried to destroy non-existent allocation collection!");
+		return XRT_ERROR_IPC_FAILURE;
+	}
+
+	volatile_reference_xac(&ics->objects.xacs[id], NULL);
+
+	return XRT_SUCCESS;
+}
 
 
 /*
@@ -77,9 +169,10 @@ ipc_server_objects_get_xdev_id_or_add(volatile struct ipc_client_state *ics, str
 	}
 
 	// Check that we can also get the tracking origin allocated.
-	uint32_t tracking_origin_id = UINT32_MAX;
-	xrt_result_t xret = ipc_server_objects_get_xtrack_id_or_add(ics, xdev->tracking_origin, &tracking_origin_id);
-	IPC_CHK_AND_RET(ics->server, xret, "ipc_server_objects_get_xtrack_id_or_add");
+	uint32_t tracking_origin_ipc_id = UINT32_MAX;
+	xrt_result_t xret =
+	    ipc_server_objects_get_xtrack_ipc_id_or_add(ics, xdev->tracking_origin, &tracking_origin_ipc_id);
+	IPC_CHK_AND_RET(ics->server, xret, "ipc_server_objects_get_xtrack_ipc_id_or_add");
 
 	ics->objects.xdevs[index] = xdev;
 
@@ -97,17 +190,17 @@ ipc_server_objects_get_xdev_id_or_add(volatile struct ipc_client_state *ics, str
 
 xrt_result_t
 ipc_server_objects_get_xtrack_and_validate(volatile struct ipc_client_state *ics,
-                                           uint32_t id,
+                                           uint32_t ipc_id,
                                            struct xrt_tracking_origin **out_xtrack)
 {
-	if (id >= XRT_SYSTEM_MAX_DEVICES) {
-		IPC_ERROR(ics->server, "Invalid tracking origin ID %u (>= XRT_SYSTEM_MAX_DEVICES)", id);
+	if (ipc_id >= XRT_SYSTEM_MAX_DEVICES) {
+		IPC_ERROR(ics->server, "Invalid tracking origin IPC ID %u (>= XRT_SYSTEM_MAX_DEVICES)", ipc_id);
 		return XRT_ERROR_IPC_FAILURE;
 	}
 
-	struct xrt_tracking_origin *xtrack = ics->objects.xtracks[id];
+	struct xrt_tracking_origin *xtrack = ics->objects.xtracks[ipc_id];
 	if (xtrack == NULL) {
-		IPC_ERROR(ics->server, "Tracking origin ID %u not found (NULL)", id);
+		IPC_ERROR(ics->server, "Tracking origin IPC ID %u not found (NULL)", ipc_id);
 		return XRT_ERROR_IPC_FAILURE;
 	}
 
@@ -117,16 +210,16 @@ ipc_server_objects_get_xtrack_and_validate(volatile struct ipc_client_state *ics
 }
 
 xrt_result_t
-ipc_server_objects_get_xtrack_id_or_add(volatile struct ipc_client_state *ics,
-                                        struct xrt_tracking_origin *xtrack,
-                                        uint32_t *out_id)
+ipc_server_objects_get_xtrack_ipc_id_or_add(volatile struct ipc_client_state *ics,
+                                            struct xrt_tracking_origin *xtrack,
+                                            uint32_t *out_ipc_id)
 {
-	assert(out_id != NULL);
+	assert(out_ipc_id != NULL);
 
-	// Check if tracking origin is already tracked and return its ID.
+	// Check if tracking origin is already tracked and return its IPC ID.
 	for (uint32_t index = 0; index < XRT_SYSTEM_MAX_DEVICES; index++) {
 		if (ics->objects.xtracks[index] == xtrack) {
-			*out_id = index;
+			*out_ipc_id = index;
 			return XRT_SUCCESS;
 		}
 	}
@@ -135,7 +228,7 @@ ipc_server_objects_get_xtrack_id_or_add(volatile struct ipc_client_state *ics,
 	for (uint32_t index = 0; index < XRT_SYSTEM_MAX_DEVICES; index++) {
 		if (ics->objects.xtracks[index] == NULL) {
 			ics->objects.xtracks[index] = xtrack;
-			*out_id = index;
+			*out_ipc_id = index;
 			return XRT_SUCCESS;
 		}
 	}
@@ -473,6 +566,70 @@ ipc_server_objects_destroy_xasys(volatile struct ipc_client_state *ics, uint32_t
 	}
 
 	xrt_app_system_destroy((struct xrt_app_system **)&ics->objects.xasys[id]);
+
+	return XRT_SUCCESS;
+}
+
+
+/*
+ *
+ * Input/output cache functions.
+ *
+ */
+
+xrt_result_t
+ipc_server_objects_get_xic_and_validate(volatile struct ipc_client_state *ics,
+                                        uint32_t id,
+                                        struct xrt_io_cache **out_xic)
+{
+	if (id >= IPC_MAX_CLIENT_IO_CACHES) {
+		IPC_ERROR(ics->server, "Invalid io cache ID %u (>= IPC_MAX_CLIENT_IO_CACHES)", id);
+		return XRT_ERROR_IPC_FAILURE;
+	}
+
+	struct xrt_io_cache *xic = ics->objects.xics[id];
+	if (xic == NULL) {
+		IPC_ERROR(ics->server, "Io cache ID %u not found (NULL)", id);
+		return XRT_ERROR_IPC_FAILURE;
+	}
+
+	*out_xic = xic;
+
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+ipc_server_objects_get_xic_id_or_add(volatile struct ipc_client_state *ics, struct xrt_io_cache *xic, uint32_t *out_id)
+{
+	assert(out_id != NULL);
+	assert(xic != NULL);
+
+	for (uint32_t index = 0; index < IPC_MAX_CLIENT_IO_CACHES; index++) {
+		if (ics->objects.xics[index] == NULL) {
+			ics->objects.xics[index] = xic;
+			*out_id = index;
+			return XRT_SUCCESS;
+		}
+	}
+
+	IPC_ERROR(ics->server, "Failed to find available slot for io cache");
+	return XRT_ERROR_IPC_FAILURE;
+}
+
+xrt_result_t
+ipc_server_objects_destroy_xic(volatile struct ipc_client_state *ics, uint32_t id)
+{
+	if (id >= IPC_MAX_CLIENT_IO_CACHES) {
+		IPC_ERROR(ics->server, "Invalid io cache ID %u (>= IPC_MAX_CLIENT_IO_CACHES)", id);
+		return XRT_ERROR_IPC_FAILURE;
+	}
+
+	if (ics->objects.xics[id] == NULL) {
+		IPC_ERROR(ics->server, "Client tried to destroy non-existent io cache!");
+		return XRT_ERROR_IPC_FAILURE;
+	}
+
+	xrt_io_cache_destroy((struct xrt_io_cache **)&ics->objects.xics[id]);
 
 	return XRT_SUCCESS;
 }

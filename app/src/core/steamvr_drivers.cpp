@@ -298,6 +298,49 @@ QString steamVrShimText(const QString& realProgram, const QStringList& userEnv) 
            parts.join(QLatin1Char(' ')) + QLatin1Char('\n');
 }
 
+std::expected<bool, QString> setSteamVrAutoLaunch(const QString& vrsettingsFile, bool allow) {
+    const char* kSection = "power";
+    const char* kKey = "autoLaunchSteamVROnButtonPress";
+    QJsonObject root;
+    if (QFile f(vrsettingsFile); f.exists()) {
+        if (!f.open(QIODevice::ReadOnly)) {
+            return std::unexpected(QStringLiteral("%1 cannot be read: %2").arg(vrsettingsFile, f.errorString()));
+        }
+        const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+        if (!doc.isObject()) {
+            return std::unexpected(QStringLiteral("%1 is not a JSON object").arg(vrsettingsFile));
+        }
+        root = doc.object();
+    } else if (allow) {
+        return false; // nothing to put back
+    }
+    QJsonObject power = root.value(QLatin1String(kSection)).toObject();
+    const bool hasFalse = power.contains(QLatin1String(kKey)) && !power.value(QLatin1String(kKey)).toBool(true);
+    if (allow == !hasFalse) {
+        return false; // already so
+    }
+    if (allow) {
+        power.remove(QLatin1String(kKey));
+    } else {
+        power[QLatin1String(kKey)] = false;
+    }
+    if (power.isEmpty()) {
+        root.remove(QLatin1String(kSection));
+    } else {
+        root[QLatin1String(kSection)] = power;
+    }
+    QDir().mkpath(QFileInfo(vrsettingsFile).absolutePath());
+    QSaveFile f(vrsettingsFile);
+    if (!f.open(QIODevice::WriteOnly)) {
+        return std::unexpected(QStringLiteral("%1 cannot be written: %2").arg(vrsettingsFile, f.errorString()));
+    }
+    f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    if (!f.commit()) {
+        return std::unexpected(QStringLiteral("%1 cannot be written: %2").arg(vrsettingsFile, f.errorString()));
+    }
+    return true;
+}
+
 QString writeSteamVrShims(const QString& dir, const QStringList& userEnv,
                           const std::function<QString(const QString&)>& which) {
     QDir().mkpath(dir);

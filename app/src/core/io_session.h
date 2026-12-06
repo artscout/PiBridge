@@ -131,6 +131,12 @@ public:
         // the dashboard overlay asks for the world back (no app left in the headset after the world gave way to
         // one): true once per request, the request is consumed; false = none
         std::function<bool()> takeWorldReturn;
+        // Monado's OpenVR client (core/openvr_runtime.h): on = put the session's st-openvr first in
+        // openvrpaths.vrpath once Monado runs, off = take it out when the session ends. Unset = untouched.
+        std::function<void(bool on, const QString& monadoService)> openVrRuntime;
+        // the OpenVR client folder for this monado-service (sessionOpenVrDirFor with the conf's `openvr_client`);
+        // unset: Monado's st-openvr (monadoOpenVrDirFor)
+        std::function<QString(const QString& monadoService)> openVrClientDir;
         // SteamVR + Monado
         std::function<bool()> vrserverRunning;              // the process check while the session runs
         std::function<std::expected<QStringList, QString>(const DriverPlan&)> applyDrivers;
@@ -195,6 +201,9 @@ public:
     MonadoReadiness monadoReadiness() const;
     // The runtime file apps get (the session's monado-service; "" when its build has none).
     QString runtimeJson() const;
+    // The Monado build's OpenVR client folder (st-openvr; "" when it has none): Steam games with the SteamVR API can
+    // start on this session.
+    QString monadoOpenVrDir() const;
     HomeState home() const;
     // The home has its session, gave up, is off, or had kHomeSettleMs.
     bool homeSettled() const;
@@ -256,6 +265,7 @@ private:
     void stopHome(bool wait);
     QString homeProgram_;     // looked up at refresh(), kept while the session runs
     QString runtimeJson_;
+    bool openVrSet_ = false;  // the OpenVR client is in openvrpaths.vrpath for this session
     bool homeTried_ = false;  // once per session
     qint64 homeTermMs_ = -1;  // when it got SIGTERM
     bool homeKilled_ = false;
@@ -271,9 +281,10 @@ private:
     std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };
 
-// The Apps page's view of the runtime (core/apps_runtime.h): Monado while "Monado directly" (Development page) runs,
-// SteamVR otherwise. In the inside-out mode SteamVR is started by START TRACKING (SteamVR + Monado), never by
-// steam://rungameid/250820 (that SteamVR would load CustomHeadsetOpenVR instead of the Monado driver).
+// The Apps page's view of the runtime (core/apps_runtime.h): Monado when the VR backend is Monado (the main session
+// runs Monado directly) or while "Monado directly" (Development page) runs, SteamVR otherwise. In the inside-out mode
+// SteamVR is started by START TRACKING (SteamVR + Monado), never by steam://rungameid/250820 (that SteamVR would load
+// CustomHeadsetOpenVR instead of the Monado driver).
 class TrackingRuntime : public AppRuntime {
 public:
     TrackingRuntime(Conf& conf, IoSessionControl& tracking, IoSessionControl* direct)
@@ -282,8 +293,11 @@ public:
     MonadoReadiness monado() const override;
     bool startTracking(QString* why) override;
     bool steamVrThroughTracking() const override;
+    bool monadoOpenVr() const override;
 
 private:
+    // The Monado session apps use: "Monado directly" while it runs, else the main session when its backend is Monado.
+    IoSessionControl* monadoControl() const;
     Conf& conf_;
     IoSessionControl& tracking_;
     IoSessionControl* direct_;

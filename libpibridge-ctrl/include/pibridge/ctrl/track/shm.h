@@ -18,7 +18,8 @@
 //   +52 u32 cams        cameras with matches
 //   +56 f32 aim_from_imu[4]  rotation x y z w (controller IMU axes in the aim frame, for gyro deltas)
 //   +72 u32 kind        how the fix was made: bit 0 the constrained few-LED path, bit 1 the published pose is the
-//                       IMU filter's, not the optical fit (0 in older writers)
+//                       IMU filter's, not the optical fit (0 in older writers), bit 2 the window's IMU prediction
+//                       while the controller is lost (no LEDs; WT_PUBLISH_LOST)
 //   +76 u8  blobs[4]    blobs detected per camera in that LED frame (capped at 255; 0 in older writers)
 //   +80 f32 vel[3]      the tracker's velocity of the controller at the frame, head (body) frame, m/s (0 = none)
 // 208 heartbeat (same version: older readers ignore it; 0 = an older writer):

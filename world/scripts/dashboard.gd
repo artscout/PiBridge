@@ -36,6 +36,7 @@ var _record_poll := 0.0
 var _recording := false
 var _roomsetup_pid := 0
 var _steam_games := []
+var _steam_loaded := false # the saved list was read (AppsModel.load_steam_games)
 var _steam_thread: Thread
 var _apps_box: VBoxContainer
 var _volume_lbl := Label.new()
@@ -75,7 +76,13 @@ func _ready() -> void:
 	outer.add_child(status)
 	keyboard.visible = false
 	keyboard.done.connect(keyboard.close)
-	outer.add_child(keyboard)
+	# A floating overlay pinned to the bottom of the panel, drawn over the page, not the last row of
+	# the column: as a column row the 8-button nav kept `mid` from shrinking, so the panel ran out of
+	# height and pushed the keyboard's bottom row (Shift / Space / Backspace / Done) off its lower
+	# edge. top_level keeps the VBox from laying it out; _edit_focused places it (see below).
+	keyboard.add_theme_stylebox_override("panel", _box(Color(0.1, 0.12, 0.16, 0.98), 22))
+	keyboard.top_level = true
+	add_child(keyboard)
 	for k in ["refresh_hz", "lens_profile", "tracking_mode", "io_slam_engine", "io_cam_fps", "ipd_mm"]:
 		_started_with[k] = conf.value(k)
 	show_page("Apps")
@@ -92,6 +99,7 @@ func _process(dt: float) -> void:
 	if _steam_thread != null and not _steam_thread.is_alive():
 		_steam_games = _steam_thread.wait_to_finish()
 		_steam_thread = null
+		AppsModel.save_steam_games(_steam_games) # kept for the next start
 		if pages.has("Apps") and _current == "Apps" and _editing == null:
 			show_page("Apps")
 
@@ -370,6 +378,9 @@ func _page_room(page: VBoxContainer) -> void:
 	if not lh:
 		h.add_child(_button("Quick setup", func(): start_room_setup(true), 300))
 	page.add_child(h)
+	if not lh:
+		page.add_child(_dim("Recenter: forward is where you look, and the floor goes 1.60 m under the headset standing "
+			+ "(1.30 m seated)."))
 
 
 var _editing = null # the app being edited (Dictionary), else null
@@ -381,6 +392,9 @@ func _page_apps(page: VBoxContainer) -> void:
 	if _editing != null:
 		_page_edit(page, _editing)
 		return
+	if not _steam_loaded:
+		_steam_loaded = true
+		_steam_games = AppsModel.load_steam_games()
 	var head := HBoxContainer.new()
 	var t := Label.new()
 	t.text = "Apps"
@@ -399,17 +413,23 @@ func _page_apps(page: VBoxContainer) -> void:
 	if _steam_thread != null:
 		page.add_child(_dim("Looking through the Steam library..."))
 	var grid := GridContainer.new()
-	grid.columns = 5
+	# 4 across: a tile is 294 px with its margins, and 5 (1558 px) next to the 268 px nav overran the 1840 px panel,
+	# cut straight at its right edge (2026-12-06, with the OpenVR games listed the fifth column filled)
+	grid.columns = 4
 	grid.add_theme_constant_override("h_separation", 22)
 	grid.add_theme_constant_override("v_separation", 22)
 	page.add_child(grid)
 	var all := AppsModel.own_apps()
-	all.append_array(_steam_games)
+	# a game with the SteamVR API only while Monado's own OpenVR client is the runtime (the saved list may hold it)
+	var openvr_ok := AppsModel.monado_openvr()
+	for a in _steam_games:
+		if String(a.get("api", "")) != "openvr" or openvr_ok:
+			all.append(a)
 	for a in all:
 		grid.add_child(_tile(a))
 	if all.is_empty():
-		page.add_child(_dim("No apps yet: add one, or let PiBridge find your Steam games with OpenXR (games that only "
-			+ "use SteamVR cannot run on Monado and are not listed)."))
+		page.add_child(_dim("No apps yet: add one, or let PiBridge find your Steam games (OpenXR games; games with the "
+			+ "SteamVR API too when this Monado has its own OpenVR client)."))
 
 
 func _tile(a: Dictionary) -> Control:
@@ -427,7 +447,7 @@ func _tile(a: Dictionary) -> Control:
 	name_lbl.clip_text = true
 	v.add_child(name_lbl)
 	var kind := Label.new()
-	kind.text = "Steam · OpenXR" if a.has("appid") else "Your app"
+	kind.text = ("Steam · OpenVR" if String(a.get("api", "")) == "openvr" else "Steam · OpenXR") if a.has("appid") else "Your app"
 	kind.add_theme_font_size_override("font_size", 22)
 	kind.add_theme_color_override("font_color", Color(0.6, 0.67, 0.76))
 	v.add_child(kind)
@@ -473,7 +493,7 @@ func _cover(a: Dictionary) -> Control:
 
 func run_app(a: Dictionary) -> void:
 	if a.has("appid"):
-		say("%s: %s." % [a["name"], AppsModel.launch_steam(int(a["appid"]))])
+		say("%s: %s." % [a["name"], AppsModel.launch_steam(int(a["appid"]), String(a.get("api", "openxr")))])
 	else:
 		say("%s: %s." % [a.get("name", ""), "started" if AppsModel.launch_own(a) > 0 else "could not start"])
 
@@ -569,6 +589,10 @@ func _dim(t: String) -> Label:
 func _edit_focused(e: LineEdit) -> void:
 	keyboard.target = e
 	keyboard.visible = true
+	# centre it over the lower part of the panel, fully inside it (size is the panel = the viewport)
+	var ks := keyboard.get_combined_minimum_size()
+	keyboard.size = ks
+	keyboard.position = Vector2((size.x - ks.x) * 0.5, size.y - ks.y - 24.0)
 
 
 func _page_qv(page: VBoxContainer) -> void:
@@ -817,3 +841,4 @@ func start_room_setup(quick: bool) -> void:
 	OS.set_environment("PIBRIDGE_BACKEND", "monado")
 	_roomsetup_pid = OS.create_process(tool, room_setup_args(quick))
 	say("Room setup started: follow it in the headset." if _roomsetup_pid > 0 else "The room setup could not start.")
+

@@ -20,6 +20,12 @@ typedef int8_t t_constellation_device_id_t;
 typedef int8_t t_constellation_led_id_it;
 
 #define XRT_CONSTELLATION_MAX_BLOBS_PER_FRAME 250
+/*!
+ * The maximum amount of devices the constellation tracker is able to track at once.
+ *
+ * @note This value is dictated by the device bitmask in the sensor fusion, update that there when this is changed to
+ *       another power of two.
+ */
 #define XRT_CONSTELLATION_MAX_DEVICES 4
 
 /*!
@@ -62,27 +68,37 @@ struct t_blob
 	 */
 	t_constellation_led_id_it matched_device_led_id;
 
-	//! Centre of blob
-	struct xrt_vec2 center;
+	//! Centre of blob, in distorted pixels
+	struct xrt_vec2 center_distorted;
+
+	//! Center of blob, in undistorted pixels
+	struct xrt_vec2 center_undistorted;
+
+	//! Center of blob, in homogenized coordinates
+	struct xrt_vec3 center_homogenized;
 
 	/*!
-	 * Estimated motion vector of blob, in pixels per second. Only valid if the tracking system
+	 * Estimated motion vector of blob, in distorted pixels per second. Only valid if the tracking system
 	 * provides it.
 	 */
 	struct xrt_vec2 motion_vector;
 
-	//! The bounding box of the blob in pixel coordinates.
+	//! The bounding box of the blob in distorted pixel coordinates.
 	struct xrt_rect bounding_box;
 
-	//! The size of the blob, in pixels. May be {0,0}, and may be subpixel accurate.
+	//! The size of the blob, in distorted pixels. May be {0,0}, and may be subpixel accurate.
 	struct xrt_vec2 size;
 
 	/*!
-	 * The brightness of the brightest pixel of the blob, on a scale from 0.0 (black) to 1.0 (pure white).
-	 * Set to 1.0 for non-brightness-aware blobwatches.
+	 * The brightness of the blob, from 0-1, taken by dividing the greysum over it's area.
 	 */
 	float brightness;
+
+	//! The total light of the blob above the noise floor, in full-scale pixels.
+	float greysum;
 };
+
+struct xrt_frame;
 
 struct t_blob_observation
 {
@@ -94,9 +110,20 @@ struct t_blob_observation
 	 */
 	uint64_t id;
 
+	//! The sequence ID of this mosaic, must be stable across all frames of a mosaic. Monotonically increases.
+	uint64_t sequence_id;
+
 	int64_t timestamp_ns;
 	struct t_blob *blobs;
 	uint32_t num_blobs;
+
+	/*!
+	 * Optional reference to the frame the blobs were extracted from, may be NULL.
+	 *
+	 * The reference is owned by the observation: the blob sink receiving it takes ownership and must release it
+	 * with @ref xrt_frame_reference (or pass it on to another sink that does).
+	 */
+	struct xrt_frame *frame;
 };
 
 /*!
@@ -287,7 +314,7 @@ struct t_constellation_tracker_led_model
 	//! The LEDs in this model.
 	struct t_constellation_tracker_led *leds;
 	//! The number of LEDs in this model.
-	size_t led_count;
+	uint32_t led_count;
 
 	//! The match parameters to tweak how the tracker works.
 	struct t_constellation_tracker_led_model_match_parameters match_parameters;
@@ -305,7 +332,7 @@ struct t_constellation_tracker_led_model
 	 * @return Whether the LED is visible from the given position.
 	 */
 	bool (*compute_led_visibility)(struct t_constellation_tracker_led_model *led_model,
-	                               size_t led,
+	                               uint32_t led,
 	                               struct xrt_vec3 T_obj_cam);
 };
 
@@ -318,7 +345,7 @@ struct t_constellation_tracker_led_model
  */
 XRT_NONNULL_ALL static inline bool
 t_constellation_tracker_led_model_compute_led_visibility(struct t_constellation_tracker_led_model *led_model,
-                                                         size_t led,
+                                                         uint32_t led,
                                                          struct xrt_vec3 T_obj_cam)
 {
 	return led_model->compute_led_visibility(led_model, led, T_obj_cam);
@@ -335,20 +362,46 @@ struct t_constellation_tracker_sample_metrics
 	double reprojection_error;
 };
 
+struct t_constellation_tracker_observed_led
+{
+	//! Whether the LED was observed in this sample.
+	bool observed;
+	//! The observed brightness of the LED, taken by dividing the greysum by the blob's area.
+	float brightness;
+	//! The total light of the LED's blob above the noise floor, in full-scale pixels.
+	float greysum;
+	//! The facing dot product of the LED.
+	float facing_dot;
+};
+
 struct t_constellation_tracker_sample
 {
 	//! The time the original blobservation was made.
 	int64_t timestamp_ns;
+	//! The sequence ID of the mosaic
+	uint64_t sequence_id;
+	/*!
+	 * Whether the `world_pose` field is valid or not.
+	 *
+	 * In certain cases, cameras are able to observe a device without themselves knowing where they are yet.
+	 */
+	bool has_world_pose;
 	//! The pose of the device at the time of the blobservation.
-	struct xrt_pose pose;
+
+	struct xrt_pose world_pose;
 	//! The mosaic index of the camera that made the blobservation in question.
-	size_t mosaic_index;
+	uint32_t mosaic_index;
 	//! The index of the camera in the mosaic that made the blobservation in question.
-	size_t camera_index;
-	//! Average brightness of the detected blobs, from 0 (black) to 1 (pure white).
+	uint32_t camera_index;
+	/*!
+	 * Average brightness of the detected blobs, from 0 (black) to 1 (pure white).
+	 * This is the averaged greysum of all LEDs.
+	 */
 	float average_brightness;
 	//! Metrics about the sample, such as reprojection error and matched LED count.
 	struct t_constellation_tracker_sample_metrics metrics;
+	//! The LEDs that were observed in this solve.
+	struct t_constellation_tracker_observed_led leds[XRT_CONSTELLATION_MAX_LEDS_PER_DEVICE];
 };
 
 /*!
@@ -361,11 +414,13 @@ struct t_constellation_tracker_sample
 struct t_constellation_tracker_device
 {
 	/*!
-	 * A function that the constellation tracker will call to push a new sample of the device's
-	 * pose as it tracks it.
+	 * A function that the constellation tracker will call to push the latest sample.
+	 *
+	 * This isn't intended to be used for tracking, but rather for
+	 * precise feedback about which LEDs are seen for systems like LED sync.
 	 *
 	 * @param connection The device to push the sample to.
-	 * @param sample     The sample containing the current pose of the device and the timestamp of
+	 * @param sample     The sample containing the solved sample of the device and the timestamp of
 	 *                   the original blobservation that led to this pose being computed.
 	 */
 	void (*push_constellation_tracker_sample)(struct t_constellation_tracker_device *connection,

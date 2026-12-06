@@ -719,8 +719,10 @@ bool holds_lease_as(const std::string& offset, std::uint32_t session, std::uint3
 }
 
 bool is_offset_writer_comm(std::string_view c) {
-    // comm is the first 15 bytes of the executable name
-    return c == "omarchyvr-roomm" || c == "omarchyvr-ancho" || c == "pibridge-roommap" || c == "pibridge-anchor";
+    // comm is the first 15 bytes of the executable name ("pibridge-roommap" is 16: cut to "pibridge-roomma"; a user
+    // action could not end a running `auto --track` on the Monado backend until 2026-12-05)
+    return c == "omarchyvr-roomm" || c == "omarchyvr-ancho" || c == "pibridge-roomma" || c == "pibridge-roommap" ||
+           c == "pibridge-anchor";
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -748,14 +750,16 @@ std::vector<std::uint32_t> pids_named(std::string_view name) {
 }
 
 std::vector<std::uint32_t> tracker_pids() {
+    // The head ring's legitimate writers: monado-service (its Pimax driver's anchor hook), and pibridge-headtrack (the
+    // SteamVR backend, and the Monado backend since 2026-12-05, where it tracks and monado-service only shows the
+    // picture: both run then, the ring is headtrack's). comm is cut to 15 characters. Neither: SteamVR's vrserver.
     auto m = pids_named("monado-service");
-    if (m.empty()) {
-        // PiBridge's head tracking without Monado writes the ring itself (comm is cut to 15 characters)
-        m = pids_named("pibridge-headtr");
-    }
+    const auto h = pids_named("pibridge-headtr");
+    m.insert(m.end(), h.begin(), h.end());
     if (m.empty()) {
         return pids_named("vrserver");
     }
+    std::sort(m.begin(), m.end());
     return m;
 }
 

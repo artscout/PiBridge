@@ -304,6 +304,12 @@ IoSessionEnv buildIoEnv(const IoSettings& io, const RecSetup& s, int refreshHz, 
     if (s.monadoCrystalOg) {
         return buildMonadoCrystalOgEnv(s, refreshHz);
     }
+    if (s.monadoHeadtrack) {
+        RecSetup g = s;
+        g.monadoHeadtrack = false;
+        return buildMonadoHeadtrackEnv(buildIoEnv(io, g, refreshHz, slamConfig, recordDir, driverEnvFile, preload), s,
+                                       refreshHz);
+    }
     // The Pimax driver's settings of crystal-6dof.sh (SETTINGS=...), in its order.
     d << QStringLiteral("PIMAX_FPS=%1").arg(refreshHz == 72 ? 72 : 90) << QStringLiteral("PIMAX_LOG=info")
       << QStringLiteral("PIMAX_BIAS_TIMEOUT_MS=200");
@@ -525,6 +531,46 @@ IoSessionEnv buildMonadoLighthouseEnv(const RecSetup& s, int refreshHz) {
         e.notes << QStringLiteral("No room set up for Monado + Lighthouse yet: the play area starts at the Lighthouse "
                                   "origin. Run Room setup in the headset.");
     }
+    return e;
+}
+
+IoSessionEnv buildMonadoHeadtrackEnv(const IoSessionEnv& generic, const RecSetup& s, int refreshHz) {
+    // PiBridge's own tracking on the Monado backend: pibridge-headtrack (the headset's HID, the cameras from the broker,
+    // Basalt or the Pimax engine, the still state, the room map's drift correction, the controller fusers) writes the
+    // pose shared memory as it does for CustomHeadsetOpenVR; monado-service only shows the picture posed by it, as the
+    // original Crystal's builder does with keepalived's poses. The driver opens no device, runs no SLAM and no
+    // controller tracking: the old in-driver Basalt and Rust fusers are out of the loop.
+    IoSessionEnv e;
+    e.ctrltrack = generic.ctrltrack;
+    e.winbridge = generic.winbridge;
+    e.notes = generic.notes;
+    e.headtrack = generic.monado;
+    QStringList& d = e.driver;
+    d << QStringLiteral("PIMAX_FPS=%1").arg(refreshHz == 72 ? 72 : 90) << QStringLiteral("PIMAX_LOG=info")
+      << QStringLiteral("PIMAX_NO_DEVICE=1");
+    if (!s.lens.path.isEmpty()) {
+        d << QStringLiteral("PIMAX_LENS_CONF=") + s.lens.path;
+    }
+    d << QStringLiteral("OXR_DEBUG_IPD_MM=%1").arg(s.ipdMm, 0, 'f', 1);
+    d << QStringLiteral("PIMAX_SLAM=0") << QStringLiteral("PIMAX_CTRL_TRACK=0");
+    d << QStringLiteral("PIBRIDGE_BACKEND=monado");
+    if (s.eyeTracking) {
+        d << QStringLiteral("PIMAX_EYE_SHM=/dev/shm/pibridge-eye-gaze");
+    }
+    e.monado = d;
+    e.monado << QStringLiteral("XRT_BUILDER=pibridge_og"); // the pose-shm builder, never Monado's guess
+    // pibridge-headtrack's raw origin is the start head: STAGE's floor goes the eye height below it (the room map then
+    // corrects it from the saved floor); pibridge-roommap reads the same variable from monado-service
+    e.monado << QStringLiteral("PIBRIDGE_LOCAL_ABOVE_STAGE_M=%1").arg(s.eyeHeight.value_or(1.6), 0, 'f', 3);
+    // pibridge-roommap reads it from the head ring's writer, which is pibridge-headtrack here (floor.cpp origin_height)
+    e.headtrack << QStringLiteral("PIBRIDGE_LOCAL_ABOVE_STAGE_M=%1").arg(s.eyeHeight.value_or(1.6), 0, 'f', 3);
+    e.monado << QStringLiteral("XRT_COMPOSITOR_FORCE_WAYLAND_DIRECT=1")
+             << QStringLiteral("XRT_COMPOSITOR_WAYLAND_CONNECTOR=") + s.connector
+             << QStringLiteral("XRT_COMPOSITOR_FORCE_NVIDIA=0") << QStringLiteral("XRT_COMPOSITOR_LOG=info")
+             << QStringLiteral("XRT_NO_STDIN=1") << QStringLiteral("IPC_IGNORE_VERSION=1");
+    e.monado << QStringLiteral("PIMAX_RECORD=1") << QStringLiteral("PIMAX_RECORD_SHM=") + recordShmPath();
+    e.monado << s.extraEnv;
+    e.driver << s.extraEnv;
     return e;
 }
 

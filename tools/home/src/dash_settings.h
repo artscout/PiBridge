@@ -21,6 +21,11 @@
 // [--backend monado], with PIBRIDGE_BACKEND=monado in its environment. It is an OpenXR app of the same Monado: it
 // takes the headset while it runs and the home is shown again when it ends (loop.h).
 //
+// Developer (the app's Developer page, app/src/core/dev_options.h): the diagnostic switches dev_* in pibridge.conf (at
+// the next start) and a recording of the tracking cameras now: pibridge-cam record DIR/cams-DATE.pxcam --source
+// broker:$XDG_RUNTIME_DIR/omarchyvr-cam-broker.sock, started detached; whoever started it (here or the app), the
+// running `pibridge-cam record` process is the state and a SIGTERM to it ends it (the file is flushed).
+//
 // Pure: the files, the volume and the process start go through Sinks (dash_sys.h has the real ones, the tests fakes).
 #pragma once
 
@@ -38,8 +43,9 @@ enum class Backend { SteamVr, Monado };
 Backend detectBackend(const char* envBackend, std::string_view runtimeName);
 const char* backendName(Backend b);
 
-enum class Page { Headset, Tracking, Controllers, Room, Recording };
-inline constexpr Page kPages[] = {Page::Headset, Page::Tracking, Page::Controllers, Page::Room, Page::Recording};
+enum class Page { Headset, Tracking, Controllers, Room, Recording, Developer };
+inline constexpr Page kPages[] = {Page::Headset, Page::Tracking, Page::Controllers, Page::Room, Page::Recording,
+                                  Page::Developer};
 const char* pageTitle(Page p);
 
 /// When a change takes effect, as the row says it.
@@ -71,6 +77,9 @@ inline constexpr char kKeyCtrlAngle[] = "io_ctrl_angle";
 inline constexpr char kKeyRoom[] = "io_room";
 inline constexpr char kKeyBodyHeight[] = "room_body_height_m";
 inline constexpr char kKeyEyeHeight[] = "room_eye_height_m";
+inline constexpr char kKeyDevDir[] = "dev_dir"; // the app's core/dev_options.h devkey
+inline constexpr char kKeyDevCamZlib[] = "dev_cam_zlib";
+inline constexpr char kBrokerSocket[] = "omarchyvr-cam-broker.sock"; // in $XDG_RUNTIME_DIR (the app's rec_setup.cpp)
 
 inline constexpr double kIpdMin = 58.0, kIpdMax = 72.0, kIpdStep = 0.5, kIpdDefault = 63.0; // the motor's range
 inline constexpr int kVolumeStep = 5;
@@ -85,6 +94,15 @@ std::optional<double> eyeHeight(std::string_view confText);
 /// pibridge-roomsetup's usage text names --backend (the flag is new; an older binary refuses unknown options).
 bool roomsetupTakesBackend(std::string_view usageText);
 
+/// A running camera recording: pibridge-cam's pid and its output file.
+struct CamRec {
+    long pid = 0;
+    std::string file;
+    bool operator==(const CamRec&) const = default;
+};
+/// A process's /proc/PID/cmdline (NUL-separated) when it is `pibridge-cam record FILE ...`: the file, else nullopt.
+std::optional<std::string> camRecordFile(std::string_view cmdline);
+
 struct Paths {
     std::filesystem::path conf;       // pibridge.conf
     std::filesystem::path runtimeDir; // $XDG_RUNTIME_DIR (pimax-ctrl-angle, pimax-ctrl-inhand*, pimax-haptic-request)
@@ -92,6 +110,8 @@ struct Paths {
     std::string roomsetup;            // pibridge-roomsetup; "" = not found
     std::string record;               // pibridge-record; "" = not found
     std::filesystem::path recordConf; // pibridge-record's settings (record.toml next to pibridge.conf)
+    std::string cam;                  // pibridge-cam; "" = not found
+    std::filesystem::path devDir;     // the diagnostics folder when dev_dir is not set ($XDG_DATA_HOME/pibridge/diagnostics)
 };
 
 struct Sinks {
@@ -104,6 +124,12 @@ struct Sinks {
     std::function<std::optional<long>(const std::vector<std::string>& argv, const std::vector<std::string>& env)> spawn;
     /// `pibridge-roomsetup --help`'s text (nullopt when it would not run).
     std::function<std::optional<std::string>(const std::string& program)> usage;
+    std::function<std::optional<CamRec>()> camRecording; // a running `pibridge-cam record` (any starter)
+    std::function<bool(long pid)> terminate;             // SIGTERM
+    std::function<bool(const std::filesystem::path&)> exists;
+    std::function<std::optional<std::uintmax_t>(const std::filesystem::path&)> fileSize;
+    std::function<bool(const std::filesystem::path&)> makeDir;
+    std::function<std::string()> stamp;                  // local time, yyyyMMdd-HHmmss
 };
 
 class Settings {
@@ -130,12 +156,15 @@ public:
 
 private:
     bool setRecord(std::string_view key, std::string_view value);
+    std::string devDir() const;
+    std::string camRecord();
     struct Restart {
         double ipd = kIpdDefault; // the picture's eye distance (OXR_DEBUG_IPD_MM)
         int refresh = 90;
         bool basalt = false;
         bool ctrlTrack = true;
         int camFps = 60;
+        std::vector<bool> dev; // kDevSwitches' order
         bool operator==(const Restart&) const = default;
     };
     Restart restartOf(std::string_view conf) const;
@@ -154,6 +183,9 @@ private:
     std::string inhand_ = "always";
     std::optional<long> roomsetupPid_;
     std::string roomsetupLast_; // the last room setup's end, in words
+    std::optional<CamRec> camRec_; // read in refresh()
+    std::optional<std::uintmax_t> camSize_;
+    bool broker_ = false;
 };
 
 } // namespace pibridge::home::dash

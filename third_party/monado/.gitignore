@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: CC0-1.0
 # SPDX-FileCopyrightText: 2018-2020 Collabora, Ltd. and the Monado contributors
+# SPDX-FileCopyrightText: 2026, NVIDIA CORPORATION.
 
 # Ignore build products
 CMakeCache.txt
@@ -109,11 +110,11 @@ vk_layer_settings.txt
 .python-version
 
 # Ignore Nix files
-result/
-.direnv/
+/result
+/.direnv/
 
 # Ignore direnv file (if you need this, create it yourself)
-.envrc
+/.envrc
 
 # Kotlin
 .kotlin

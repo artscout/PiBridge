@@ -420,4 +420,33 @@ TEST(a_flipped_few_led_solve_keeps_its_position_but_not_its_orientation) {
     CHECK(last == "ok");
 }
 
+TEST(passthrough_shows_the_tracker_state_its_prediction_then_holds_relative_to_the_head) {
+    // Pimax parity (Config::passthrough): no gates, no smoothing -- the tracker's fix carried by its velocity
+    Config cfg = noimu();
+    cfg.passthrough = true;
+    cfg.lost_s = 3.0;
+    Fuser fu(1, cfg, std::nullopt);
+    const P head = P::id();
+    const std::uint64_t t0 = 1000000000;
+    fu.pass_fix(t0, P{QID, {0.1, 0.0, -0.4}}, head, V3{1.0, 0.0, 0.0}, false, 0.5f, 10);
+    auto [s, p] = fu.get(t0 + 20000000, head);
+    CHECK(s == State::Optical);
+    CHECK(std::fabs(p.p[0] - 0.12) < 1e-9);
+    // a jump the old fuser would have gated is shown as it is
+    fu.pass_fix(t0 + 40000000, P{QID, {0.6, 0.0, -0.4}}, head, std::nullopt, false, 0.5f, 10);
+    CHECK(std::fabs(fu.get(t0 + 50000000, head).second.p[0] - 0.6) < 1e-9);
+    // the tracker's IMU prediction while lost: shown (tracked) as well
+    fu.pass_fix(t0 + 80000000, P{QID, {0.5, -0.2, 0.1}}, head, V3{0.0, 0.0, 1.0}, true, 0.0f, 0);
+    auto [s2, p2] = fu.get(t0 + 120000000, head);
+    CHECK(s2 == State::Optical);
+    CHECK(std::fabs(p2.p[2] - 0.14) < 1e-9);
+    // the tracker stopped publishing: held where the carry ended (0.1 s on), relative to the head
+    auto [s3, p3] = fu.get(t0 + 300000000, head);
+    CHECK(s3 == State::Hold);
+    CHECK(std::fabs(p3.p[2] - 0.2) < 1e-9);
+    const P moved{QID, {0.0, 0.0, -1.0}};
+    CHECK(std::fabs(fu.get(t0 + 400000000, moved).second.p[2] - (0.2 - 1.0)) < 1e-9);
+    CHECK(fu.get(t0 + 3500000000ull, head).first == State::None);
+}
+
 PIBRIDGE_TEST_MAIN()

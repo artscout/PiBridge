@@ -26,6 +26,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <ctime>
 #include <format>
 #include <limits>
 #include <thread>
@@ -134,7 +136,11 @@ int cmd_live(std::span<const std::string> a) {
             itk->device_from_aim = device_from_aim.r;
             eprintln("tracker: IMU-led EKF (imutrack, PIBRIDGE_CTRL_TRACKER=ekf)");
         } else if (which != "frame") {
-            wtk = std::make_unique<tr::WinTracker>(tr::WinTrackCfg{}, cfg);
+            tr::WinTrackCfg wc;
+            // Pimax parity: the IMU prediction of a lost controller is published (pibridge-headtrack shows it as
+            // Pimax's driver shows its engine's); WT_PUBLISH_LOST=0 turns it off
+            wc.publish_lost = true;
+            wtk = std::make_unique<tr::WinTracker>(wc, cfg);
             wtk->device_from_aim = device_from_aim.r;
             eprintln("tracker: Pimax-scheme sliding window (wintrack)");
         }
@@ -166,8 +172,18 @@ int cmd_live(std::span<const std::string> a) {
     // exactly (a recording cannot: the IMU's arrival timing is lost in it)
     std::FILE* dump = nullptr;
     if (const char* dp = std::getenv("PIBRIDGE_CTRL_DUMP"); dp != nullptr && *dp != 0) {
-        dump = std::fopen(dp, "w");
-        eprintln(dump != nullptr ? std::format("dump: inputs to {}", dp) : std::format("dump: cannot write {}", dp));
+        // never over an earlier session's dump (the name sits in the app's rec_env and stays from session to
+        // session: 2026-12-06 a day's dump was lost that way): a file already there gets this session's time in it
+        std::string path = dp;
+        if (std::filesystem::exists(path) && std::filesystem::file_size(path) > 0) {
+            const std::time_t t = std::time(nullptr);
+            char stamp[32];
+            std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", std::localtime(&t));
+            const std::filesystem::path fp(path);
+            path = (fp.parent_path() / (fp.stem().string() + "-" + stamp + fp.extension().string())).string();
+        }
+        dump = std::fopen(path.c_str(), "w");
+        eprintln(dump != nullptr ? std::format("dump: inputs to {}", path) : std::format("dump: cannot write {}", path));
     }
     for (;;) {
         if (secs_since(t_start) > secs) {
@@ -356,7 +372,7 @@ int cmd_live(std::span<const std::string> a) {
             h.leds = static_cast<std::uint32_t>(f.joint.total());
             h.cams = static_cast<std::uint32_t>(f.joint.cams());
             h.aim_from_imu = aim_from_imu[slot];
-            h.kind = (fx.few ? 1u : 0u) | (fx.published ? 2u : 0u);
+            h.kind = (fx.few ? 1u : 0u) | (fx.published ? 2u : 0u) | (fx.predicted ? 4u : 0u);
             if (fx.velocity) {
                 h.vel = {static_cast<float>((*fx.velocity)[0]), static_cast<float>((*fx.velocity)[1]),
                          static_cast<float>((*fx.velocity)[2])};

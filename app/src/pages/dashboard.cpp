@@ -40,6 +40,7 @@
 #include "../core/system.h"
 #include "../core/rec_setup.h"
 #include "../core/steamvr.h"
+#include "../core/steamvr_drivers.h"
 #include "../ui/icons.h"
 #include "../ui/theme.h"
 #include "../ui/widgets.h"
@@ -111,10 +112,11 @@ DashboardPage::DashboardPage(StateSource& source, Actions& actions, Conf& conf, 
     backendSel_ = new pibridge::ui::Segmented({QStringLiteral("SteamVR"), QStringLiteral("Monado")});
     backendSel_->setToolTip(QStringLiteral(
         "SteamVR: PiBridge starts SteamVR with its head tracking (CustomHeadsetOpenVR); OpenXR games start on SteamVR. "
-        "Monado: PiBridge's own OpenXR runtime with the Pimax driver (inside-out or Lighthouse), PiBridge's lens "
-        "profile, eye tracking and quad views; OpenXR games start on Monado. Also points the system's OpenXR runtime "
-        "(~/.config/openxr/1/active_runtime.json) at the same one. OpenVR-only games always need SteamVR. Each keeps "
-        "its own rooms. Changes only while VR is stopped."));
+        "Monado: PiBridge's own OpenXR runtime with PiBridge's head and controller tracking (pibridge-headtrack, "
+        "pibridge-ctrltrack; or Lighthouse through the faceplate), PiBridge's lens profile, eye tracking and quad views; "
+        "Steam games start on Monado too (OpenXR, or the SteamVR API through Monado's own OpenVR client). Also points "
+        "the system's OpenXR runtime (~/.config/openxr/1/active_runtime.json) at the same one. Each keeps its own rooms. "
+        "Changes only while VR is stopped."));
     connect(backendSel_, &pibridge::ui::Segmented::activated, this, [this](int i) {
         if (io_.active() || direct_.active()) {
             say(QStringLiteral("Stop VR first: the backend changes only between sessions."), true);
@@ -130,7 +132,26 @@ DashboardPage::DashboardPage(StateSource& source, Actions& actions, Conf& conf, 
         exportVrBackend(b);
         io_.setVariant(b == VrBackend::Monado ? IoVariant::MonadoDirect : IoVariant::SteamVr);
         overlay_.setBlocked(b == VrBackend::Monado);
-        const QString err = pointRuntimeAt(b);
+        QString err = pointRuntimeAt(b);
+        // Steam would start SteamVR when a controller wakes (steamvr.vrsettings power.autoLaunchSteamVROnButtonPress):
+        // not while Monado owns the headset; the key goes back to SteamVR's default with the SteamVR backend
+        if (auto r = setSteamVrAutoLaunch(steamVrSettingsFileFor(openVrPathsFile(), QDir::homePath()),
+                                          b != VrBackend::Monado);
+            !r) {
+            err += (err.isEmpty() ? QString() : QStringLiteral(" ")) + r.error();
+        }
+        if (b == VrBackend::Monado) {
+            // Steam's game container brings the active OpenXR runtime in and sees Monado's socket: from the next login
+            // (the Apps page offers Restart Steam meanwhile)
+            if (auto r = writeSteamContainerEnv(steamContainerEnvFile(), qEnvironmentVariable("XDG_RUNTIME_DIR")); !r) {
+                err += (err.isEmpty() ? QString() : QStringLiteral(" ")) + r.error();
+            } else if (*r) {
+                err += (err.isEmpty() ? QString() : QStringLiteral(" ")) +
+                       QStringLiteral("Steam's container variables are written for the next login (%1); a Steam already "
+                                      "running starts games without them: Restart Steam on the Apps page.")
+                           .arg(QFileInfo(steamContainerEnvFile()).fileName());
+            }
+        }
         say(err.isEmpty() ? QStringLiteral("VR backend: %1. OpenXR games now start on it (games already running keep "
                                            "theirs).")
                                 .arg(vrBackendWord(b))

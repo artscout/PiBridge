@@ -16,13 +16,12 @@
 
 #include "util/u_config_json.h"
 
-#include "math/m_api.h"
-
 #include "xrt/xrt_prober.h"
 #include "xrt/xrt_settings.h"
 #include "xrt/xrt_system.h"
 
 #include "gui_common.h"
+#include "gui_draw.h"
 #include "gui_imgui.h"
 
 
@@ -63,49 +62,6 @@ static void
 make_name(struct xrt_device *xdev, char *buf)
 {
 	snprintf(buf, NAME_LENGTH, "%s | %s", xdev->str, xdev->serial);
-}
-
-static void
-handle_draggable_vec3_f32(const char *name, struct xrt_vec3 *v, const struct xrt_vec3 *reset)
-{
-	float min = -256.0f;
-	float max = 256.0f;
-	char tmp[256];
-
-	snprintf(tmp, sizeof(tmp), "%s.reset", name);
-
-	if (igArrowButton(tmp, ImGuiDir_Left)) {
-		*v = *reset;
-	}
-
-	igSameLine(0, 3);
-	igDragFloat3(name, (float *)v, 0.005f, min, max, "%+f", 1.0f);
-}
-
-static void
-handle_draggable_quat(const char *name, struct xrt_quat *q, const struct xrt_quat *reset)
-{
-	float min = -1.0f;
-	float max = 1.0f;
-
-	char tmp[256];
-
-	snprintf(tmp, sizeof(tmp), "%s.reset", name);
-
-	if (igArrowButton(tmp, ImGuiDir_Left)) {
-		*q = *reset;
-	}
-
-	igSameLine(0, 3);
-	igDragFloat4(name, (float *)q, 0.005f, min, max, "%+f", 1.0f);
-
-	// Avoid invalid
-	if (q->x == 0.0f && q->y == 0.0f && q->z == 0.0f && q->w == 0.0f) {
-		q->w = 1.0f;
-	}
-
-	// And make sure it's a unit rotation.
-	math_quat_normalize(q);
 }
 
 static bool
@@ -225,8 +181,8 @@ scene_render(struct gui_scene *scene, struct gui_program *p)
 		} else {
 			igText("Editing unconnected %s <- %s", o->target_device_serial, o->tracker_device_serial);
 		}
-		handle_draggable_vec3_f32("Position", &o->offset.position, &ts->reset_offset.position);
-		handle_draggable_quat("Orientation", &o->offset.orientation, &ts->reset_offset.orientation);
+		gui_draw_vec3_f32_reset("Position", &o->offset.position, &ts->reset_offset.position);
+		gui_draw_quat_reset("Orientation", &o->offset.orientation, &ts->reset_offset.orientation);
 
 		igText("Tracking Override Type");
 		for (int i = 0; i < 2; i++) {

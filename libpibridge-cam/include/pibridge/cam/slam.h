@@ -255,6 +255,11 @@ struct StillParams {
     bool rezero = true;
     /// Consistent poses of the fresh tracker needed to take over after a re-zero.
     std::uint32_t rezero_poses = 3;
+    /// PiBridge (2026-12-05): a restarted tracker starts at its own origin (Basalt's filter is set up at the identity),
+    /// so after a reset a pose farther than this (m) from it is a diverged start, not where the head is (live 13:03: the
+    /// fresh tracker reported -26 m after a desk re-zero; the output was aligned to it and the whole world, the ring
+    /// and the room map built on it moved 26 m). Such poses are refused, the tracker is reset again.
+    double rezero_max_m = 1.0;
     /// PiBridge (not in the Rust code; PIMAX_SLAM_STILL_BACKOFF): while the headset stays still, each further re-zero
     /// waits twice as long as the one before, up to reset_every_ns << backoff_max (0 = a re-zero every
     /// reset_every_ns as in Rust). A fresh tracker that sees too little drifts again at once; resetting it every
@@ -264,6 +269,29 @@ struct StillParams {
     std::uint32_t backoff_max = 4;
 
     bool operator==(const StillParams&) const = default;
+};
+
+/// PiBridge (2026-12-06): guards against a tracker that runs away and against a restart at a bad moment. Live
+/// 2026-12-05: a fresh Basalt with no landmarks integrates the IMU alone and its position grows quadratically (0.06
+/// m/s^2 on the desk, -27 m in 30 s at 13:03; 0.4 m/s^2 in the hand at a session start, +5 m in 5 s at 13:14), and a
+/// Basalt set up while the head moves takes the motion for gravity and never tracks right afterwards (the constant
+/// drift of 13:14).
+struct GuardParams {
+    /// A tracker pose this far (m) above or below its own origin (the head where it was set up) is a runaway, not a
+    /// head: lost at once, reset after SupervisorParams::reset_after_ns. A headset set up on the floor and then worn
+    /// standing rises 1.7 m. 0 = off.
+    double max_rise_m = 2.0;
+    /// The same for the distance from the origin (m): rooms are smaller. 0 = off.
+    double max_range_m = 15.0;
+    /// While the headset lies still, a tracker moving away from the hold faster than this (m/s, over the hold so far)
+    /// has no landmarks (a drifting one creeps at 3 mm/s): reset at once instead of after the back-off (the hold
+    /// masks it), at most once per StillParams::reset_every_ns. 0 = off.
+    double still_speed_m_s = 0.05;
+    /// A reset after a loss waits for a quiet IMU (set_reset_ok) at most this long (ns) past its due time: Basalt
+    /// sets its attitude up from the accelerometer and starts at rest. 0 = never waits.
+    std::uint64_t reset_wait_ns = 5'000'000'000;
+
+    bool operator==(const GuardParams&) const = default;
 };
 
 /// Tracking state.
@@ -349,6 +377,13 @@ public:
     void set_resnap(std::optional<Resnap> r) { resnap_ = r; }
     /// Still-headset behaviour (see StillParams).
     void set_still_params(StillParams p) { still_p_ = p; }
+    /// PiBridge: runaway and restart guards (see GuardParams).
+    void set_guard_params(GuardParams g) { guard_ = g; }
+    /// PiBridge: the IMU is quiet enough for the tracker to be set up (call before update; true by default). A reset
+    /// due after a loss waits for it up to GuardParams::reset_wait_ns.
+    void set_reset_ok(bool ok) { reset_ok_ = ok; }
+    /// A reset is due and waits for a quiet IMU.
+    bool reset_waiting() const { return reset_waiting_; }
     /// The output's gravity tilt correction (world frame, applied on top of world_from_slam * tracker q): a re-zero or
     /// a loss takes the attitude the output really shows, so it does not move at either end.
     void set_tilt(const Quat& tilt) { tilt_ = qnorm(tilt); }
@@ -397,7 +432,7 @@ private:
     bool acquire(const TrackSample& s, std::uint64_t now_ns);
     void lose(std::uint64_t now_ns, const char* reason);
     std::uint32_t request_reset();
-    std::uint32_t rezero(std::uint64_t now_ns);
+    std::uint32_t rezero(std::uint64_t now_ns, bool runaway);
     std::uint32_t hold_still(std::uint64_t now_ns);
 
     SupervisorParams p_;
@@ -436,6 +471,11 @@ private:
     std::optional<Quat> still_fix_;
     // Re-zeros since the headset last moved (StillParams::backoff_max).
     std::uint32_t rezero_streak_ = 0;
+    // PiBridge (2026-12-06): the guards, when still_ref_ was taken (the runaway speed), whether a reset may happen now.
+    GuardParams guard_;
+    std::uint64_t still_ref_ns_ = 0;
+    bool reset_ok_ = true;
+    bool reset_waiting_ = false;
 };
 
 } // namespace pibridge::cam::slam

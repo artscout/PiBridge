@@ -2,6 +2,7 @@
 // Monado's side of the anchor files for test_monado.cpp: omarchyvr's forks/monado pimax_anchor.h itself (the header
 // the Pimax driver includes, from the checkout), driven through two plain C functions.
 #include "pimax_anchor.h"
+#include "pimax_stage.h"
 
 int64_t pibridge_test_clock_shift_ns = 0;
 
@@ -44,4 +45,29 @@ int pibridge_monado_anchor_state(float offset[7], float applied[7])
 void pibridge_monado_clock_shift(int64_t ns)
 {
 	pibridge_test_clock_shift_ns += ns;
+}
+
+/// The pose-shm driver's stage (pimax_stage.h): init with the lift (reads PIBRIDGE_STAGE_FILE / PIMAX_ANCHOR_FILE and
+/// deletes the stage file), then queries: the pose `p` (px py pz qx qy qz qw) after pimax_stage_apply into `out`.
+void pibridge_monado_stage_init(float lift_m)
+{
+	g_pimax_stage.inited = false;
+	pimax_stage_init(lift_m);
+}
+
+int pibridge_monado_stage_query(const float p[7], float out[7], char *room, size_t room_len)
+{
+	struct xrt_space_relation rel = XRT_SPACE_RELATION_ZERO;
+	rel.pose.position = (struct xrt_vec3){p[0], p[1], p[2]};
+	rel.pose.orientation = (struct xrt_quat){p[3], p[4], p[5], p[6]};
+	rel.linear_velocity = (struct xrt_vec3){1.0f, 0.0f, 0.0f};
+	pimax_stage_apply(&rel);
+	out[0] = rel.pose.position.x;
+	out[1] = rel.pose.position.y;
+	out[2] = rel.pose.position.z;
+	out[3] = rel.pose.orientation.x;
+	out[4] = rel.pose.orientation.y;
+	out[5] = rel.pose.orientation.z;
+	out[6] = rel.pose.orientation.w;
+	return pimax_stage_get(NULL, room, room_len) ? 1 : 0;
 }

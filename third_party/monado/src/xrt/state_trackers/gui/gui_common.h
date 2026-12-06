@@ -1,4 +1,5 @@
 // Copyright 2019-2024, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -36,6 +37,58 @@ struct xrt_system_devices;
 
 
 /*!
+ * How the GUI scale is picked.
+ *
+ * @ingroup gui
+ */
+enum gui_scale_mode
+{
+	//! Follows the display content scale, may be a fractional scale.
+	GUI_SCALE_MODE_DISPLAY,
+	//! Follows the display content scale rounded to whole steps, keeps the pixel font sharp.
+	GUI_SCALE_MODE_DISPLAY_WHOLE,
+	//! Uses @ref gui_scale::fixed.
+	GUI_SCALE_MODE_FIXED,
+};
+
+/*!
+ * GUI scale state of a @ref gui_program, zero initialised gives a scale of 1.0
+ * until the program sets the display content scale.
+ *
+ * @ingroup gui
+ */
+struct gui_scale
+{
+	//! Set by scenes through @ref gui_program_set_scale_mode.
+	enum gui_scale_mode mode;
+
+	//! Set by the program from the display content scale, 1.0 is 100%, 0 is treated as 1.0.
+	float display;
+
+	//! Used in @ref GUI_SCALE_MODE_FIXED, 0 is treated as 1.0.
+	float fixed;
+
+	//! Last applied by @ref gui_program_apply_scale, 0 forces it to be applied.
+	float applied;
+};
+
+/*!
+ * State of the GUI scale controls, held by whoever draws them. The scale is
+ * only changed once the slider is released, changing it while dragging resizes
+ * the slider under the mouse.
+ *
+ * @ingroup gui
+ */
+struct gui_scale_controls
+{
+	//! The fixed scale slider is being dragged.
+	bool dragging;
+
+	//! Index of the fixed scale under the slider while dragging.
+	int pending_index;
+};
+
+/*!
  * A gui program.
  *
  * @ingroup gui
@@ -54,6 +107,8 @@ struct gui_program
 
 	struct gui_ogl_texture *texs[256];
 	size_t num_texs;
+
+	struct gui_scale scale;
 };
 
 /*!
@@ -182,6 +237,42 @@ gui_scene_manager_init(struct gui_program *p);
  */
 void
 gui_scene_manager_destroy(struct gui_program *p);
+
+/*!
+ * Sets how the GUI scale is picked, applied on the next frame.
+ *
+ * @param fixed Scale used in @ref GUI_SCALE_MODE_FIXED, 1.0 is 100%.
+ * @public @memberof gui_program
+ */
+void
+gui_program_set_scale_mode(struct gui_program *p, enum gui_scale_mode mode, float fixed);
+
+/*!
+ * Returns the GUI scale picked by the current mode, 1.0 is 100%.
+ *
+ * @public @memberof gui_program
+ */
+float
+gui_program_get_scale(struct gui_program *p);
+
+/*!
+ * Applies the scale to the ImGui style if it has changed, the program calls
+ * this before starting each ImGui frame. Resets the style to the default dark
+ * style before scaling it.
+ *
+ * @public @memberof gui_program
+ */
+void
+gui_program_apply_scale(struct gui_program *p);
+
+/*!
+ * Draws controls for the scale mode in the current window.
+ *
+ * @param gsc State of the controls, kept by the caller across frames.
+ * @public @memberof gui_program
+ */
+void
+gui_program_render_scale_controls(struct gui_program *p, struct gui_scale_controls *gsc);
 
 
 /*

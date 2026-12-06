@@ -1,5 +1,5 @@
 // Copyright 2020, Collabora, Ltd.
-// Copyright 2024-2025, NVIDIA CORPORATION.
+// Copyright 2024-2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -145,9 +145,12 @@ private:
 	        {
 	            .window_title = "Monado Android Service",
 	            .open = U_DEBUG_GUI_OPEN_NEVER,
+	            .create_scene = nullptr,
 	        },
 	    .exit_on_disconnect = false,
 	    .no_stdin = false,
+	    .socket_filename = nullptr,
+	    .pid_filename = nullptr,
 	};
 
 	const struct ipc_server_callbacks callbacks = {

@@ -224,6 +224,23 @@ struct Config {
     /// fix's age, ~40-50 ms live, at its full speed); without it the fix's own smoothed velocity, which lags a swing.
     /// PIBRIDGE_CTRL_TRACK_VEL=0 turns it off.
     bool track_vel = false;
+    /// Pimax parity (2026-12-06; pass_fix): what pibridge-ctrltrack publishes is shown as it is, as Pimax's driver
+    /// shows its LED engine's output -- the window's state (its fix, or its IMU prediction while the controller is
+    /// lost, within the tracker's lost budget) carried to the query time by its velocity and the gyro. None of the
+    /// fuser's own gates, smoothing, blends or arm model; pass_hold_s after the tracker's last publication the
+    /// position is held relative to the head (orientation by the gyro) until lost_s. The IMU calibration and the
+    /// hint file stay. Session 2026-12-06 09:34 (the backpack behind the shoulder): the fuser's carry and hold showed
+    /// the hand 55 cm (median) from where it came back into view; the window's IMU prediction 10 cm. Off by default
+    /// here; pibridge-headtrack turns it on (PIBRIDGE_CTRL_PASSTHROUGH=0 there: the fuser as before).
+    bool passthrough = false;
+    double pass_hold_s = 0.1;
+    /// passthrough: the carry also integrates the accelerometer (as Pimax's RK4 to the newest IMU sample): live
+    /// 2026-12-06 11:38 the velocity alone made the shown pose step 8 mm / 0.8 deg (p50; p90 61 mm / 4.2 deg) at each
+    /// new fix, the "stutter" of the aiming ray. PIBRIDGE_CTRL_PASS_ACC=0 off.
+    bool pass_acc = true;
+    /// passthrough: the step a new fix makes in the shown pose decays over this time constant (s) instead of showing
+    /// at once; steps over 10 cm / 15 deg (a relock) show at once. PIBRIDGE_CTRL_PASS_SMOOTH_MS, 0 = off.
+    double pass_smooth_s = 0.05;
     /// PiBridge (Pimax's output: the state propagated with the IMU to the newest sample): with track_vel, the fix is
     /// also carried by the accelerometer (rotated by the gyro orientation, less gravity) over its age, so a swing that
     /// turns between two LED frames is followed instead of overshot. PIBRIDGE_CTRL_TRACK_ACC=0 turns it off.
@@ -330,6 +347,10 @@ public:
     std::pair<State, P> get_with(std::uint64_t t, const P& head, std::optional<V3> other);
     /// The optical tracker's velocity of the controller at frame time t (world, m/s): give it before optical(t, ...).
     void optical_velocity(std::uint64_t t, V3 v) { ext_vel_ = std::pair{t, v}; }
+    /// passthrough: the tracker's state at frame time t -- world pose `w`, world velocity `v` -- shown as it is.
+    /// `predicted`: the window's IMU prediction while the controller is lost (no LEDs; not used for the IMU fit).
+    void pass_fix(std::uint64_t t, P w, const P& head, std::optional<V3> v, bool predicted, float rms_px,
+                  std::uint32_t leds);
     void optical(std::uint64_t t, P w, const P& head, float rms_px, std::uint32_t leds) {
         optical_with(t, w, head, rms_px, leds, std::nullopt);
     }
@@ -424,6 +445,24 @@ private:
     V3 rest_sum_{0.0, 0.0, 0.0};
     std::optional<Fix> last_;
     std::optional<std::pair<std::uint64_t, V3>> ext_vel_;
+    /// passthrough's hold: the fix it holds (time) and the position it froze, relative to the head.
+    std::optional<std::pair<std::uint64_t, V3>> pass_hold_;
+    /// passthrough: the last pose shown (query time, pose, from the fix at fix_t) and the decaying step of a new fix.
+    struct PassShown {
+        std::uint64_t t = 0;
+        std::uint64_t fix_t = 0;
+        P p;
+    };
+    std::optional<PassShown> pass_shown_;
+    struct PassStep {
+        std::uint64_t t0 = 0;
+        V3 dp{0.0, 0.0, 0.0};
+        V3 dr{0.0, 0.0, 0.0}; // rotation vector, shown = exp(dr w) * new
+    };
+    std::optional<PassStep> pass_step_;
+    /// passthrough's carry of the last fix to t (no step smoothing).
+    P pass_carry(std::uint64_t t);
+    std::pair<State, P> pass_get(std::uint64_t t, const P& head);
     std::deque<Fix> hist_;
     std::uint32_t seg_ = 0;
     V3 vel_{0.0, 0.0, 0.0};

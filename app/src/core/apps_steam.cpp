@@ -9,6 +9,9 @@
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <algorithm>
+#include <utility>
+#include <deque>
+#include <vector>
 
 #include "apps_vdf.h"
 
@@ -239,7 +242,11 @@ SteamLibrary readSteamLibrary(const QString& root) {
                 g.installDir = apps.filePath(QStringLiteral("common/") + dir);
             }
             g.lastPlayed = std::max(st->num(u"LastPlayed"), vr.value(g.appId));
-            g.vr = vr.contains(g.appId);
+            // VR: in SteamVR's list, or an OpenXR loader / the SteamVR API in its folder (2026-12-06: SteamVR's
+            // steamapps.vrmanifest named 2 of the ~33 VR games installed here, so "VR only" hid Alyx, Skyrim VR,
+            // Pavlov...; the folder scan of all 93 games takes about 0.3 s)
+            g.api = steamVrApiOf(g.installDir);
+            g.vr = vr.contains(g.appId) || g.api != SteamVrApi::Unknown;
             g.cover = steamCover(root, g.appId, &g.coverPortrait);
             lib.games.push_back(std::move(g));
         }
@@ -251,6 +258,52 @@ SteamLibrary readSteamLibrary(const QString& root) {
         return a.name.compare(b.name, Qt::CaseInsensitive) < 0;
     });
     return lib;
+}
+
+QString steamVrApiWord(SteamVrApi a) {
+    switch (a) {
+    case SteamVrApi::OpenXr: return QStringLiteral("OpenXR");
+    case SteamVrApi::OpenVr: return QStringLiteral("OpenVR");
+    case SteamVrApi::Both: return QStringLiteral("OpenXR + OpenVR");
+    case SteamVrApi::Unknown: break;
+    }
+    return {};
+}
+
+SteamVrApi steamVrApiOf(const QString& installDir) {
+    if (installDir.isEmpty() || !QFileInfo(installDir).isDir()) {
+        return SteamVrApi::Unknown;
+    }
+    bool openxr = false;
+    bool openvr = false;
+    int seen = 0;
+    // breadth first (the runtime libraries sit near the top; depth first ran out of the file budget inside a big
+    // game's data before reaching them: Elite Dangerous, Products/<x>/Openvr/win64 at depth 4, 2026-12-06)
+    std::deque<std::pair<QString, int>> stack{{installDir, 0}};
+    while (!stack.empty() && seen < 100000) {
+        const auto [dir, depth] = stack.front();
+        stack.pop_front();
+        const QDir d(dir);
+        for (const QFileInfo& e : d.entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks)) {
+            seen++;
+            if (e.isDir()) {
+                if (depth < 5) {
+                    stack.emplace_back(e.filePath(), depth + 1);
+                }
+                continue;
+            }
+            const QString n = e.fileName().toLower();
+            if (n.startsWith(QLatin1String("libopenxr_loader")) || n == QLatin1String("openxr_loader.dll")) {
+                openxr = true;
+            } else if (n.startsWith(QLatin1String("libopenvr_api")) || n == QLatin1String("openvr_api.dll")) {
+                openvr = true;
+            }
+        }
+    }
+    if (openxr && openvr) {
+        return SteamVrApi::Both;
+    }
+    return openxr ? SteamVrApi::OpenXr : openvr ? SteamVrApi::OpenVr : SteamVrApi::Unknown;
 }
 
 SteamLibrary readSteamLibrary() {

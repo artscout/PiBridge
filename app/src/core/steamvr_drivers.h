@@ -69,6 +69,12 @@ QString steamVrShimText(const QString& realProgram, const QStringList& userEnv);
 QString writeSteamVrShims(const QString& dir, const QStringList& userEnv,
                           const std::function<QString(const QString&)>& which);
 
+// steamvr.vrsettings `power.autoLaunchSteamVROnButtonPress`: Steam starts SteamVR when a controller or the headset
+// wakes. On the Monado backend that SteamVR would fight the running Monado over the headset, so the backend switch
+// sets it false there and takes the key out again (SteamVR's default is true) for the SteamVR backend. True when the
+// file was changed; refused while nothing can be read. Leaves every other key as written.
+std::expected<bool, QString> setSteamVrAutoLaunch(const QString& vrsettingsFile, bool allow);
+
 class SteamVrDriverSwitch {
 public:
     // `vrserverRunning`: the process check (both calls refuse while it says true). `now`: names the backups.

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # The apps the Monado backend can start: the user's own apps (PiBridge's ~/.config/pibridge/apps.toml, the app's
-# Apps page list - the same file, so both show the same) and the installed Steam games that use OpenXR. A game that
-# only has the SteamVR API (OpenVR) cannot run on Monado and is left out; so are non-VR games and Steam's own tools.
+# Apps page list - the same file, so both show the same) and the installed Steam games that use OpenXR, plus the ones
+# with the SteamVR API (OpenVR) when Monado's own OpenVR client is the runtime of openvrpaths.vrpath (PiBridge puts
+# it there for the session, core/openvr_runtime.h). Non-VR games and Steam's own tools are left out.
 extends RefCounted
 
 const Paths = preload("res://scripts/paths.gd")
@@ -168,8 +169,41 @@ static func steam_libraries() -> Array:
 
 # [{appid, name, dir, api}] of the installed Steam games with OpenXR (api "openxr"); slow (walks the game folders):
 # call it off the main thread.
+# runtime[0] of ~/.config/openvr/openvrpaths.vrpath is Monado's OpenVR client (bin/linux64/vrclient.so and no
+# SteamVR there), so a game with the SteamVR API starts on Monado.
+static func monado_openvr() -> bool:
+	var j = JSON.parse_string(Paths.read_text(Paths.config_home() + "/openvr/openvrpaths.vrpath"))
+	if typeof(j) != TYPE_DICTIONARY or not j.has("runtime") or typeof(j["runtime"]) != TYPE_ARRAY or j["runtime"].is_empty():
+		return false
+	var rt := String(j["runtime"][0])
+	return FileAccess.file_exists(rt + "/bin/linux64/vrclient.so") and not FileAccess.file_exists(rt + "/bin/vrstartup.sh")
+
+
+# The Steam games found last time (Find Steam games looks through every install folder, which takes a while): kept in
+# ~/.config/pibridge/steam-games.json, so the Apps page has them at once on the next start.
+static func steam_games_cache() -> String:
+	return Paths.config_home() + "/pibridge/steam-games.json"
+
+
+static func load_steam_games() -> Array:
+	var j = JSON.parse_string(Paths.read_text(steam_games_cache()))
+	var out := []
+	if typeof(j) != TYPE_ARRAY:
+		return out
+	for a in j:
+		if typeof(a) == TYPE_DICTIONARY and a.has("appid") and a.has("name"):
+			out.append({"appid": int(a["appid"]), "name": String(a["name"]), "dir": String(a.get("dir", "")), "api": String(a.get("api", "openxr"))})
+	return out
+
+
+static func save_steam_games(games: Array) -> bool:
+	return Paths.write_text(steam_games_cache(), JSON.stringify(games, "\t") + "\n")
+
+
 static func steam_openxr_games() -> Array:
 	var out := []
+	var openvr_ok := monado_openvr()
+	var seen_ids := {}
 	for lib in steam_libraries():
 		var apps := String(lib) + "/steamapps"
 		var d := DirAccess.open(apps)
@@ -182,10 +216,11 @@ static func steam_openxr_games() -> Array:
 			var appid := int(_acf(acf, "appid"))
 			var nm := _acf(acf, "name")
 			var dir := apps + "/common/" + _acf(acf, "installdir")
-			if appid in STEAM_SKIP or nm.contains("Proton") or nm.contains("Steam Linux Runtime"):
+			if appid in STEAM_SKIP or nm.contains("Proton") or nm.contains("Steam Linux Runtime") or appid in seen_ids:
 				continue
+			seen_ids[appid] = true # a manifest copied into two libraries lists once
 			var api := _vr_api(dir)
-			if api == "openxr":
+			if api == "openxr" or (api == "openvr" and openvr_ok):
 				out.append({"appid": appid, "name": nm, "dir": dir, "api": api})
 	out.sort_custom(func(a, b): return String(a["name"]).naturalnocasecmp_to(String(b["name"])) < 0)
 	return out
@@ -201,11 +236,13 @@ static func _acf(text: String, key: String) -> String:
 
 # "openxr" when the game ships an OpenXR loader (native or Windows), "openvr" when only the SteamVR API, "" neither.
 static func _vr_api(dir: String) -> String:
+	# breadth first (the runtime libraries sit near the top; depth first ran out of the file budget inside a big game's
+	# data before reaching them: Elite Dangerous, Products/<x>/Openvr/win64 at depth 4, 2026-12-06)
 	var openvr := false
 	var stack := [[dir, 0]]
 	var seen := 0
-	while not stack.is_empty() and seen < 20000:
-		var e = stack.pop_back()
+	while not stack.is_empty() and seen < 100000:
+		var e = stack.pop_front()
 		var d := DirAccess.open(e[0])
 		if d == null:
 			continue
@@ -223,9 +260,11 @@ static func _vr_api(dir: String) -> String:
 
 
 # Point the system's OpenXR runtime at this session's Monado (as the app's Runtime switch does) and start the game
-# through Steam: a game started by Steam never gets this process's environment, only the system runtime.
-static func launch_steam(appid: int) -> String:
+# through Steam: a game started by Steam never gets this process's environment, only the system runtime. A game with
+# the SteamVR API finds Monado's OpenVR client in openvrpaths.vrpath instead (the app put it there for the session).
+static func launch_steam(appid: int, api: String = "openxr") -> String:
 	var rt := OS.get_environment("XR_RUNTIME_JSON")
+	# both kinds: xrizer (the OpenVR client) reaches Monado through the active OpenXR runtime too
 	if rt != "":
 		var active := Paths.config_home() + "/openxr/1/active_runtime.json"
 		DirAccess.make_dir_recursive_absolute(active.get_base_dir())
@@ -237,4 +276,6 @@ static func launch_steam(appid: int) -> String:
 	var pid := OS.create_process("steam", ["steam://rungameid/%d" % appid])
 	if pid <= 0:
 		pid = OS.create_process("xdg-open", ["steam://rungameid/%d" % appid])
-	return "started through Steam (OpenXR runtime: Monado)" if pid > 0 else "Steam could not be started"
+	if pid <= 0:
+		return "Steam could not be started"
+	return "started through Steam (OpenVR through xrizer on Monado)" if api == "openvr" else "started through Steam (OpenXR runtime: Monado)"

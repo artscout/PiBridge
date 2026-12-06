@@ -559,22 +559,6 @@ ht_dev_destroy(struct xrt_device *xdev)
 	ht_unref(ht);
 }
 
-static struct xrt_binding_input_pair simple_inputs[3] = {
-    {XRT_INPUT_SIMPLE_SELECT_CLICK, XRT_INPUT_SIMPLE_SELECT_CLICK},
-    {XRT_INPUT_SIMPLE_GRIP_POSE, XRT_INPUT_HAND_GRIP_POSE},
-    {XRT_INPUT_SIMPLE_AIM_POSE, XRT_INPUT_HAND_AIM_POSE},
-};
-
-static struct xrt_binding_profile binding_profiles[1] = {
-    {
-        .name = XRT_DEVICE_SIMPLE_CONTROLLER,
-        .inputs = simple_inputs,
-        .input_count = ARRAY_SIZE(simple_inputs),
-        .outputs = NULL,
-        .output_count = 0,
-    },
-};
-
 static struct ht_dev *
 make_dev(struct pimax_ht *ht, int hand)
 {
@@ -612,8 +596,6 @@ make_dev(struct pimax_ht *ht, int hand)
 	for (int i = 0; i < IN_COUNT; i++) {
 		in[i].active = true;
 	}
-	d->base.binding_profiles = binding_profiles;
-	d->base.binding_profile_count = ARRAY_SIZE(binding_profiles);
 	d->base.supported.orientation_tracking = true;
 	d->base.supported.position_tracking = true;
 	d->base.supported.hand_tracking = true;

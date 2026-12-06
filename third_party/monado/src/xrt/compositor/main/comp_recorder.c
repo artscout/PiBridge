@@ -301,7 +301,7 @@ create_resources(struct comp_recorder *rec)
 	do {                                                                                                           \
 		VkResult r_ = (x);                                                                                     \
 		if (r_ != VK_SUCCESS) {                                                                                \
-			REC_ERR("%s: %s", what, vk_result_string(r_));                                                 \
+			REC_ERR("%s: %s", what, vk_str_result(r_));                                                 \
 			destroy_resources(rec);                                                                        \
 			return false;                                                                                  \
 		}                                                                                                      \
@@ -733,7 +733,7 @@ find_frame_quad(struct comp_recorder *rec, struct rec_quad *out)
 	}
 	const struct xrt_layer_quad_data *q = &best->data.quad;
 	const struct comp_swapchain *sc = (const struct comp_swapchain *)comp_layer_get_swapchain(best, 0);
-	if (sc == NULL || q->sub.image_index >= sc->vkic.image_count ||
+	if (sc == NULL || q->sub.image_index >= sc->base.base.image_count ||
 	    q->sub.array_index >= sc->images[q->sub.image_index].array_size) {
 		return false;
 	}

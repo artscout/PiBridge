@@ -43,6 +43,9 @@ struct Params {
     double write_min_m = 0.005;
     double snap_deg = 5.0;              ///< a change over this or snap_m is marked `snap` (glided in at once)
     double snap_m = 0.25;
+    /// The SteamVR backend: its chaperone carries the floor, a correction's vertical is written as 0. The Monado
+    /// backend has no chaperone: the room map's floor is the floor, the vertical is kept.
+    bool floor_from_chaperone = true;
 };
 
 /// One pooled window fit F = room_from_world (yaw about +Y in degrees, translation m) with its quality numbers.

@@ -24,6 +24,8 @@
 #include "client/ipc_client.h"
 #include "ipc_client_generated.h"
 
+#include "target_ipc_defaults.h"
+
 #include <limits.h>
 #include <stdint.h>
 #include <assert.h>
@@ -140,9 +142,9 @@ update_tracking_origin_list_and_infos(mnd_root_t *root)
 	}
 
 	for (uint32_t i = 0; i < root->tracking_origin_list.origin_count; i++) {
-		uint32_t id = root->tracking_origin_list.origins[i].id;
+		uint32_t ipc_id = root->tracking_origin_list.origins[i].ipc_id;
 
-		xret = ipc_call_tracking_origin_get_info(&root->ipc_c, id, &root->origin_infos[i]);
+		xret = ipc_call_tracking_origin_get_info(&root->ipc_c, ipc_id, &root->origin_infos[i]);
 		if (xret != XRT_SUCCESS) {
 			PE("Failed ipc_call_tracking_origin_get_list '%i'", xret);
 			return MND_ERROR_OPERATION_FAILED;
@@ -234,7 +236,12 @@ mnd_root_create(mnd_root_t **out_root)
 	info.app_info.immediate_disconnect = true;
 	snprintf(info.app_info.application_name, sizeof(info.app_info.application_name), "%s", "libmonado");
 
-	xrt_result_t xret = ipc_client_connection_init(&r->ipc_c, U_LOGGING_INFO, &info);
+	//! @todo Allow connecting to services other than the default one.
+	struct ipc_client_connection_info icci = {
+	    .socket_filename = XRT_IPC_MSG_SOCK_FILENAME,
+	};
+
+	xrt_result_t xret = ipc_client_connection_init(&r->ipc_c, U_LOGGING_INFO, &icci, &info);
 	if (xret != XRT_SUCCESS) {
 		PE("Connection init error '%i'!\n", xret);
 		free(r);
@@ -571,6 +578,7 @@ mnd_root_set_client_recommended_view_config(mnd_root_t *root,
 
 	struct xrt_recommended_view_config xrt_view_config = {
 	    .view_count = view_count,
+	    .valid = recommended_view_config->valid,
 	};
 	for (uint32_t i = 0; i < view_count; i++) {
 		xrt_view_config.views[i].width_pixels = recommended_view_config->view_configs[i].width_pixels;
@@ -666,12 +674,13 @@ mnd_root_get_device_info_u32(mnd_root_t *root, uint32_t device_index, mnd_proper
 	switch (prop) {
 	case MND_PROPERTY_TRACKING_ORIGIN_U32:
 		for (uint32_t i = 0; i < root->tracking_origin_list.origin_count; i++) {
-			if (device_info->tracking_origin_id == root->tracking_origin_list.origins[i].id) {
+			if (device_info->tracking_origin_ipc_id == root->tracking_origin_list.origins[i].ipc_id) {
 				*out_u32 = i;
 				return MND_SUCCESS;
 			}
 		}
-		PE("Could not find tracking origin id in origins list '%u'!\n", device_info->tracking_origin_id);
+		PE("Could not find tracking origin IPC ID in origins list '%u'!\n",
+		   device_info->tracking_origin_ipc_id);
 		return MND_ERROR_INVALID_VALUE;
 	default: PE("Is not a valid u32 property (%u)", prop); return MND_ERROR_INVALID_PROPERTY;
 	}
@@ -835,10 +844,10 @@ mnd_root_get_tracking_origin_offset(mnd_root_t *root, uint32_t origin_index, mnd
 	CHECK_NOT_NULL(out_offset);
 	CHECK_ORIGIN_INDEX(origin_index);
 
-	uint32_t origin_id = root->tracking_origin_list.origins[origin_index].id;
+	uint32_t origin_ipc_id = root->tracking_origin_list.origins[origin_index].ipc_id;
 
 	xrt_result_t xret =
-	    ipc_call_space_get_tracking_origin_offset(&root->ipc_c, origin_id, (struct xrt_pose *)out_offset);
+	    ipc_call_space_get_tracking_origin_offset(&root->ipc_c, origin_ipc_id, (struct xrt_pose *)out_offset);
 	switch (xret) {
 	case XRT_SUCCESS: return MND_SUCCESS;
 	case XRT_ERROR_UNSUPPORTED_SPACE_TYPE: return MND_ERROR_INVALID_OPERATION;
@@ -854,10 +863,10 @@ mnd_root_set_tracking_origin_offset(mnd_root_t *root, uint32_t origin_index, con
 	CHECK_NOT_NULL(offset);
 	CHECK_ORIGIN_INDEX(origin_index);
 
-	uint32_t origin_id = root->tracking_origin_list.origins[origin_index].id;
+	uint32_t origin_ipc_id = root->tracking_origin_list.origins[origin_index].ipc_id;
 
 	xrt_result_t xret =
-	    ipc_call_space_set_tracking_origin_offset(&root->ipc_c, origin_id, (struct xrt_pose *)offset);
+	    ipc_call_space_set_tracking_origin_offset(&root->ipc_c, origin_ipc_id, (struct xrt_pose *)offset);
 	switch (xret) {
 	case XRT_SUCCESS: return MND_SUCCESS;
 	case XRT_ERROR_UNSUPPORTED_SPACE_TYPE: return MND_ERROR_INVALID_OPERATION;

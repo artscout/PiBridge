@@ -78,7 +78,7 @@ vec2 transform_uv_subimage(vec2 uv, uint iz)
 	return values.xy;
 }
 
-vec2 transform_uv_timewarp(vec2 uv, uint iz)
+vec2 transform_uv_timewarp(vec2 uv, uint iz, float scanout_fraction)
 {
 	vec4 values = vec4(uv, -1, 1);
 
@@ -87,8 +87,8 @@ vec2 transform_uv_timewarp(vec2 uv, uint iz)
 	values.y = -values.y; // Flip to OpenXR coordinate system.
 
 	// Timewarp including scanline timewarp for rolling refresh panels.
-	values = ubo.transform_timewarp_scanout_begin[iz] * values * (1 - uv.y) +
-	         ubo.transform_timewarp_scanout_end[iz] * values * uv.y;
+	values = ubo.transform_timewarp_scanout_begin[iz] * values * (1 - scanout_fraction) +
+	         ubo.transform_timewarp_scanout_end[iz] * values * scanout_fraction;
 	values.xy = values.xy * (1.0 / max(values.w, 0.00001));
 
 	// From [-1, 1] to [0, 1]
@@ -98,10 +98,10 @@ vec2 transform_uv_timewarp(vec2 uv, uint iz)
 	return values.xy;
 }
 
-vec2 transform_uv(vec2 uv, uint iz)
+vec2 transform_uv(vec2 uv, uint iz, float scanout_fraction)
 {
 	if (k_do_timewarp) {
-		uv = transform_uv_timewarp(uv, iz);
+		uv = transform_uv_timewarp(uv, iz, scanout_fraction);
 	}
 
 	return transform_uv_subimage(uv, iz);
@@ -126,10 +126,13 @@ void main()
 	vec2 g_uv = texture(distortion[k_view_count * 1 + iz], dist_uv).xy;
 	vec2 b_uv = texture(distortion[k_view_count * 2 + iz], dist_uv).xy;
 
+	// Use the center of the row, same half pixel offset as in position_to_uv.
+	float scanout_fraction = (float(iy) + 0.5) / float(extent.y);
+
 	// Do any transformation needed.
-	r_uv = transform_uv(r_uv, iz);
-	g_uv = transform_uv(g_uv, iz);
-	b_uv = transform_uv(b_uv, iz);
+	r_uv = transform_uv(r_uv, iz, scanout_fraction);
+	g_uv = transform_uv(g_uv, iz, scanout_fraction);
+	b_uv = transform_uv(b_uv, iz, scanout_fraction);
 
 	// Sample the source with distorted and chromatic-aberration corrected samples.
 	vec4 colour = vec4(              //

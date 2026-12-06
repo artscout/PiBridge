@@ -29,11 +29,11 @@
 #include "util/u_hand_simulation.h"
 #include "util/u_logging.h"
 #include "util/u_trace_marker.h"
+#include "util/u_tracking_origin.h"
 
 #include "os/os_time.h"
 
 #include "vive/vive_config.h"
-#include "vive/vive_bindings.h"
 #include "vive/vive_poses.h"
 
 #include "survive_internal.h"
@@ -908,6 +908,7 @@ _create_hmd_device(struct survive_system *sys, const struct SurviveSimpleObject 
 	case VIVE_VARIANT_PRO: snprintf(survive->base.str, XRT_DEVICE_NAME_LEN, "HTC Vive Pro (libsurvive)"); break;
 	case VIVE_VARIANT_INDEX: snprintf(survive->base.str, XRT_DEVICE_NAME_LEN, "Valve Index (libsurvive)"); break;
 	case VIVE_VARIANT_PRO2: snprintf(survive->base.str, XRT_DEVICE_NAME_LEN, "HTC Vive Pro 2 (libsurvive)"); break;
+	case VIVE_VARIANT_PIMAX_P2: snprintf(survive->base.str, XRT_DEVICE_NAME_LEN, "Pimax P2 (libsurvive)"); break;
 	case VIVE_VARIANT_BEYOND:
 		snprintf(survive->base.str, XRT_DEVICE_NAME_LEN, "Bigscreen Beyond (libsurvive)");
 		break;
@@ -1113,9 +1114,6 @@ _create_controller_device(struct survive_system *sys,
 
 		survive->base.outputs[0].name = XRT_OUTPUT_NAME_INDEX_HAPTIC;
 
-		survive->base.binding_profiles = vive_binding_profiles_index;
-		survive->base.binding_profile_count = vive_binding_profiles_index_count;
-
 		survive->base.get_hand_tracking = survive_controller_get_hand_tracking;
 		survive->base.supported.hand_tracking = !debug_get_bool_option_survive_disable_hand_emulation();
 
@@ -1136,9 +1134,6 @@ _create_controller_device(struct survive_system *sys,
 		SET_WAND_INPUT(GRIP_POSE, GRIP_POSE);
 
 		survive->base.outputs[0].name = XRT_OUTPUT_NAME_VIVE_HAPTIC;
-
-		survive->base.binding_profiles = vive_binding_profiles_wand;
-		survive->base.binding_profile_count = vive_binding_profiles_wand_count;
 
 		survive->base.device_type = XRT_DEVICE_TYPE_ANY_HAND_CONTROLLER;
 	} else if (survive->ctrl.config.variant == CONTROLLER_TRACKER_GEN1 ||
@@ -1338,12 +1333,7 @@ survive_get_devices(struct xrt_prober *xp, struct xrt_device **out_xdevs, struct
 	survive_simple_start_thread(actx);
 
 	ss->ctx = actx;
-	ss->base.type = XRT_TRACKING_TYPE_LIGHTHOUSE;
-	snprintf(ss->base.name, XRT_TRACKING_NAME_LEN, "%s", "Libsurvive Tracking");
-	ss->base.initial_offset.position.x = 0.0f;
-	ss->base.initial_offset.position.y = 0.0f;
-	ss->base.initial_offset.position.z = 0.0f;
-	ss->base.initial_offset.orientation.w = 1.0f;
+	u_tracking_origin_init(&ss->base, XRT_TRACKING_TYPE_LIGHTHOUSE, "Libsurvive Tracking");
 	ss->timecode_offset_ms = (struct u_var_draggable_f32){
 	    .val = debug_get_float_option_survive_timecode_offset_ms(),
 	    .min = -20.0,

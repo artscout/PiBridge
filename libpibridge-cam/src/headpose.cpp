@@ -519,6 +519,15 @@ HeadParams HeadParams::from_env() {
     if (auto v = env_f64("PIMAX_SLAM_STILL_TRK")) {
         p.still_trk_speed = *v;
     }
+    if (auto v = env_f64("PIBRIDGE_SLAM_GUARD"); v && *v == 0.0) {
+        // the runaway and restart guards off (A/B): no pose bounds, no fast reset while still, no wait for a quiet IMU
+        p.guard.max_rise_m = 0.0;
+        p.guard.max_range_m = 0.0;
+        p.guard.still_speed_m_s = 0.0;
+        p.guard.reset_wait_ns = 0;
+        p.still_trk_veto_s = 0.0;
+        p.still_trk_runaway = 0.0;
+    }
     if (auto v = env_f64("PIMAX_SLAM_STILL_REZERO")) {
         p.still.rezero = *v != 0.0;
     }
@@ -589,6 +598,12 @@ std::string HeadParams::pibridge_describe() const {
         add(std::format("still re-zero back-off up to {} s",
                         rf::fixed(static_cast<double>(still.reset_every_ns << still.backoff_max) / 1e9, 0)));
     }
+    if (guard.max_rise_m > 0.0 || guard.max_range_m > 0.0 || guard.still_speed_m_s > 0.0 || guard.reset_wait_ns > 0) {
+        add(std::format("runaway guard (a pose beyond +-{} m up / {} m from the tracker's origin is lost, {} m/s while "
+                        "still resets at once, a restart waits up to {} s for a quiet IMU)",
+                        rf::fixed(guard.max_rise_m, 1), rf::fixed(guard.max_range_m, 0),
+                        rf::fixed(guard.still_speed_m_s, 2), rf::fixed(static_cast<double>(guard.reset_wait_ns) / 1e9, 0)));
+    }
     return f.empty() ? std::string() : "; pibridge: " + f;
 }
 
@@ -615,6 +630,7 @@ slam::Supervisor make_supervisor(const slam::SupervisorParams& sp, const HeadPar
         sup.set_resnap(slam::Resnap{p.resnap_yaw_deg, p.resnap_speed, p.resnap_min_m});
     }
     sup.set_still_params(p.still);
+    sup.set_guard_params(p.guard);
     return sup;
 }
 } // namespace
@@ -640,6 +656,25 @@ void HeadTracker::push_imu(const ImuSample& s0) {
 slam::TrackOutput HeadTracker::update(std::int64_t now_ns, std::optional<VioSample> s) {
     const bool tracking_before = sup.state() == TrackState::Tracking;
     const bool was_still = still_;
+    // PiBridge (2026-12-06): how long the IMU has been desk-quiet (the tracker veto of still_test holds only in the
+    // first seconds: a worn head is never quiet for long), and whether it is quiet enough for a tracker restart.
+    {
+        const bool q = still_ ? pred.imu_still(p.still_window_ns, p.still_exit_gyro_std, p.still_exit_accel_std)
+                              : pred.imu_still(p.still_enter_window_ns, p.still_gyro_std, p.still_accel_std);
+        if (!q) {
+            quiet_since_ns_.reset();
+        } else if (!quiet_since_ns_) {
+            quiet_since_ns_ = pred.last_imu_ns().value_or(now_ns) - (still_ ? p.still_window_ns : p.still_enter_window_ns);
+        }
+        init_quiet_ = false;
+        if (const auto w = pred.imu_window(p.reset_quiet_window_ns); w && w->n >= 10) {
+            init_quiet_ = w->gyro_max < p.reset_quiet_gyro_max;
+            for (int k = 0; init_quiet_ && k < 3; k++) {
+                init_quiet_ = w->accel_std[k] < p.reset_quiet_accel_std;
+            }
+        }
+        sup.set_reset_ok(init_quiet_);
+    }
     still_ = p.still.hold && still_test();
     const bool still = still_;
     if (still && !was_still) {
@@ -727,7 +762,13 @@ bool HeadTracker::still_test() const {
                 const double dt = static_cast<double>(b->ts_ns - a->ts_ns) / 1e9;
                 const double v = geom::norm(geom::sub(b->p, a->p)) / dt;
                 const double w = geom::norm(qlog(qmul(b->q, qconj(a->q)))) / dt;
-                if (v > p.still_trk_speed || w > p.still_trk_rate) {
+                // PiBridge (2026-12-06): on the desk (quiet for still_trk_veto_s, or a speed no lean reaches) the
+                // tracker's motion is its own: drift or a runaway, not a head
+                const double quiet_s =
+                    quiet_since_ns_ ? static_cast<double>(std::max<std::int64_t>(b->ts_ns - *quiet_since_ns_, 0)) / 1e9 : 0.0;
+                const bool on_desk = (p.still_trk_veto_s > 0.0 && quiet_since_ns_ && quiet_s >= p.still_trk_veto_s) ||
+                                     (p.still_trk_runaway > 0.0 && v > p.still_trk_runaway);
+                if (!on_desk && (v > p.still_trk_speed || w > p.still_trk_rate)) {
                     return false;
                 }
             }

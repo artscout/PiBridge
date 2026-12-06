@@ -13,11 +13,13 @@
 #include <QIcon>
 #include <QSet>
 #include <QTimer>
+#include <QElapsedTimer>
 #include <QWidget>
 #include <memory>
 #include <vector>
 
 #include "../core/apps_launch.h"
+#include "../core/steamvr_reset.h"
 #include "../core/apps_own.h"
 #include "../core/apps_steam.h"
 #include "../core/io_session.h"
@@ -102,6 +104,14 @@ private:
     QLabel* vrOnlyNote_ = nullptr;
     pibridge::ui::Chip* readyChip_ = nullptr;
     QLabel* readyWords_ = nullptr;
+    // Monado: the running Steam lacks the container variables (core/openxr_runtime.h), so its games would not reach
+    // Monado; Restart Steam (steam -shutdown, then steam again with PiBridge's environment).
+    QPushButton* steamFix_ = nullptr;
+    std::unique_ptr<Runner> steamRunner_;
+    std::unique_ptr<SteamRestarter> steamRestarter_;
+    QTimer steamRestartTimer_;
+    QElapsedTimer steamRestartClock_;
+    void restartSteam();
     QLabel* message_ = nullptr;
     QLabel* steamTitle_ = nullptr;
     QLabel* steamEmpty_ = nullptr;

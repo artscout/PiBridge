@@ -11,6 +11,7 @@
 // Every lookup takes its roots (home, /sys trees, the PATH search) from RecEnv, so the tests use fake trees.
 #pragma once
 
+#include "dev_options.h"
 #include <QByteArray>
 #include <QString>
 #include <QStringList>
@@ -60,6 +61,7 @@ struct RecEnv {
     QString dataHome;    // $XDG_DATA_HOME (~/.local/share)
     QString stateHome;   // $XDG_STATE_HOME (~/.local/state)
     QString runtimeDir;  // $XDG_RUNTIME_DIR (/run/user/<uid>)
+    QString stamp;       // the session's time in the diagnostic files' names (yyyyMMdd-HHmmss; "" = now)
     QString drmRoot = QStringLiteral("/sys/class/drm");
     QString v4lRoot = QStringLiteral("/sys/class/video4linux");
     QString usbRoot = QStringLiteral("/sys/bus/usb/devices");
@@ -100,6 +102,14 @@ struct RecSetup {
     // is on USB (steamvr_lh finds the headset only when it is).
     bool crystalOg = false;
     bool monadoCrystalOg = false;
+    // The Monado backend with PiBridge's own tracking (the Crystal Super / Dream Air, inside-out, io_headtrack on):
+    // pibridge-headtrack holds the headset and tracks the head (and fuses the controllers of pibridge-ctrltrack) into
+    // the pose shared memory, monado-service shows the picture posed by it (builder pibridge_og, PIMAX_NO_DEVICE=1),
+    // as CustomHeadsetOpenVR does on the SteamVR backend. Off: Monado's own SLAM and fusers (the old path).
+    bool monadoHeadtrack = false;
+    // The eye height (room_eye_height_m, else from room_body_height_m; core/roommap_link.h): the Monado backend's
+    // STAGE floor below the start head until a room is recognised (monado-service PIBRIDGE_LOCAL_ABOVE_STAGE_M).
+    std::optional<double> eyeHeight;
     bool crystalOgLighthouse = true;
     bool lighthouseModule = false;
     QString lhStageFile;          // <runtime>/pibridge/monado/lh-stage (steamvr_lh LH_STAGE_FILE)
@@ -123,7 +133,8 @@ struct RecSetup {
     QString recordingsDir;        // rec_dir, else $XDG_DATA_HOME/pibridge/recordings
     QString stepsFile;            // rec_steps (a protocol JSON), "" = the built-in protocol
     QString brokerSocket;         // $XDG_RUNTIME_DIR/omarchyvr-cam-broker.sock (the driver's default broker socket)
-    QStringList extraEnv;         // rec_env: KEY=value words added to monado-service's environment
+    QStringList extraEnv;         // the Developer page's words, then rec_env: KEY=value words added to the environment
+    DevOptions dev;               // the Developer page's switches (core/dev_options.h)
     bool headsetPresent = false;  // a Pimax USB device (vendor 34a4) other than the camera
     IoSettings io;                // the inside-out settings (core/inside_out.h): the Pimax driver's environment
     QString roommap;              // pibridge-roommap (tools/roommap; "" when not found): the room map at the start

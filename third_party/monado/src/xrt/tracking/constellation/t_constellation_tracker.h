@@ -65,7 +65,7 @@ struct t_constellation_tracker_camera_mosaic
 	struct t_constellation_tracker_tracking_source *tracking_origin;
 
 	//! The cameras in this mosaic, with their blob sinks filled in by the constellation tracker.
-	struct t_constellation_tracker_camera cameras[XRT_TRACKING_MAX_CAMS];
+	struct t_constellation_tracker_camera cameras[XRT_TRACKING_MAX_FRAME_SOURCES];
 	//! The number of cameras in this mosaic.
 	size_t num_cameras;
 };
@@ -80,17 +80,15 @@ struct t_constellation_tracker_device_params
 	//! The constellation pattern for this device.
 	struct t_constellation_tracker_led_model led_model;
 
-	/*
-	 * An optional tracking source to give the constellation tracker extra information to better throw out bad
-	 * guesses when finding the device.
-	 */
-	struct t_constellation_tracker_tracking_source *tracking_source;
-
 	/*!
 	 * The IMU sink for this device. This pointer is filled in by the constellation tracker. After adding the device
 	 * to the constellation tracker, drivers should send IMU samples to this sink.
 	 */
 	struct xrt_imu_sink *imu_sink;
+	/*!
+	 * The calibration details for the pushed IMU samples.
+	 */
+	struct xrt_imu_noise_calibration imu_calibration;
 };
 
 enum t_constellation_tracker_flags
@@ -133,6 +131,12 @@ t_constellation_tracker_remove_device(struct t_constellation_tracker *tracker, t
 
 struct xrt_tracking_origin *
 t_constellation_tracker_get_tracking_origin(struct t_constellation_tracker *tracker);
+
+int
+t_constellation_tracker_get_tracked_pose(struct t_constellation_tracker *tracker,
+                                         t_constellation_device_id_t device,
+                                         timepoint_ns when_ns,
+                                         struct xrt_space_relation *out_relation);
 
 #ifdef __cplusplus
 }

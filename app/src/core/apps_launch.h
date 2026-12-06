@@ -8,10 +8,13 @@
 //                off for it). Its stdout and stderr go to ~/.local/state/pibridge/apps/<id>-<utc>.log, with the symlink
 //                <id>-latest.log. The app keeps the process to show "running" and "exited (code)"; Stop sends SIGTERM
 //                to that one PID only. Closing PiBridge leaves a running app running.
-// While "Monado directly" runs (core/apps_runtime.h) an own app waits for that session instead, gets
-// XR_RUNTIME_JSON=<the Monado build's openxr_monado-dev.json>, and SteamVR is never started; Steam games are refused
-// there with the reason. In the inside-out mode SteamVR is started by START TRACKING (SteamVR + Monado) instead of
-// steam://rungameid/250820, then everything waits for SteamVR as above.
+// On Monado (the Monado backend's session, or "Monado directly"; core/apps_runtime.h) an own app waits for that
+// session instead, gets XR_RUNTIME_JSON=<the Monado build's openxr_monado-dev.json>, and SteamVR is never started. A
+// Steam VR game waits for Monado the same way, then starts through steam://rungameid/<id>: an OpenXR game finds Monado
+// as the system's active OpenXR runtime (pointed there first, as the Dashboard's backend switch does), a game with the
+// SteamVR API finds Monado's own OpenVR client in openvrpaths.vrpath (the session put it there; without one in the
+// Monado build such a game is refused with the reason, steamBlockedWhy()). In the inside-out mode SteamVR is started
+// by START TRACKING (SteamVR + Monado) instead of steam://rungameid/250820, then everything waits for SteamVR as above.
 // Programs are started through AppProcesses (QProcess; FakeAppProcesses in tests and the fake mode, which never
 // runs anything), Steam through the Runner (core/runner.h).
 #pragma once
@@ -139,10 +142,16 @@ public:
     // For the fake mode's screenshots only.
     void setOwnStateForShow(const QString& id, const AppRunState& s);
 
-    // steam steam://rungameid/<id>; a VR game only once SteamVR is fully ready (it is started first when needed).
-    // False when Steam could not be started, or in "Monado directly" mode (steamBlockedWhy(); nothing is started).
-    bool launchSteam(const QString& appId, bool vr = true);
-    // Cancel a Steam game's wait for SteamVR.
+    // steam steam://rungameid/<id>; a VR game only once the runtime is fully ready (SteamVR, or Monado on that target;
+    // started first when needed). `api`: what the game ships (apps_steam.h). False when Steam could not be started or
+    // the game cannot run on this target (steamBlocked(); nothing is started).
+    bool launchSteam(const QString& appId, bool vr = true, SteamVrApi api = SteamVrApi::Unknown);
+    // Why a Steam game with this API cannot be played on the target now ("" = it can): steamBlockedWhy().
+    QString steamBlocked(SteamVrApi api) const;
+    // Before an OpenXR Steam game starts on Monado: point the system's active OpenXR runtime at this runtime file
+    // (a Steam game never gets this process's environment). Unset = nothing is pointed (tests, the fake mode).
+    void setOpenXrPointer(std::function<void(const QString& runtimeJson)> f) { pointOpenXr_ = std::move(f); }
+    // Cancel a Steam game's wait for SteamVR or Monado.
     bool cancelSteam(const QString& appId);
     // The Steam game's state from the running set (runningSteamApps()) and the time of the last Play.
     AppRunState steamState(const QString& appId, const QSet<QString>& running) const;
@@ -163,6 +172,15 @@ private:
         qint64 deadline = 0;
         bool sawStart = false; // the session was seen starting (a later Off means it ended)
     };
+    struct SteamMonadoWait {
+        SteamVrApi api = SteamVrApi::Unknown;
+        qint64 deadline = 0;
+        bool sawStart = false;
+    };
+    // Monado is ready: point the OpenXR runtime for an OpenXR game, then steam://rungameid.
+    bool startSteamOnMonado(const QString& appId, SteamVrApi api, const MonadoReadiness& m);
+    // steam steam://rungameid/<id> now (through the Runner), with the STARTING bookkeeping.
+    bool startSteamNow(const QString& appId);
 
     Runner& runner_;
     AppProcesses& procs_;
@@ -177,6 +195,8 @@ private:
     QHash<QString, int> steamWait_; // token of a VR game's pending start (absent: not waiting)
     AppRuntime* runtime_ = nullptr;
     QHash<QString, MonadoWait> monadoWait_; // own apps waiting for the Tracking session
+    QHash<QString, SteamMonadoWait> steamMonadoWait_; // Steam VR games waiting for Monado
+    std::function<void(const QString&)> pointOpenXr_;
     QTimer monadoTimer_;
 };
 

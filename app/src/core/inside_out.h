@@ -134,6 +134,9 @@ struct IoSessionEnv {
     QStringList steamvr;  // SteamVR's launch environment (steamvr variant): VALVE_SKIP_RUNTIME_SAFETY, LD_PRELOAD, ...
     bool ctrltrack = true; // start pimax-ctrltrack next to the broker
     bool winbridge = false; // start winbridge.exe (Wine) next to the broker: the Pimax SLAM engine
+    // pibridge-headtrack's environment when it is not `monado` (the Monado backend with PiBridge's tracking: headtrack
+    // gets the generic driver settings, monado-service the pose-shm ones); empty = `monado`
+    QStringList headtrack;
     QStringList notes;    // what was left out and why, in plain words
 };
 
@@ -152,6 +155,13 @@ IoSessionEnv buildMonadoLighthouseEnv(const RecSetup& s, int refreshHz);
 // alone, the pibridge_og builder, PIMAX_MODEL=crystal-og with PIMAX_NO_DEVICE=1 (keepalived keeps its HID and streams
 // its poses); buildIoEnv returns this for it.
 IoSessionEnv buildMonadoCrystalOgEnv(const RecSetup& s, int refreshHz);
+// The Monado backend with PiBridge's own tracking (s.monadoHeadtrack): pibridge-headtrack holds the headset and writes
+// the pose shared memory (head, and the controllers fused from pibridge-ctrltrack), monado-service shows the picture
+// posed by it: the pibridge_og builder with PIMAX_NO_DEVICE=1 (no PIMAX_MODEL: the Crystal Super's panels), no SLAM
+// and no controller tracking of its own. `generic` is the inside-out environment the same settings give (buildIoEnv
+// with the flag off): headtrack gets its `monado` list (the PIMAX_* switches of the output layer and the fusers);
+// buildIoEnv returns this for it.
+IoSessionEnv buildMonadoHeadtrackEnv(const IoSessionEnv& generic, const RecSetup& s, int refreshHz);
 // The Pimax SLAM engine can run: winbridge.exe, libpibridge_vit_winbridge.so, Wine and the Pimax kit (core/rec_setup.h
 // RecSetup::win*) are all there. `why`: what is missing, in plain words ("" when ready).
 bool pimaxSlamReady(const RecSetup& s, QString* why = nullptr);

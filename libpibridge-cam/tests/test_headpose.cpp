@@ -585,6 +585,97 @@ TEST(worn_head_at_rest_never_counts_as_still_a_desk_does) {
     CHECK(still_after(HeadParams{}, desk, bias).first);  // desk with a known bias
 }
 
+TEST(a_moving_tracker_on_a_long_quiet_desk_keeps_the_still_state) {
+    // Live 2026-12-05 13:03: on the desk a fresh landmark-less tracker ran away (0.06 m/s^2); the tracker veto of the
+    // still state took that for head motion, the hold released and the output followed it to -27 m. Desk-quiet for
+    // still_trk_veto_s (3 s) the headset lies on the desk and the tracker's motion is its own; so is a speed no lean
+    // of a quiet head reaches (still_trk_runaway).
+    std::uint64_t seed = 11;
+    const auto desk = rest_trace(0.0, 8.0, 0.001, 0.012, 0.0, seed);
+    // the tracker starts moving at move_from_s with speed (m/s); still just before, and still 0.7..1.0 s into the move?
+    auto run = [&](double move_from_s, double speed) {
+        HeadTracker h(acquire3(), HeadParams{}, {0.0, 0.0, 0.0});
+        bool before = false, during = true;
+        for (std::size_t i = 0; i < desk.size(); i++) {
+            h.push_imu(desk[i]);
+            if (i % 40 == 39) {
+                const double t = static_cast<double>(desk[i].ts_ns) / 1e9;
+                const double d = t > move_from_s ? speed * (t - move_from_s) : 0.0;
+                h.update(desk[i].ts_ns, VioSample{desk[i].ts_ns, {d, 0.0, 0.0}, QUAT_ID, {0.0, 0.0, 0.0}, QUAT_ID});
+                if (t > move_from_s - 0.3 && t < move_from_s) {
+                    before = h.is_still();
+                }
+                if (t > move_from_s + 0.7 && t < move_from_s + 1.0) {
+                    during = during && h.is_still();
+                }
+            }
+        }
+        return std::pair{before, during};
+    };
+    auto [b1, d1] = run(5.0, 0.05); // quiet for 5 s, the tracker creeps off at 5 cm/s: on the desk, still
+    CHECK(b1 && d1);
+    auto [b2, d2] = run(1.5, 0.05); // quiet for 1.5 s only: a lean of a worn head, the veto ends the still state
+    CHECK(b2 && !d2);
+    auto [b3, d3] = run(1.5, 0.5); // quiet for 1.5 s, but 0.5 m/s is no lean: still (a runaway, held and reset)
+    CHECK(b3 && d3);
+    HeadParams off;
+    off.still_trk_veto_s = 0.0;
+    off.still_trk_runaway = 0.0;
+    HeadTracker h(acquire3(), off, {0.0, 0.0, 0.0});
+    bool during = true;
+    for (std::size_t i = 0; i < desk.size(); i++) {
+        h.push_imu(desk[i]);
+        if (i % 40 == 39) {
+            const double t = static_cast<double>(desk[i].ts_ns) / 1e9;
+            h.update(desk[i].ts_ns,
+                     VioSample{desk[i].ts_ns, {t > 5.0 ? 0.05 * (t - 5.0) : 0.0, 0.0, 0.0}, QUAT_ID, {0.0, 0.0, 0.0}, QUAT_ID});
+            if (t > 5.7 && t < 6.0) {
+                during = during && h.is_still();
+            }
+        }
+    }
+    CHECK(!during); // the old veto: the tracker's motion ends the still state however long the quiet
+}
+
+TEST(init_quiet_tells_when_a_tracker_may_be_set_up) {
+    std::uint64_t seed = 3;
+    // a desk, and a worn head at rest (0.3 deg/s, 0.02 m/s^2): both quiet enough for Basalt's set-up
+    for (const auto& trace : {rest_trace(0.0, 1.0, 0.001, 0.012, 0.0, seed), rest_trace(0.0, 1.0, 0.0053, 0.02, 0.0, seed)}) {
+        HeadTracker h(acquire3(), HeadParams{}, {0.0, 0.0, 0.0});
+        for (const auto& s : trace) {
+            h.push_imu(s);
+        }
+        h.update(trace.back().ts_ns, std::nullopt);
+        CHECK(h.init_quiet());
+    }
+    // a head in motion: 0.5 m/s^2 of accelerometer noise, or a 30 deg/s turn
+    {
+        auto moving = rest_trace(0.0, 1.0, 0.0053, 0.5, 0.0, seed);
+        HeadTracker h(acquire3(), HeadParams{}, {0.0, 0.0, 0.0});
+        for (const auto& s : moving) {
+            h.push_imu(s);
+        }
+        h.update(moving.back().ts_ns, std::nullopt);
+        CHECK(!h.init_quiet());
+    }
+    {
+        auto turning = rest_trace(0.0, 1.0, 0.0053, 0.02, 0.0, seed);
+        for (auto& s : turning) {
+            s.gyro[1] += 0.52;
+        }
+        HeadTracker h(acquire3(), HeadParams{}, {0.0, 0.0, 0.0});
+        for (const auto& s : turning) {
+            h.push_imu(s);
+        }
+        h.update(turning.back().ts_ns, std::nullopt);
+        CHECK(!h.init_quiet());
+    }
+    // no IMU yet: not quiet (the first frame set waits its 5 s, then goes)
+    HeadTracker h(acquire3(), HeadParams{}, {0.0, 0.0, 0.0});
+    h.update(1'000'000'000, std::nullopt);
+    CHECK(!h.init_quiet());
+}
+
 TEST(tilted_tracker_attitude_converges_to_gravity_yaw_untouched_rate_limited) {
     // 1.5 deg pitch + 0.8 deg roll of tracker attitude error (what Basalt showed in dark runs).
     const Quat err = qmul(qexp({rf::to_radians(1.5), 0.0, 0.0}), qexp({0.0, 0.0, rf::to_radians(0.8)}));

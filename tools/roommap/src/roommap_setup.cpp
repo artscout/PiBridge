@@ -8,6 +8,7 @@
 #include "drift_estimator.h"
 
 #include "pibridge/anchor/backend.h"
+#include "pibridge/anchor/stage.h"
 #include "pibridge/anchor/rustx.h"
 #include "pibridge/cam/io.h"
 #include "pibridge/cam/rustfmt.h"
@@ -155,11 +156,24 @@ public:
                     const g::Pose room = conv_->compose(it->pose);
                     const g::Vec3 f = g::mat_vec(room.r, {0.0, 0.0, -1.0});
                     s.head = std::pair{room.t, setup::heading(f[0], f[2])};
+                    head_ys_.push_back(room.t[1]);
                     break;
                 }
             }
         }
         return s;
+    }
+
+    /// The head height standing upright, from every head sample of this setup so far (the room frame): the 90th
+    /// percentile, so a glance down at the controller or at the FINISH button (live 2026-12-05: the floor came out 11
+    /// cm too low, the player 11 cm too tall) does not become the floor, nor does a hop. nullopt before 20 samples.
+    std::optional<double> upright_head_y() const {
+        if (head_ys_.size() < 20) {
+            return std::nullopt;
+        }
+        std::vector<double> v = head_ys_;
+        std::sort(v.begin(), v.end());
+        return v[static_cast<std::size_t>(0.9 * static_cast<double>(v.size() - 1))];
     }
 
     template <class F>
@@ -180,7 +194,21 @@ private:
     std::string last_;
     std::optional<g::Pose> conv_;
     Clock::time_point conv_t_{};
+    std::vector<double> head_ys_; // every head sample's room-frame y (upright_head_y)
 };
+
+/// The vertical of the interim room offset written after a mapping walk (before the floor of this setup is saved).
+/// SteamVR: 0, its chaperone owns the floor. Monado (2026-12-06): the offset carries the floor, so the vertical in
+/// place stays (live 2026-12-05 13:15:54: y = 0 written for 4 s dropped the floor by the raw tracker's height, 4.8 m
+/// that day); without one in place, the fix's own.
+// The vertical of an interim offset written while the room setup runs: SteamVR owns the floor there (y = 0); on the
+// Monado backend the offset is the whole room_from_slam (the stage file carries the floor).
+double interim_vertical(const Alignment& fix) {
+    if (anchor::backend_from_env() != anchor::Backend::Monado) {
+        return 0.0;
+    }
+    return fix.t[1];
+}
 
 R<bool> wait_for_wear(RingGuide& gd, double seconds) {
     const auto t0 = Clock::now();
@@ -423,14 +451,16 @@ R<setup::RoomSetup> finish(RingGuide& gd, const std::string& dir, const std::str
     // The commit is the backend's (anchor/backend.h; each keeps its own rooms):
     //   SteamVR: never the world offset. The floor/centre/forward go into SteamVR's chaperone (pibridge-roomsetup
     //            --vr-standing writes the standing zero pose and commits it live, from the saved floor plane).
-    //   Monado:  the world offset carries all of it: room_from_slam with setup_from_room and the floor shift
-    //            (write_offset's Monado branch), placed live by the Pimax driver's room anchor.
+    //   Monado:  the world offset is room_from_slam (applied live by pibridge-headtrack); the floor / centre / forward /
+    //            play area go into the stage file the pose-shm driver applies as STAGE (write_offset's Monado branch,
+    //            libpibridge-anchor stage.h) -- the chaperone of this backend.
     (void)apply_offset;
     if (anchor::backend_from_env() == anchor::Backend::Monado) {
         if (auto w = write_offset(dir, res, res.pid, false, false, anchor::Role::Setup); !w) {
             return std::unexpected("the room offset could not be written: " + w.error());
         }
-        std::printf("monado: the setup is saved and the world offset written (floor, centre, forward)\n");
+        std::printf("monado: the setup is saved; the stage (floor, centre, forward, play area) and the room offset are "
+                    "written\n");
     } else {
         std::printf("steamvr: the setup is saved; the floor/centre/forward go into SteamVR's chaperone, never a "
                     "world offset\n");
@@ -491,7 +521,7 @@ R<setup::RoomSetup> run_steps(RingGuide& gd, setup::SetupMode mode, const std::s
             // the live world becomes the corrected room frame now (see run_steps_headset): the chaperone written at
             // the end is then in the frame every later session relocalizes into
             Alignment al = f->align;
-            al.t[1] = 0.0;
+            al.t[1] = interim_vertical(f->align);
             if (auto w = store::write_offset(al, pid); !w) {
                 std::fprintf(stderr, "room setup: the room offset could not be applied: %s\n", w.error().text().c_str());
             }
@@ -843,7 +873,7 @@ R<setup::RoomSetup> run_steps_headset(HeadsetGuide& gd, const std::string& dir, 
             // closure, y = 0: SteamVR owns the floor). The chaperone committed at the end of this setup is then written
             // in exactly the frame every later session relocalizes into, so the play area restores where it was drawn.
             Alignment al = f->align;
-            al.t[1] = 0.0;
+            al.t[1] = interim_vertical(f->align);
             if (auto w = store::write_offset(al, pid); !w) {
                 std::fprintf(stderr, "room setup: the room offset could not be applied: %s\n", w.error().text().c_str());
             }
@@ -867,8 +897,29 @@ R<setup::RoomSetup> run_steps_headset(HeadsetGuide& gd, const std::string& dir, 
         }
         return {setup::P2{0.0, 0.0}, 0.0, 1.6};
     };
+    // PiBridge (2026-12-06): a floor measured with a controller on it (pibridge-roommap floor touch --save) is kept
+    // while the map it is in is unchanged (floor.toml newer than map.bin): the floor from the height is the head
+    // minus the eye height setting, and the head point the tracker reports need not sit at the eyes (live
+    // 2026-12-06: "+20 cm to my height" on Monado every session, each room setup re-deriving it). As SteamVR and
+    // Pimax Play do it: the floor is measured, not guessed.
+    const auto touch_floor_kept = [&]() -> std::optional<floor::StoredFloor> {
+        auto f = floor::StoredFloor::load(dir);
+        struct stat mst {};
+        if (!f || f->source != floor::FloorSource::Touch ||
+            ::stat(cam::path_join(dir, "map.bin").c_str(), &mst) != 0 ||
+            f->when < static_cast<std::uint64_t>(mst.st_mtime)) {
+            return std::nullopt;
+        }
+        return *f;
+    };
     // store the floor as a head-relative drop (the chaperone uses the drop, never a raw room-frame y)
     const auto save_floor = [&](double head_y, double drop) -> R<void> {
+        if (const auto kept = touch_floor_kept()) {
+            std::printf("floor: kept the floor measured with a controller (touch, y %s m; the height would give %s m)\n",
+                        rf::fixed(kept->y, 4, true).c_str(), rf::fixed(head_y - drop, 4, true).c_str());
+            gd.floor_y(kept->y);
+            return {};
+        }
         floor::StoredFloor f;
         f.y = head_y - drop;
         f.source = floor::FloorSource::Standing;
@@ -900,7 +951,11 @@ R<setup::RoomSetup> run_steps_headset(HeadsetGuide& gd, const std::string& dir, 
             return std::unexpected(a.error());
         }
         const auto [centre, yaw, head_y] = head_now();
-        if (auto w = save_floor(head_y, drop); !w) {
+        // the floor hangs from the head standing upright (the setup's 90th percentile), not from the head at the press
+        const double floor_head_y = gd.upright_head_y().value_or(head_y);
+        std::printf("floor from height: %s m below the upright head (head y %s m in the room frame; now %s m)\n",
+                    rf::fixed(drop, 2).c_str(), rf::fixed(floor_head_y, 3, true).c_str(), rf::fixed(head_y, 3, true).c_str());
+        if (auto w = save_floor(floor_head_y, drop); !w) {
             return std::unexpected(w.error());
         }
         std::vector<setup::P2> boundary = setup::circle(centre, quick_radius, 32);
@@ -928,7 +983,7 @@ R<setup::RoomSetup> run_steps_headset(HeadsetGuide& gd, const std::string& dir, 
                 const auto [c0, yaw0, hy0] = head_now();
                 (void)c0;
                 (void)yaw0;
-                head_y0 = hy0;
+                head_y0 = gd.upright_head_y().value_or(hy0); // standing upright, not the glance at the moment
             }
             if (auto w = save_floor(head_y0, full_eye); !w) {
                 return std::unexpected(w.error());
@@ -1180,6 +1235,185 @@ R<std::string> write_stage_bounds(std::uint32_t pid, std::array<double, 2> play_
     return p;
 }
 
+R<std::string> write_stage_file(const std::string& dir, const setup::RoomSetup* room_setup) {
+    const auto f = floor::StoredFloor::load(dir);
+    const std::string path = anchor::stage_path();
+    if (!f) {
+        anchor::remove_stage(path); // an earlier room's stage would put this one on a wrong floor
+        return std::string();
+    }
+    anchor::Stage st;
+    st.room = rs::file_name(dir);
+    st.floor_y = f->y;
+    if (room_setup != nullptr) {
+        st.centre = room_setup->centre;
+        st.yaw = room_setup->yaw;
+        if (room_setup->play_area[0] >= 0.3 && room_setup->play_area[1] >= 0.3) {
+            st.size = room_setup->play_area;
+        }
+    }
+    if (auto w = anchor::write_stage(path, st); !w) {
+        return std::unexpected(w.error().text());
+    }
+    return path + ": floor y " + rf::fixed(st.floor_y, 3, true) + " m, centre (" + rf::fixed(st.centre[0], 2, true) + ", " +
+           rf::fixed(st.centre[1], 2, true) + ") m, forward " + rf::fixed(rf::to_degrees(st.yaw), 1) + " deg" +
+           (st.size ? ", play area " + rf::fixed((*st.size)[0], 2) + " x " + rf::fixed((*st.size)[1], 2) + " m"
+                    : std::string(", no play area")) +
+           (room_setup == nullptr ? " (no room setup: the map's origin and forward)" : "");
+}
+
+namespace {
+
+// pibridge-roommap stage show|recenter: the Monado backend's stage file (the floor / centre / forward the pose-shm
+// driver applies as STAGE). `recenter`: the live head (the ring, through the session's offset = the room frame) becomes
+// the centre and forward, the floor stays; saved into the room's room-setup.toml too, so it holds across sessions
+// (Pimax Play's recenter rewrites its chaperone the same way). pibridge-headtrack runs it for the Pimax button / the
+// dashboards' Recenter when a stage is in place.
+R<void> cmd_stage_show(Args v) {
+    if (auto d = done(v); !d) {
+        return d;
+    }
+    const std::string path = anchor::stage_path();
+    const auto st = anchor::read_stage(path);
+    if (!st) {
+        std::printf("%s: no stage (no room placed with a stored floor in this session)\n", path.c_str());
+        return {};
+    }
+    const auto p = anchor::stage_from_room(*st);
+    std::printf("%s: room \"%s\": floor y %s m, centre (%s, %s) m, forward %s deg (room frame)%s\n", path.c_str(),
+                st->room.c_str(), rf::fixed(st->floor_y, 3, true).c_str(), rf::fixed(st->centre[0], 3, true).c_str(),
+                rf::fixed(st->centre[1], 3, true).c_str(), rf::fixed(rf::to_degrees(st->yaw), 1).c_str(),
+                st->size ? (", play area " + rf::fixed((*st->size)[0], 2) + " x " + rf::fixed((*st->size)[1], 2) + " m").c_str()
+                         : "");
+    std::printf("stage_from_room: t (%s %s %s)\n", rf::fixed(p.t[0], 3, true).c_str(), rf::fixed(p.t[1], 3, true).c_str(),
+                rf::fixed(p.t[2], 3, true).c_str());
+    return {};
+}
+
+R<void> cmd_stage_recenter(Args v) {
+    const bool dry = flag(v, "--dry-run");
+    if (auto d = done(v); !d) {
+        return d;
+    }
+    const std::string path = anchor::stage_path();
+    auto st = anchor::read_stage(path);
+    if (!st) {
+        return std::unexpected("no stage in place (" + path + "): nothing to recenter -- pibridge-headtrack recenters its "
+                               "own world until a room is placed");
+    }
+    const auto ring = anchor::HeadRing::read(anchor::ring_path());
+    if (!ring) {
+        return std::unexpected("no head ring at " + anchor::ring_path() + ": is pibridge-headtrack running?");
+    }
+    const auto off = anchor::read_offset(anchor::offset_path());
+    if (!off || off->first != ring->pid) {
+        return std::unexpected("no room offset for the running tracker (pid " + std::to_string(ring->pid) +
+                               "): the stage applies to the room frame only");
+    }
+    std::optional<g::Pose> head;
+    for (auto it = ring->samples.rbegin(); it != ring->samples.rend(); ++it) {
+        if (it->valid) {
+            head = off->second.compose(it->pose); // the room frame
+            break;
+        }
+    }
+    if (!head) {
+        return std::unexpected("no valid head pose in the ring");
+    }
+    anchor::Stage nu = anchor::recentred(*st, *head);
+    // the room's setup keeps it across sessions (the boundary stays where the walls are: room frame)
+    const std::string dir = cam::path_join(store::base_dir(), nu.room);
+    auto setup_saved = setup::RoomSetup::load(dir);
+    // PiBridge (2026-12-06): the recenter also puts the floor a fixed height under the headset: 1.60 m standing
+    // (Monado's nominal height), 1.30 m seated (the room setup's posture; PIBRIDGE_RECENTER_FLOOR_M /
+    // PIBRIDGE_RECENTER_FLOOR_SEATED_M override). The floor from the room setup (the upright head minus the eye height
+    // setting) came out about 20 cm low every session.
+    const bool standing = !setup_saved || !setup_saved->seated;
+    double drop = standing ? 1.60 : 1.30;
+    if (const auto e = cam::env_os(standing ? "PIBRIDGE_RECENTER_FLOOR_M" : "PIBRIDGE_RECENTER_FLOOR_SEATED_M");
+        e && !e->empty()) {
+        const double x = std::atof(e->c_str());
+        if (x >= 0.6 && x <= 2.3) {
+            drop = x;
+        }
+    }
+    const double old_floor = nu.floor_y;
+    nu.floor_y = head->t[1] - drop;
+    std::printf("recenter: head at (%s, %s) m facing %s deg in the room frame -> the stage's centre and forward; floor y "
+                "%s m %s\n",
+                rf::fixed(nu.centre[0], 3, true).c_str(), rf::fixed(nu.centre[1], 3, true).c_str(),
+                rf::fixed(rf::to_degrees(nu.yaw), 1).c_str(), rf::fixed(nu.floor_y, 3, true).c_str(),
+                ("(" + rf::fixed(drop, 2) + " m under the headset, " + (standing ? "standing" : "seated") + "; was " +
+                 rf::fixed(old_floor, 3, true) + ")")
+                    .c_str());
+    anchor::Stage out = nu;
+    if (setup_saved) {
+        setup_saved->centre = nu.centre;
+        setup_saved->yaw = nu.yaw;
+        if (!setup_saved->boundary.empty()) {
+            const auto pa = setup::play_area(setup_saved->boundary_setup());
+            if (pa[0] >= 0.3 && pa[1] >= 0.3) {
+                setup_saved->play_area = pa;
+            }
+        }
+        setup_saved->when = unix_now();
+        out.size = setup_saved->play_area[0] >= 0.3 && setup_saved->play_area[1] >= 0.3
+                       ? std::optional<std::array<double, 2>>(setup_saved->play_area)
+                       : std::nullopt;
+    }
+    if (dry) {
+        std::printf("dry run: nothing written\n");
+        return {};
+    }
+    if (auto w = anchor::write_stage(path, out); !w) {
+        return std::unexpected("cannot write the stage: " + w.error().text());
+    }
+    std::printf("wrote %s\n", path.c_str());
+    {
+        // the floor for the next sessions too (the stage is rebuilt from floor.toml when the room is placed)
+        floor::StoredFloor f;
+        f.y = nu.floor_y;
+        f.source = floor::FloorSource::Standing;
+        f.head_above_m = drop;
+        f.confidence = 0.9;
+        f.sigma_m = 0.02;
+        f.when = unix_now();
+        if (auto w = f.save(dir); !w) {
+            std::fprintf(stderr, "the floor could not be saved (%s): it holds for this session only\n", w.error().c_str());
+        } else {
+            std::printf("saved %s/floor.toml: floor y %s m\n", dir.c_str(), rf::fixed(f.y, 4, true).c_str());
+        }
+    }
+    if (setup_saved) {
+        if (auto w = setup_saved->save(dir); !w) {
+            std::fprintf(stderr, "the room setup could not be saved (%s): the recenter holds for this session only\n",
+                         w.error().c_str());
+        } else {
+            std::printf("saved %s/%s: %s\n", dir.c_str(), setup::FILE, setup_saved->describe().c_str());
+        }
+    } else {
+        std::printf("room \"%s\" has no room setup: the recenter holds for this session\n", nu.room.c_str());
+    }
+    return {};
+}
+
+} // namespace
+
+R<void> cmd_stage(Args v) {
+    if (v.empty()) {
+        return std::unexpected("pibridge-roommap stage show|recenter [--dry-run]");
+    }
+    const std::string sub = v[0];
+    v.erase(v.begin());
+    if (sub == "show") {
+        return cmd_stage_show(v);
+    }
+    if (sub == "recenter") {
+        return cmd_stage_recenter(v);
+    }
+    return std::unexpected("pibridge-roommap stage: unknown subcommand " + rf::debug_str(sub) + " (show, recenter)");
+}
+
 R<void> cmd_setup(Args v) {
     if (v.empty()) {
         return std::unexpected(std::string("setup needs fast, full or show:\n") + SETUP_HELP);
@@ -1217,10 +1451,8 @@ R<void> follow_room(const std::string& dir, const std::string& name, std::uint32
         std::printf("%s: off (PIBRIDGE_ROOM_FOLLOW=0)\n", what);
         return {};
     }
-    if (pibridge::anchor::backend_from_env() != pibridge::anchor::Backend::SteamVr) {
-        std::printf("follow: only with SteamVR (Monado's offset carries the whole room setup): off\n");
-        return {};
-    }
+    // (since 2026-12-06 the offset is room_from_slam on both backends -- the Monado backend's room setup lives in the
+    // stage file -- so the follow writes the same thing on either)
     auto first = store::RelocResult::load(cam::path_join(dir, "last-reloc.toml"));
     if (!first) {
         std::printf("follow: no first fix to follow from (%s): off\n", first.error().c_str());
@@ -1373,15 +1605,28 @@ R<void> track_room(const std::string& dir, const std::string& name, std::uint32_
         std::printf("%s: off (PIBRIDGE_ROOM_FOLLOW=0)\n", what);
         return {};
     }
-    if (pibridge::anchor::backend_from_env() != pibridge::anchor::Backend::SteamVr) {
-        std::printf("%s: only with SteamVR (Monado's offset carries the whole room setup): off\n", what);
-        return {};
-    }
     auto first = store::RelocResult::load(cam::path_join(dir, "last-reloc.toml"));
     if (!first) {
         std::printf("%s: no start fix to correct from (%s): off\n", what, first.error().c_str());
         return {};
     }
+    // On both backends the offset is room_from_slam alone (the Monado backend's floor / centre / forward live in the
+    // stage file since 2026-12-06): a correction is written as the corrected alignment itself, nothing composed. Only
+    // check that the start fix is in place for this session, and keep its VERTICAL: the correction is yaw + horizontal
+    // only. A room fix's y scatters by +-0.1-0.2 m with where the head stands, and nothing downstream owns the floor
+    // except the start fix's own y (SteamVR: the chaperone; Monado: the stage) -- a confirm that rewrote y moved the
+    // player up/down by that scatter mid-session (live 2026-12-06 03:59: the confirm dropped the floor 0.22 m, felt as
+    // "the floor is too low"). So the vertical never changes after the start fix.
+    double base_y = 0.0;
+    if (pibridge::anchor::backend_from_env() == pibridge::anchor::Backend::Monado) {
+        const auto written = anchor::read_offset(anchor::offset_path());
+        if (!written || written->first != pid) {
+            std::printf("%s: the start offset is not in place for pid %u: off\n", what, pid);
+            return {};
+        }
+        base_y = written->second.t[1];
+    }
+    const Alignment app_from_room; // identity: kept as a name for what the correction is composed with
     Args rig_args;
     auto rr = rig(rig_args);
     if (!rr) {
@@ -1408,7 +1653,10 @@ R<void> track_room(const std::string& dir, const std::string& name, std::uint32_
     const double late_s = 0.3;                                   // a frame older than this is skipped (CPU starved)
     const std::int64_t t_start_ns = static_cast<std::int64_t>(rs::monotonic_ns());
     const auto secs_of = [&](std::int64_t ns) { return static_cast<double>(ns - t_start_ns) * 1e-9; };
-    drift::Estimator est(rf::to_degrees(first->align.yaw), first->align.t, 0.0);
+    drift::Params ep;
+    // the SteamVR backend's chaperone carries the floor (y = 0 written); the Monado backend's floor is the room map's
+    ep.floor_from_chaperone = anchor::backend_from_env() != anchor::Backend::Monado;
+    drift::Estimator est(rf::to_degrees(first->align.yaw), first->align.t, 0.0, ep);
     std::printf("%s: room \"%s\", start offset yaw %s deg t (%s %s %s) m; observing every %zu-th frame, a %s s fit every "
                 "%s s; gates: >= %zu frames, >= %zu inliers, rms <= %s deg, spread <= %s deg / %s mm; consensus %zu of %zu "
                 "within %s deg; plausible within %s deg + %s deg/min%s%s\n",
@@ -1574,7 +1822,8 @@ R<void> track_room(const std::string& dir, const std::string& name, std::uint32_
         }
         accepted++;
         if (d.write) {
-            const Alignment al{rf::to_radians(d.offset_yaw_deg), d.offset_t};
+            Alignment al = store::compose(app_from_room, Alignment{rf::to_radians(d.offset_yaw_deg), d.offset_t});
+            al.t[1] = base_y; // the start fix owns the vertical; the correction is yaw + horizontal only
             if (dry) {
                 std::printf("%s: would write offset %s%s (dry run)\n", what, fmt_align(al).c_str(), d.snap ? " snap" : "");
             } else if (auto l = take_lease(pid, anchor::Role::Auto); !l) {

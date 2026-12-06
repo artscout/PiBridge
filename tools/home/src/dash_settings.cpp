@@ -80,6 +80,26 @@ const std::vector<std::string> kRecQuality{"low", "medium", "high"};
 const std::vector<std::string> kRecHeight{"1080", "1440", "2160"};
 const std::vector<std::string> kRecCodec{"h264", "hevc"};
 const std::vector<std::string> kRecOnOff{"on", "off"};
+// the Developer page's switches (the app's core/dev_options.h devkey; off unless set)
+struct DevSwitch {
+    const char* key;
+    const char* label;
+    const char* what;
+};
+const DevSwitch kDevSwitches[] = {
+    {"dev_ctrl_shadow", "Controller shadow tracker", "Controller shadow tracker"},
+    {"dev_ctrl_dump", "Controller tracker dump", "Controller tracker dump"},
+    {"dev_ctrl_imu_log", "Controller fuser logs", "Controller fuser logs"},
+    {"dev_head_shadow", "Head shadow tracker", "Head shadow tracker"},
+    {"dev_head_take", "Head shadow take", "Head shadow take"},
+};
+
+std::string sizeWords(std::uintmax_t b) {
+    if (b >= 1024ULL * 1024 * 1024) {
+        return fixed(static_cast<double>(b) / (1024.0 * 1024 * 1024), 1) + " GB";
+    }
+    return std::to_string(b / (1024 * 1024)) + " MB";
+}
 
 } // namespace
 
@@ -105,6 +125,7 @@ const char* pageTitle(Page p) {
     case Page::Controllers: return "Controllers";
     case Page::Room: return "Room";
     case Page::Recording: return "Recording";
+    case Page::Developer: return "Developer";
     }
     return "";
 }
@@ -160,6 +181,25 @@ std::optional<double> eyeHeight(std::string_view conf) {
 
 bool roomsetupTakesBackend(std::string_view usageText) { return usageText.find("--backend") != std::string_view::npos; }
 
+std::optional<std::string> camRecordFile(std::string_view cmdline) {
+    std::vector<std::string_view> a;
+    std::size_t pos = 0;
+    while (pos < cmdline.size() && a.size() < 3) {
+        const std::size_t z = cmdline.find('\0', pos);
+        a.push_back(cmdline.substr(pos, z == std::string_view::npos ? std::string_view::npos : z - pos));
+        pos = z == std::string_view::npos ? cmdline.size() : z + 1;
+    }
+    if (a.size() < 3 || a[1] != "record" || a[2].empty()) {
+        return std::nullopt;
+    }
+    const std::size_t slash = a[0].rfind('/');
+    const std::string_view base = slash == std::string_view::npos ? a[0] : a[0].substr(slash + 1);
+    if (base != "pibridge-cam") {
+        return std::nullopt;
+    }
+    return std::string(a[2]);
+}
+
 Settings::Settings(Backend b, Paths p, Sinks s) : backend_(b), paths_(std::move(p)), sinks_(std::move(s)) {}
 
 Settings::Restart Settings::restartOf(std::string_view conf) const {
@@ -170,6 +210,9 @@ Settings::Restart Settings::restartOf(std::string_view conf) const {
     r.ctrlTrack = bg::confFlag(conf, kKeyCtrlTrack, true);
     const auto fps = number(word(conf, kKeyCamFps));
     r.camFps = !fps || *fps >= 55 ? 60 : 50;
+    for (const DevSwitch& d : kDevSwitches) {
+        r.dev.push_back(bg::confFlag(conf, d.key, false));
+    }
     return r;
 }
 
@@ -180,6 +223,9 @@ void Settings::refresh() {
         started_ = restartOf(conf_);
     }
     ipd_ = ipdOf(conf_);
+    camRec_ = sinks_.camRecording ? sinks_.camRecording() : std::nullopt;
+    camSize_ = camRec_ && sinks_.fileSize ? sinks_.fileSize(camRec_->file) : std::nullopt;
+    broker_ = sinks_.exists && sinks_.exists(paths_.runtimeDir / kBrokerSocket);
     volume_ = sinks_.volume ? sinks_.volume() : std::nullopt;
     // the live file first (what the driver uses now), else the setting the session started with
     std::optional<double> deg;
@@ -324,6 +370,34 @@ std::vector<Item> Settings::items(Page p) const {
         pick("rec_mic", "Microphone", {"On", "Off"}, kRecOnOff, "mic", "off");
         break;
     }
+    case Page::Developer: {
+        const bool rec = camRec_.has_value();
+        Item r;
+        r.id = "camrec";
+        r.label = rec ? "Stop camera recording" : "Record the cameras";
+        r.kind = Item::Kind::Button;
+        if (rec) {
+            const std::size_t slash = camRec_->file.rfind('/');
+            r.value = "Recording " + camRec_->file.substr(slash == std::string::npos ? 0 : slash + 1) +
+                      (camSize_ ? ", " + sizeWords(*camSize_) : std::string());
+        } else if (paths_.cam.empty()) {
+            r.value = "pibridge-cam was not found";
+        } else if (!broker_) {
+            r.value = "No camera broker: the Tracking session is not running";
+        } else {
+            r.value = "All four cameras into " + devDir();
+        }
+        r.primary = true;
+        r.enabled = rec || (!paths_.cam.empty() && broker_);
+        r.when = When::Action;
+        v.push_back(r);
+        for (std::size_t i = 0; i < std::size(kDevSwitches); i++) {
+            const bool on = now.dev[i];
+            choice(std::string("dev:") + std::to_string(i), kDevSwitches[i].label, {"On", "Off"}, on ? 0 : 1,
+                   When::Restart, on != was.dev[i]);
+        }
+        break;
+    }
     case Page::Room: {
         Item rc;
         rc.id = "recenter";
@@ -368,6 +442,53 @@ std::vector<Item> Settings::items(Page p) const {
     }
     }
     return v;
+}
+
+std::string Settings::devDir() const {
+    std::string d(trim(raw(conf_, kKeyDevDir)));
+    if (d.empty()) {
+        d = paths_.devDir.string();
+    }
+    while (d.size() > 1 && d.back() == '/') {
+        d.pop_back();
+    }
+    return d;
+}
+
+std::string Settings::camRecord() {
+    if (camRec_) {
+        if (!sinks_.terminate || !sinks_.terminate(camRec_->pid)) {
+            return "The camera recording could not be stopped.";
+        }
+        const std::string file = camRec_->file;
+        camRec_.reset();
+        return "Camera recording stopped: " + file + ".";
+    }
+    if (paths_.cam.empty()) {
+        return "pibridge-cam was not found.";
+    }
+    if (!sinks_.exists || !sinks_.exists(paths_.runtimeDir / kBrokerSocket)) {
+        return "No camera broker: start the Tracking session first.";
+    }
+    const std::string dir = devDir();
+    if (!sinks_.makeDir || !sinks_.makeDir(dir)) {
+        return "Could not make " + dir + ".";
+    }
+    const std::string file = dir + "/cams-" + (sinks_.stamp ? sinks_.stamp() : std::string("now")) + ".pxcam";
+    // an hour at most; zlib 1 unless dev_cam_zlib says otherwise (the app's camRecordArgs)
+    std::vector<std::string> argv{paths_.cam, "record", file, "--source",
+                                  "broker:" + (paths_.runtimeDir / kBrokerSocket).string(), "--seconds", "3600"};
+    const int z = std::clamp(static_cast<int>(number(word(conf_, kKeyDevCamZlib)).value_or(1)), 0, 9);
+    if (z > 0) {
+        argv.insert(argv.end(), {"--zlib", std::to_string(z)});
+    }
+    const auto pid = sinks_.spawn ? sinks_.spawn(argv, {}) : std::nullopt;
+    if (!pid) {
+        return "pibridge-cam could not start.";
+    }
+    camRec_ = CamRec{*pid, file};
+    camSize_.reset();
+    return "Recording the cameras into " + file + ".";
 }
 
 std::string Settings::recordWord(std::string_view key, std::string_view fallback) const {
@@ -546,6 +667,23 @@ std::string Settings::act(const std::string& box) {
             return "pibridge-record could not start.";
         }
         return rec ? "Recording stopped: the video is in ~/Videos/pimax." : "Recording.";
+    }
+    if (id == "camrec") {
+        return camRecord();
+    }
+    if (id == "dev") {
+        // "dev:<switch>:<choice>" (the item id "dev:<switch>" plus the choice)
+        const std::size_t c2 = arg.find(':');
+        int sw = -1, ch = -1;
+        if (c2 != std::string::npos) {
+            (void)std::from_chars(arg.data(), arg.data() + c2, sw);
+            (void)std::from_chars(arg.data() + c2 + 1, arg.data() + arg.size(), ch);
+        }
+        if (sw >= 0 && sw < static_cast<int>(std::size(kDevSwitches)) && (ch == 0 || ch == 1)) {
+            const DevSwitch& d = kDevSwitches[static_cast<std::size_t>(sw)];
+            return confWords(d.key, ch == 0 ? "on" : "off", std::string(d.what) + (ch == 0 ? " on" : " off"));
+        }
+        return {};
     }
     if (id == "recenter") {
         // the Pimax driver recenters when this file changes (its long-press recenter, from the dashboard)

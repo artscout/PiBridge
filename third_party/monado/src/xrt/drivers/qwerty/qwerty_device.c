@@ -19,6 +19,7 @@
 #include "util/u_logging.h"
 #include "util/u_time.h"
 #include "util/u_misc.h"
+#include "util/u_tracking_origin.h"
 #include "os/os_time.h"
 
 #include "qwerty_device.h"
@@ -58,49 +59,6 @@
 #define QWERTY_INFO(qd, ...) U_LOG_XDEV_IFL_I(&qd->base, qd->sys->log_level, __VA_ARGS__)
 #define QWERTY_WARN(qd, ...) U_LOG_XDEV_IFL_W(&qd->base, qd->sys->log_level, __VA_ARGS__)
 #define QWERTY_ERROR(qd, ...) U_LOG_XDEV_IFL_E(&qd->base, qd->sys->log_level, __VA_ARGS__)
-
-static struct xrt_binding_input_pair simple_inputs[4] = {
-    {XRT_INPUT_SIMPLE_SELECT_CLICK, XRT_INPUT_WMR_TRIGGER_VALUE},
-    {XRT_INPUT_SIMPLE_MENU_CLICK, XRT_INPUT_WMR_MENU_CLICK},
-    {XRT_INPUT_SIMPLE_GRIP_POSE, XRT_INPUT_WMR_GRIP_POSE},
-    {XRT_INPUT_SIMPLE_AIM_POSE, XRT_INPUT_WMR_AIM_POSE},
-};
-
-static struct xrt_binding_output_pair simple_outputs[1] = {
-    {XRT_OUTPUT_NAME_SIMPLE_VIBRATION, XRT_OUTPUT_NAME_WMR_HAPTIC},
-};
-
-// https://registry.khronos.org/OpenXR/specs/1.1/html/xrspec.html#_designing_suggesting_bindings
-static struct xrt_binding_input_pair mx_ink_inputs[7] = {
-    {XRT_INPUT_MX_INK_FRONT_CLICK, XRT_INPUT_WMR_SQUEEZE_CLICK},
-    {XRT_INPUT_MX_INK_FRONT_DOUBLE_TAP, XRT_INPUT_WMR_HOME_CLICK},
-    {XRT_INPUT_MX_INK_MIDDLE_VALUE, XRT_INPUT_WMR_TRIGGER_VALUE},
-    {XRT_INPUT_MX_INK_BACK_CLICK, XRT_INPUT_WMR_TRACKPAD_CLICK},
-    {XRT_INPUT_MX_INK_BACK_DOUBLE_TAP, XRT_INPUT_WMR_MENU_CLICK},
-    {XRT_INPUT_MX_INK_GRIP_POSE, XRT_INPUT_WMR_GRIP_POSE},
-    {XRT_INPUT_MX_INK_AIM_POSE, XRT_INPUT_WMR_AIM_POSE},
-};
-
-static struct xrt_binding_output_pair mx_ink_outputs[1] = {
-    {XRT_OUTPUT_NAME_MX_INK_HAPTIC, XRT_OUTPUT_NAME_WMR_HAPTIC},
-};
-
-static struct xrt_binding_profile binding_profiles[2] = {
-    {
-        .name = XRT_DEVICE_SIMPLE_CONTROLLER,
-        .inputs = simple_inputs,
-        .input_count = ARRAY_SIZE(simple_inputs),
-        .outputs = simple_outputs,
-        .output_count = ARRAY_SIZE(simple_outputs),
-    },
-    {
-        .name = XRT_DEVICE_LOGITECH_MX_INK_CONTROLLER,
-        .inputs = mx_ink_inputs,
-        .input_count = ARRAY_SIZE(mx_ink_inputs),
-        .outputs = mx_ink_outputs,
-        .output_count = ARRAY_SIZE(mx_ink_outputs),
-    },
-};
 
 static void
 qwerty_system_remove(struct qwerty_system *qs, struct qwerty_device *qd);
@@ -284,6 +242,22 @@ qwerty_get_tracked_pose(struct xrt_device *xd,
 	return XRT_SUCCESS;
 }
 
+static xrt_result_t
+qwerty_get_compositor_info(struct xrt_device *xdev,
+                           const struct xrt_device_compositor_mode *mode,
+                           struct xrt_device_compositor_info *out_info)
+{
+	struct qwerty_hmd *qh = qwerty_hmd(xdev);
+
+	(void)mode;
+	(*out_info) = (struct xrt_device_compositor_info){
+	    .has_first_pixel_out_to_photons = true,
+	    .first_pixel_out_to_photons_ns = qh->present_to_display_offset_ns,
+	};
+
+	return XRT_SUCCESS;
+}
+
 static void
 qwerty_destroy(struct xrt_device *xd)
 {
@@ -308,6 +282,7 @@ qwerty_hmd_create(void)
 	qd->pose.position = QWERTY_HMD_INITIAL_POS;
 	qd->movement_speed = QWERTY_HMD_INITIAL_MOVEMENT_SPEED;
 	qd->look_speed = QWERTY_HMD_INITIAL_LOOK_SPEED;
+	qh->present_to_display_offset_ns = 4 * U_TIME_1MS_IN_NS; // default
 
 	struct xrt_device *xd = &qd->base;
 	xd->name = XRT_DEVICE_GENERIC_HMD;
@@ -334,15 +309,17 @@ qwerty_hmd_create(void)
 		return NULL;
 	}
 
-	xd->tracking_origin->type = XRT_TRACKING_TYPE_OTHER;
-	snprintf(xd->tracking_origin->name, XRT_TRACKING_NAME_LEN, QWERTY_HMD_TRACKER_STR);
+	u_tracking_origin_init(xd->tracking_origin, XRT_TRACKING_TYPE_OTHER, "%s", QWERTY_HMD_TRACKER_STR);
 
 	xd->inputs[0].name = XRT_INPUT_GENERIC_HEAD_POSE;
 
+	xd->supported.compositor_info = true;
+
+	u_device_populate_function_pointers(xd, qwerty_get_tracked_pose, qwerty_destroy);
 	xd->update_inputs = u_device_noop_update_inputs;
-	xd->get_tracked_pose = qwerty_get_tracked_pose;
 	xd->get_view_poses = u_device_get_view_poses;
-	xd->destroy = qwerty_destroy;
+	xd->get_compositor_info = qwerty_get_compositor_info;
+
 	u_distortion_mesh_set_none(xd); // Fill in xd->compute_distortion()
 
 	return qh;
@@ -370,9 +347,8 @@ qwerty_controller_create(bool is_left, struct qwerty_hmd *qhmd)
 	snprintf(xd->str, XRT_DEVICE_NAME_LEN, "%s", controller_name);
 	snprintf(xd->serial, XRT_DEVICE_NAME_LEN, "%s", controller_name);
 
-	xd->tracking_origin->type = XRT_TRACKING_TYPE_OTHER;
 	char *tracker_name = is_left ? QWERTY_LEFT_TRACKER_STR : QWERTY_RIGHT_TRACKER_STR;
-	snprintf(xd->tracking_origin->name, XRT_TRACKING_NAME_LEN, "%s", tracker_name);
+	u_tracking_origin_init(xd->tracking_origin, XRT_TRACKING_TYPE_OTHER, "%s", tracker_name);
 
 	xd->inputs[QWERTY_TRIGGER].name = XRT_INPUT_WMR_TRIGGER_VALUE;
 	xd->inputs[QWERTY_MENU].name = XRT_INPUT_WMR_MENU_CLICK;
@@ -388,13 +364,15 @@ qwerty_controller_create(bool is_left, struct qwerty_hmd *qhmd)
 	xd->inputs[QWERTY_AIM].name = XRT_INPUT_WMR_AIM_POSE;
 	xd->outputs[QWERTY_VIBRATION].name = XRT_OUTPUT_NAME_WMR_HAPTIC;
 
-	xd->binding_profiles = binding_profiles;
-	xd->binding_profile_count = ARRAY_SIZE(binding_profiles);
+	/*
+	 * @todo Restore the ability to test the Logitech MX Ink controller from qwerty.
+	 * The legacy binding profile that mapped MX Ink onto this WMR controller was
+	 * removed with xrt_binding_profile.
+	 */
 
+	u_device_populate_function_pointers(xd, qwerty_get_tracked_pose, qwerty_destroy);
 	xd->update_inputs = qwerty_update_inputs;
-	xd->get_tracked_pose = qwerty_get_tracked_pose;
 	xd->set_output = qwerty_set_output;
-	xd->destroy = qwerty_destroy;
 
 	return qc;
 }
@@ -404,7 +382,7 @@ qwerty_controller_create(bool is_left, struct qwerty_hmd *qhmd)
 static void
 qwerty_setup_var_tracking(struct qwerty_system *qs)
 {
-	struct qwerty_device *qd_hmd = qs->hmd ? &qs->hmd->base : NULL;
+	struct qwerty_hmd *qd_hmd = qs->hmd;
 	struct qwerty_device *qd_left = &qs->lctrl->base;
 	struct qwerty_device *qd_right = &qs->rctrl->base;
 
@@ -420,10 +398,11 @@ qwerty_setup_var_tracking(struct qwerty_system *qs)
 	u_var_add_bool(qs, &qs->rctrl_focused, "Right Controller Focused");
 
 	if (qd_hmd) {
-		u_var_add_gui_header(qs, NULL, qd_hmd->base.str);
-		u_var_add_pose(qs, &qd_hmd->pose, "hmd.pose");
-		u_var_add_f32(qs, &qd_hmd->movement_speed, "hmd.movement_speed");
-		u_var_add_f32(qs, &qd_hmd->look_speed, "hmd.look_speed");
+		u_var_add_gui_header(qs, NULL, qd_hmd->base.base.str);
+		u_var_add_pose(qs, &qd_hmd->base.pose, "hmd.pose");
+		u_var_add_f32(qs, &qd_hmd->base.movement_speed, "hmd.movement_speed");
+		u_var_add_f32(qs, &qd_hmd->base.look_speed, "hmd.look_speed");
+		u_var_add_i64(qs, &qd_hmd->present_to_display_offset_ns, "hmd.present_to_display_offset_ns");
 	}
 
 	u_var_add_gui_header(qs, NULL, qd_left->base.str);

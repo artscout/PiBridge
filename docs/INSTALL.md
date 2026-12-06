@@ -98,7 +98,9 @@ sudo dnf install cmake ninja-build gcc-c++ qt6-qtbase-devel openxr-devel vulkan-
 ```
 
 The Monado backend (section 7.2, optional) needs Monado's own build dependencies and Godot 4; that section lists
-them.
+them. Its OpenVR client, xrizer (`third_party/xrizer`, for Steam games made for SteamVR), needs Rust's `cargo`
+(rustup.rs, or `sudo apt install cargo` when the distribution's is new enough) and `glslc` or `glslangValidator`; it is
+built when cargo is found (`-DPIBRIDGE_BUILD_XRIZER=OFF` leaves it out) and fetches its crates from crates.io.
 
 Check the compiler: `g++ --version` must say 13 or newer (Ubuntu 22.04 ships 11: install `g++-13` and add
 `-DCMAKE_CXX_COMPILER=g++-13` to the configure command below).
@@ -757,7 +759,8 @@ They read their own files (`~/.config/pimax-linux/`, `~/.config/omarchyvr/`), wh
 | Headset and eye chip protocols, gaze math, the two daemons, device descriptions | our code, ported | from omarchyvr (laughtt and contributors, MIT OR Apache-2.0, used as MIT; see NOTICE), Rust to C++ |
 | Quad views settings code | our code, copied | from artscout-qv-vulkan-linux (MIT) |
 | Quad views layer | our code, built with PiBridge | `quadviews/` (formerly linux-vulkan-quadviews-openxr-layer, MIT) |
-| Vulkan headers, `glslangValidator` | build time, system package | your distribution; for the quad views layer |
+| Vulkan headers, `glslangValidator` | build time, system package | your distribution; for the quad views layer (and xrizer's shaders) |
+| xrizer | our build, from `third_party/xrizer` (cargo) | github.com/Supreeeme/xrizer (GPL-3.0-or-later, a separate library the games load); the Monado backend's OpenVR client |
 | Monado | optional, in this tree, built separately | `third_party/monado`: PiBridge's fork of Monado (Collabora and contributors, BSL-1.0) with the Pimax driver from omarchyvr's fork; [monado.md](monado.md) |
 | Godot 4.7 | optional, run time, downloaded by you | godotengine.org (MIT); runs PiBridge World (`world/`, our code) |
 | `pimax-eyecal` | optional fallback, run time | omarchyvr; PiBridge ships its own `pibridge-eyecal` |

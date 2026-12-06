@@ -12,9 +12,12 @@
 #include "util/u_misc.h"
 #include "util/u_debug.h"
 #include "util/u_system_devices.h"
+#include "util/u_system_helpers.h"
+#include "util/u_tracking_origin.h"
 
 #include "b_body_tracker.h"
 #include "b_hand_tracker.h"
+#include "b_io_cache.h"
 
 #include "r_internal.h"
 
@@ -427,9 +430,9 @@ r_create_devices(uint16_t port,
 	                                            r_hub_system_devices_destroy);
 	r->base.create_body_tracker = b_body_tracker_create;
 	r->base.create_hand_tracker = b_hand_tracker_create;
+	r->base.create_io_cache = b_io_cache_create;
 
-	r->origin.type = XRT_TRACKING_TYPE_RGB;
-	r->origin.initial_offset = (struct xrt_pose)XRT_POSE_IDENTITY;
+	u_tracking_origin_init(&r->origin, XRT_TRACKING_TYPE_RGB, "Remote Simulator");
 	r->reset.header = R_HEADER_VALUE;
 	r->reset.head.center = (struct xrt_pose)XRT_POSE_IDENTITY;
 	r->reset.head.center.position.y = 1.6f;
@@ -459,8 +462,6 @@ r_create_devices(uint16_t port,
 	r->h_meters = h_meters;
 	r->accept_fd = -1;
 	r->rc.fd = -1;
-
-	snprintf(r->origin.name, sizeof(r->origin.name), "Remote Simulator");
 
 	ret = os_thread_helper_init(&r->oth);
 	if (ret != 0) {
@@ -494,6 +495,8 @@ r_create_devices(uint16_t port,
 	r->base.static_roles.head = head;
 	r->base.static_roles.hand_tracking.conforming.left = left;
 	r->base.static_roles.hand_tracking.conforming.right = right;
+
+	u_system_devices_supported_from_static_roles(&r->base, &r->base.supported);
 
 
 	/*

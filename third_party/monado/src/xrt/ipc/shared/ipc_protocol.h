@@ -66,14 +66,14 @@ typedef int pid_t;
  */
 
 /*!
- * Information about a device in the device list.
+ * Information about a tracking origin in the tracking origin list.
  *
  * @ingroup ipc
  */
 struct ipc_tracking_origin_list_entry
 {
-	//! Tracking origin ID
-	uint32_t id;
+	//! Tracking origin IPC ID, not @ref xrt_tracking_origin::id.
+	uint32_t ipc_id;
 };
 
 /*!
@@ -97,6 +97,15 @@ struct ipc_tracking_origin_list
  */
 struct ipc_tracking_origin_info
 {
+	/*!
+	 * The service-side @ref xrt_tracking_origin_id, synchronized to IPC
+	 * clients so that @ref xrt_tracking_origin::id matches across all
+	 * clients connected to the same service. This is distinct from the
+	 * tracking origin IPC ID used to look up tracking origins in IPC
+	 * messages.
+	 */
+	XRT_ALIGNAS(8) uint64_t xrt_tracking_origin_id_val;
+
 	//! For debugging.
 	char name[XRT_TRACKING_NAME_LEN];
 
@@ -141,9 +150,6 @@ struct ipc_device_list
  * Followed by varlen data containing:
  * - An array of input_count * enum xrt_input_name
  * - An array of output_count * enum xrt_output_name
- * - An array of binding_profile_count * struct ipc_binding_profile_info
- * - An array of total_input_pair_count * struct xrt_binding_input_pair
- * - An array of total_output_pair_count * struct xrt_binding_output_pair
  *
  * @ingroup ipc
  */
@@ -161,23 +167,17 @@ struct ipc_device_info
 	 */
 	uint64_t xrt_device_id_val;
 
-	//! Which tracking system origin is this device attached to.
-	XRT_ALIGNAS(8) uint32_t tracking_origin_id;
+	/*!
+	 * IPC ID of the tracking origin this device is attached to, not the
+	 * same as @ref xrt_tracking_origin::id.
+	 */
+	XRT_ALIGNAS(8) uint32_t tracking_origin_ipc_id;
 
 	//! A string describing the device.
 	char str[XRT_DEVICE_NAME_LEN];
 
 	//! A unique identifier. Persistent across configurations, if possible.
 	char serial[XRT_DEVICE_NAME_LEN];
-
-	//! Number of binding profiles in varlen data.
-	uint32_t binding_profile_count;
-
-	//! Total number of input pairs in varlen data (across all binding profiles).
-	uint32_t total_input_pair_count;
-
-	//! Total number of output pairs in varlen data (across all binding profiles).
-	uint32_t total_output_pair_count;
 
 	//! Number of inputs.
 	uint32_t input_count;
@@ -187,26 +187,6 @@ struct ipc_device_info
 
 	//! The supported fields.
 	struct xrt_device_supported supported;
-};
-
-/*!
- * A binding in the shared memory area.
- *
- * @ingroup ipc
- */
-struct ipc_binding_profile_info
-{
-	enum xrt_device_name name;
-
-	//! Offset into the array of pairs where this input bindings starts.
-	uint32_t first_input_index;
-	//! Number of inputs.
-	uint32_t input_count;
-
-	//! Offset into the array of pairs where this output bindings starts.
-	uint32_t first_output_index;
-	//! Number of outputs.
-	uint32_t output_count;
 };
 
 /*!
@@ -294,6 +274,12 @@ struct ipc_shared_memory
 			} conforming;
 		} hand_tracking;
 	} roles;
+
+	/*!
+	 * Features supported by the service's system devices, see
+	 * @ref xrt_system_devices::supported.
+	 */
+	struct xrt_system_devices_supported supported;
 
 	struct
 	{
@@ -409,6 +395,18 @@ struct ipc_arg_swapchain_from_native
 };
 
 /*!
+ * Per-image metadata returned with @ref allocation_collection_get_native_images
+ * (handles are transferred separately).
+ */
+struct ipc_allocation_collection_native_images_meta
+{
+	uint32_t image_count;
+	XRT_ALIGNAS(8) uint64_t sizes[XRT_MAX_SWAPCHAIN_IMAGES];
+	bool use_dedicated_allocation[XRT_MAX_SWAPCHAIN_IMAGES];
+	bool is_dxgi_handle[XRT_MAX_SWAPCHAIN_IMAGES];
+};
+
+/*!
  * Arguments for xrt_device::get_view_poses with two views.
  */
 struct ipc_info_get_view_poses_2
@@ -417,6 +415,20 @@ struct ipc_info_get_view_poses_2
 	struct xrt_pose poses[XRT_MAX_VIEWS];
 	struct xrt_space_relation head_relation;
 };
+
+/*!
+ * Max number of samples in one @ref ipc_pcm_haptic_buffer.
+ *
+ * @note The value comes from `XR_MAX_HAPTIC_PCM_BUFFER_SIZE_FB` in the
+ * `XR_FB_haptic_pcm` extension.
+ *
+ * @warning The spec defines `XR_MAX_HAPTIC_PCM_BUFFER_SIZE_FB` as the maximum
+ * size of the runtime's internal sample buffer, not as a per-call limit. We
+ * don't keep such a buffer literally, but the only observable effect of one is
+ * that no more than this many samples can be consumed per call, so going above
+ * this value would violate the spec.
+ */
+#define IPC_MAX_PCM_HAPTIC_SAMPLES 4000
 
 struct ipc_pcm_haptic_buffer
 {

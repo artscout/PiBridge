@@ -31,6 +31,9 @@ add_subdirectory(math)
 # OS library.
 add_subdirectory(os)
 
+# HID library.
+add_subdirectory(hid)
+
 # GStreamer library.
 if(XRT_HAVE_GST)
 	add_subdirectory(gstreamer)
@@ -70,4 +73,9 @@ endif()
 # Render library
 if(XRT_MODULE_AUX_RENDER)
 	add_subdirectory(render)
+endif()
+
+# Allocation library, needs to be after the graphics libraries.
+if(XRT_HAVE_VULKAN)
+	add_subdirectory(allocation)
 endif()

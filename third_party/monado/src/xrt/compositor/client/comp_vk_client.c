@@ -1,4 +1,5 @@
 // Copyright 2019-2024, Collabora, Ltd.
+// Copyright 2025-2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -9,13 +10,18 @@
  * @ingroup comp_client
  */
 
-#include "vk/vk_compositor_flags.h"
+#include "xrt/xrt_compositor.h"
+#include "xrt/xrt_allocation_collection_vk.h"
 
 #include "util/u_misc.h"
 #include "util/u_handles.h"
 #include "util/u_trace_marker.h"
 #include "util/u_debug.h"
 #include "util/u_time.h"
+
+#include "vk/vk_compositor_flags.h"
+
+#include "allocation/a_allocator.h"
 
 #include "comp_vk_client.h"
 
@@ -84,7 +90,7 @@ submit_image_barrier(struct client_vk_swapchain *sc, VkCommandBuffer cmd_buffer)
 	// Note we do not submit a fence here, it's not needed.
 	ret = vk_cmd_pool_submit_cmd_buffer(vk, &c->pool, cmd_buffer);
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vk_cmd_pool_submit_cmd_buffer: %s %u", vk_result_string(ret), ret);
+		VK_ERROR(vk, "vk_cmd_pool_submit_cmd_buffer: %s %u", vk_str_result(ret), ret);
 		return XRT_ERROR_FAILED_TO_SUBMIT_VULKAN_COMMANDS;
 	}
 
@@ -117,7 +123,7 @@ setup_semaphore(struct client_vk_compositor *c)
 	VkSemaphore semaphore = VK_NULL_HANDLE;
 	ret = vk_create_timeline_semaphore_from_native(vk, handle, &semaphore);
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vkCreateSemaphore: %s", vk_result_string(ret));
+		VK_ERROR(vk, "vkCreateSemaphore: %s", vk_str_result(ret));
 		u_graphics_sync_unref(&handle);
 		xrt_compositor_semaphore_reference(&xcsem, NULL);
 		return XRT_ERROR_VULKAN;
@@ -190,7 +196,7 @@ submit_semaphore(struct client_vk_compositor *c, xrt_result_t *out_xret)
 	    &submit_info,          // pSubmits
 	    VK_NULL_HANDLE);       // fence
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vkQueueSubmit: %s", vk_result_string(ret));
+		VK_ERROR(vk, "vkQueueSubmit: %s", vk_str_result(ret));
 		*out_xret = XRT_ERROR_VULKAN;
 		return true;
 	}
@@ -278,14 +284,8 @@ retired_free(struct client_vk_compositor *c, struct client_vk_retired *r)
 		vk_cmd_pool_unlock(&c->pool);
 	}
 
-	for (uint32_t i = 0; i < r->image_count; i++) {
-		if (r->images[i] != VK_NULL_HANDLE) {
-			vk->vkDestroyImage(vk->device, r->images[i], NULL);
-		}
-		if (r->mems[i] != VK_NULL_HANDLE) {
-			vk->vkFreeMemory(vk->device, r->mems[i], NULL);
-		}
-	}
+	// The collection owns the images and their memory; dropping the reference frees them.
+	xrt_allocation_collection_reference(&r->xac, NULL);
 
 	if (r->fence != VK_NULL_HANDLE) {
 		vk->vkDestroyFence(vk->device, r->fence, NULL);
@@ -323,12 +323,12 @@ retired_process(struct client_vk_compositor *c)
 				ret = vk->vkQueueSubmit(vk->main_queue->queue, 0, NULL, r->fence);
 				vk_queue_unlock(vk->main_queue);
 				if (ret != VK_SUCCESS) {
-					VK_ERROR(vk, "vkQueueSubmit (retire fence): %s", vk_result_string(ret));
+					VK_ERROR(vk, "vkQueueSubmit (retire fence): %s", vk_str_result(ret));
 					vk->vkDestroyFence(vk->device, r->fence, NULL);
 					r->fence = VK_NULL_HANDLE;
 				}
 			} else {
-				VK_ERROR(vk, "vkCreateFence (retire fence): %s", vk_result_string(ret));
+				VK_ERROR(vk, "vkCreateFence (retire fence): %s", vk_str_result(ret));
 				r->fence = VK_NULL_HANDLE;
 			}
 			link = &r->next;
@@ -421,9 +421,10 @@ client_vk_swapchain_destroy(struct xrt_swapchain *xsc)
 
 	if (debug_get_bool_option_defer_swapchain_free()) {
 		struct client_vk_retired *r = U_TYPED_CALLOC(struct client_vk_retired);
+		// Move the swapchain's reference to the allocation collection to the retired entry.
+		r->xac = sc->xac;
+		sc->xac = NULL;
 		for (uint32_t i = 0; i < sc->base.base.image_count; i++) {
-			r->images[i] = sc->base.images[i];
-			r->mems[i] = sc->mems[i];
 			if (sc->acquire[i] != VK_NULL_HANDLE) {
 				r->cmds[r->cmd_count++] = sc->acquire[i];
 			}
@@ -460,19 +461,10 @@ client_vk_swapchain_destroy(struct xrt_swapchain *xsc)
 	}
 	vk_cmd_pool_unlock(&c->pool);
 
-	for (uint32_t i = 0; i < sc->base.base.image_count; i++) {
-		if (sc->base.images[i] != VK_NULL_HANDLE) {
-			vk->vkDestroyImage(vk->device, sc->base.images[i], NULL);
-			sc->base.images[i] = VK_NULL_HANDLE;
-		}
+	// Drop our reference to the allocation collection, does NULL checking.
+	xrt_allocation_collection_reference(&sc->xac, NULL);
 
-		if (sc->mems[i] != VK_NULL_HANDLE) {
-			vk->vkFreeMemory(vk->device, sc->mems[i], NULL);
-			sc->mems[i] = VK_NULL_HANDLE;
-		}
-	}
-
-	// Drop our reference, does NULL checking.
+	// Drop our reference to the native swapchain, does NULL checking.
 	xrt_swapchain_native_reference(&sc->xscn, NULL);
 
 	free(sc);
@@ -590,7 +582,7 @@ client_vk_compositor_destroy(struct xrt_compositor *xc)
 			};
 			VkResult wret = vk->vkWaitSemaphores(vk->device, &wait_info, 1000ull * 1000ull * 1000ull);
 			if (wret != VK_SUCCESS) {
-				VK_WARN(vk, "client destroy: timeline semaphore wait: %s", vk_result_string(wret));
+				VK_WARN(vk, "client destroy: timeline semaphore wait: %s", vk_str_result(wret));
 			}
 		}
 #endif
@@ -818,7 +810,7 @@ client_vk_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_h
 		struct vk_bundle *vk = &c->vk;
 		VkResult ret = vk_cmd_pool_submit_cmd_buffer(vk, &c->pool, c->dcb);
 		if (ret != VK_SUCCESS) {
-			VK_ERROR(vk, "vk_cmd_pool_submit_cmd_buffer: %s %u", vk_result_string(ret), ret);
+			VK_ERROR(vk, "vk_cmd_pool_submit_cmd_buffer: %s %u", vk_str_result(ret), ret);
 			return XRT_ERROR_FAILED_TO_SUBMIT_VULKAN_COMMANDS;
 		}
 	}
@@ -872,6 +864,10 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 	struct xrt_swapchain_create_info xinfo = *info;
 	xinfo.bits |= xsccp.extra_bits;
 
+	if (vk->features.image_tiling_control) {
+		xinfo.create |= XRT_SWAPCHAIN_CREATE_TILING_MAX_PERFORMANCE;
+	}
+
 	struct xrt_swapchain_native *xscn = NULL; // Has to be NULL.
 	xret = xrt_comp_native_create_swapchain(c->xcn, &xinfo, &xscn);
 
@@ -879,6 +875,12 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 		return xret;
 	}
 	assert(xscn != NULL);
+
+	if (xscn->xac == NULL) {
+		VK_ERROR(vk, "The xscn->xac field is null!");
+		xrt_swapchain_native_reference(&xscn, NULL);
+		return XRT_ERROR_ALLOCATION;
+	}
 
 	struct xrt_swapchain *xsc = &xscn->base;
 
@@ -901,15 +903,25 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 	sc->c = c;
 	sc->xscn = xscn;
 
+	// Allocation collection exists, ensure it supports VkImages.
+	xret = a_allocator_ensure_vk_images(vk, xscn->xac, &sc->xac);
+	if (xret != XRT_SUCCESS) {
+		VK_ERROR(vk, "Failed to ensure VkImages: %u", xret);
+		client_vk_swapchain_destroy(&sc->base.base);
+		return xret;
+	}
+
+	// Get the VkImages from the allocation collection.
+	xret = xrt_allocation_collection_get_vk_images(sc->xac, vk->device, sc->base.images);
+	if (xret != XRT_SUCCESS) {
+		VK_ERROR(vk, "Failed to get VkImages from allocation collection: %u", xret);
+		client_vk_swapchain_destroy(&sc->base.base);
+		return xret;
+	}
+
+	// Name the images for debugging.
 	for (uint32_t i = 0; i < xsc->image_count; i++) {
-		ret = vk_create_image_from_native(vk, &xinfo, &xscn->images[i], &sc->base.images[i], &sc->mems[i]);
-
-		if (ret != VK_SUCCESS) {
-			return XRT_ERROR_VULKAN;
-		}
-
-		VK_NAME_IMAGE(vk, sc->base.images[i], "vk_image_collection image");
-		VK_NAME_DEVICE_MEMORY(vk, sc->mems[i], "vk_image_collection device_memory");
+		VK_NAME_IMAGE(vk, sc->base.images[i], "client_vk_swapchain image");
 	}
 
 	vk_cmd_pool_lock(&c->pool);
@@ -920,12 +932,14 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 		ret = vk_cmd_pool_create_and_begin_cmd_buffer_locked(vk, &c->pool, flags, &sc->acquire[i]);
 		if (ret != VK_SUCCESS) {
 			vk_cmd_pool_unlock(&c->pool);
+			client_vk_swapchain_destroy(&sc->base.base);
 			return XRT_ERROR_VULKAN;
 		}
 		VK_NAME_COMMAND_BUFFER(vk, sc->acquire[i], "client_vk_swapchain acquire command buffer");
 		ret = vk_cmd_pool_create_and_begin_cmd_buffer_locked(vk, &c->pool, flags, &sc->release[i]);
 		if (ret != VK_SUCCESS) {
 			vk_cmd_pool_unlock(&c->pool);
+			client_vk_swapchain_destroy(&sc->base.base);
 			return XRT_ERROR_VULKAN;
 		}
 		VK_NAME_COMMAND_BUFFER(vk, sc->release[i], "client_vk_swapchain release command buffer");
@@ -989,14 +1003,16 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 
 		ret = vk->vkEndCommandBuffer(sc->acquire[i]);
 		if (ret != VK_SUCCESS) {
-			VK_ERROR(vk, "vkEndCommandBuffer: %s", vk_result_string(ret));
+			VK_ERROR(vk, "vkEndCommandBuffer: %s", vk_str_result(ret));
 			vk_cmd_pool_unlock(&c->pool);
+			client_vk_swapchain_destroy(&sc->base.base);
 			return XRT_ERROR_VULKAN;
 		}
 		ret = vk->vkEndCommandBuffer(sc->release[i]);
 		if (ret != VK_SUCCESS) {
-			VK_ERROR(vk, "vkEndCommandBuffer: %s", vk_result_string(ret));
+			VK_ERROR(vk, "vkEndCommandBuffer: %s", vk_str_result(ret));
 			vk_cmd_pool_unlock(&c->pool);
+			client_vk_swapchain_destroy(&sc->base.base);
 			return XRT_ERROR_VULKAN;
 		}
 	}
@@ -1126,7 +1142,7 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
 	ret = vk_cmd_pool_create_begin_insert_label_and_end_cmd_buffer_locked(
 	    vk, &c->pool, "vr-marker,frame_end,type,application", &c->dcb);
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vk_cmd_pool_create_insert_debug_label_and_end_cmd_buffer: %s", vk_result_string(ret));
+		VK_ERROR(vk, "vk_cmd_pool_create_insert_debug_label_and_end_cmd_buffer: %s", vk_str_result(ret));
 		goto err_pool;
 	}
 
@@ -1162,7 +1178,7 @@ client_vk_compositor_blit_to_swapchain(struct client_vk_compositor *c,
 
 	ret = vk_cmd_pool_create_and_begin_cmd_buffer_locked(vk, &c->pool, 0, &cmd_buffer);
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vk_cmd_pool_create_and_begin_cmd_buffer_locked: %s", vk_result_string(ret));
+		VK_ERROR(vk, "vk_cmd_pool_create_and_begin_cmd_buffer_locked: %s", vk_str_result(ret));
 		vk_cmd_pool_unlock(&c->pool);
 		return XRT_ERROR_VULKAN;
 	}
@@ -1191,7 +1207,7 @@ client_vk_compositor_blit_to_swapchain(struct client_vk_compositor *c,
 	vk_cmd_pool_unlock(&c->pool);
 
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vk_cmd_pool_end_submit_wait_and_free_cmd_buffer_locked: %s", vk_result_string(ret));
+		VK_ERROR(vk, "vk_cmd_pool_end_submit_wait_and_free_cmd_buffer_locked: %s", vk_str_result(ret));
 		return XRT_ERROR_VULKAN;
 	}
 

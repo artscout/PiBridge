@@ -148,6 +148,9 @@ struct Fix {
     std::optional<cam::geom::Pose> published;
     /// PiBridge (ImuTracker): the filter's velocity at the frame, body frame (m/s), for the fuser's prediction.
     std::optional<cam::geom::Vec3> velocity;
+    /// PiBridge (WinTracker publish_lost): not an optical update but the window's IMU prediction while the controller
+    /// is lost (within the lost budget); found.joint has no matches.
+    bool predicted = false;
 };
 
 class Tracker {

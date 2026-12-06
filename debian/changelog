@@ -1,3 +1,109 @@
+pibridge (3.0.0) unstable; urgency=medium
+
+  * Monado backend: Steam games with the SteamVR API run through xrizer
+    (OpenVR on OpenXR) when it is installed (~/.local/share/pibridge/xrizer
+    or <prefix>/share/pibridge/xrizer); Monado's own st-openvr knew the head
+    only (no controllers, no input, CanRenderScene false), so such a game
+    stood still after its first frames. Conf `openvr_client = monado` goes
+    back to st-openvr. xrizer (GPL-3.0-or-later) is in third_party/xrizer,
+    built by cargo with the OpenXR loader linked in (PIBRIDGE_BUILD_XRIZER)
+    and installed under /usr/share/pibridge/xrizer.
+  * PiBridge World: the Apps page lists the Steam games with the SteamVR API
+    too (through xrizer), keeps the found games for the next start
+    (~/.config/pibridge/steam-games.json), finds the runtime libraries of
+    big games (breadth-first walk), lists a game in two libraries once, and
+    shows 4 tiles a row (5 overran the panel's right edge).
+  * Monado backend: a recenter (Pimax button, dashboard) now also moves the
+    apps' LOCAL spaces and tells them (reference space change): PiBridge
+    World put its panel back in front only on that event, and LOCAL-space
+    games kept the old forward, so both faced sideways after a recenter.
+  * Controllers are shown as Pimax's driver shows its LED engine: the window
+    tracker's state carried by its velocity and the gyro, no fuser gates,
+    smoothing or arm model; a lost controller follows the window's IMU
+    prediction for up to 0.5 s (a hand reaching behind the back comes back
+    ~10 cm from where it went, was ~55 cm) and stays tracked for the games.
+  * Monado backend: the head and the controllers come from PiBridge's own
+    trackers (pibridge-headtrack writes the pose shared memory, Monado shows
+    the picture posed by it: the pose-shm builder, no device, no SLAM of its
+    own), as on the SteamVR backend; the old in-driver Basalt and fusers are
+    out of the loop. PRESSURE_VESSEL_FILESYSTEMS_RW shares Monado's socket
+    into Steam's game container; Restart Steam on the Apps page when the
+    running Steam lacks the container variables.
+  * Monado backend: Steam games start on Monado, SteamVR never runs. OpenXR
+    games through the active runtime (PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES
+    written for the login session), games with the SteamVR API through
+    Monado's own OpenVR client (st-openvr, in openvrpaths.vrpath for the
+    session). The Apps page and the world list them; SteamVR's auto-launch on
+    a controller button is off while the backend is Monado.
+  * The Monado fork merged with upstream main of 2026-12-03 (346 commits:
+    compositor frame interval and scanout fixes, hidapi, the constellation
+    tracker rework, the OpenVR state tracker, generated rebindings).
+  * Head tracking: guards against a runaway Basalt (a fresh tracker with no
+    landmarks integrating the IMU alone: -27 m in 30 s on the desk, +5 m in
+    5 s at a start in the hand, then a constant drift) and against a restart
+    while the head moves: the still state's tracker veto only in the first
+    3 s of quiet, a runaway while still reset at once, poses beyond +-2 m
+    up / 15 m from the tracker's origin lost, restarts and the first frame
+    wait up to 5 s for a quiet IMU. Room setup on Monado keeps the floor in
+    its interim offset after the mapping walk.
+  * Monado backend: the room in two layers, as on SteamVR and as Pimax Play
+    keeps it on Windows: the room map's room_from_slam is the whole offset
+    (pibridge-headtrack's output is the room frame), the setup's floor,
+    centre, forward and play area are the stage file the pose-shm driver
+    applies as STAGE ($XDG_RUNTIME_DIR/pibridge/monado/stage; its size is
+    the STAGE bounds). Drift corrections are written plain (no composition
+    with the setup); the recenter rewrites the stage (pibridge-roommap stage
+    recenter, saved into the room setup), the floor kept.
+  * The room-map drift estimator (pibridge-roommap auto --track) runs as a
+    dry run by default (PIBRIDGE_ROOM_TRACK=1 in the extra environment
+    writes): the first session whose fits passed its gates applied the
+    fix's own scatter as world motion while the head moved.
+  * Recording with FFmpeg 9: no -thread_queue_size on the pulse inputs (the
+    option is the muxer's since FFmpeg 8; 9.1 refused it and every recording
+    failed).
+  * pibridge-ctrltrack never overwrites an earlier PIBRIDGE_CTRL_DUMP file:
+    a file already there gets the session's time in its name.
+  * Tracking page: the controller engine switch stays usable with the Basalt
+    head engine (it was greyed at "Pimax LED engine" after switching the
+    head engine back, with no way to choose PiBridge).
+  * Room corrections (auto --confirm / --track) no longer move the vertical:
+    a room fix's y scatters +-0.1-0.2 m with where the head stands, and a
+    confirm that rewrote it dropped the floor mid-session (the start fix owns
+    the height; the chaperone / stage owns the floor plane).
+  * Monado backend: the recenter (Pimax button, the world's Recenter) also
+    puts the floor a fixed height under the headset: 1.60 m standing, 1.30 m
+    seated (the room setup's posture; PIBRIDGE_RECENTER_FLOOR_M /
+    PIBRIDGE_RECENTER_FLOOR_SEATED_M), saved for the next sessions. The floor
+    from the room setup (the upright head minus the eye height setting) came
+    out about 20 cm low every session.
+  * Controller tracker (window): a still controller with nothing else
+    tracked is acquired again -- the idle search ran every 0.6 s while an
+    acquisition hypothesis lives 0.5 s and needs three frames, so it never
+    completed; a cold acquisition turned more than 90 deg against the
+    orientation the gyro carried from the last steady track is refused for
+    up to 1.5 s (the right controller acquired turned 120-180 deg about the
+    vertical and crept back over 10 s).
+  * App: a Developer page -- the controller and head shadow trackers, the
+    controller tracker's input dump, the fuser logs, the head shadow's take
+    and a camera recording from the running session, all into one folder
+    (dev_*; rec_env still overrides). rec_env words may be separated by commas
+    (they never matched before), and the controller shadow now also runs with
+    the Monado backend's PiBridge tracking. The headset dashboard (over
+    games) has the same page: the camera recording starts and stops there,
+    and either side stops a recording the other started.
+  * Steam games: a game counts as VR when SteamVR lists it or its folder
+    holds an OpenXR loader or the SteamVR API (SteamVR's list named 2 of ~33
+    installed VR games, so the app's "VR only" hid Alyx, Skyrim VR, Pavlov
+    and the rest); the folder is searched breadth first (Elite Dangerous was
+    missed: the file budget ran out in its data before its Openvr folder);
+    the world lists a game installed in two libraries once.
+  * pibridge-roommap floor touch: --hand any, --take-file (measure at a
+    signal; a file naming a hand measures that controller held with its ring
+    on the floor), rewrites the stage at once on Monado; the room setup keeps
+    a touch floor while the map is unchanged.
+
+ -- Albert Valiev <artscout@gmail.com>  Sun, 06 Dec 2026 04:51:18 +0100
+
 pibridge (2.1.1) unstable; urgency=medium
 
   * Inside-out tracking on the Crystal Super is the default and plays: our

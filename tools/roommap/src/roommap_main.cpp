@@ -795,10 +795,11 @@ R<void> write_offset(const std::string& dir, const store::RelocResult& res, std:
         al = r->first;
         shift = r->second;
     }
+    const bool monado = pibridge::anchor::backend_from_env() == pibridge::anchor::Backend::Monado;
     if (shift) {
         std::printf("floor: %s/floor.toml puts the room %s m vertically onto Monado's STAGE floor\n", dir.c_str(),
                     rf::fixed(*shift, 3, true).c_str());
-    } else if (!no_floor) {
+    } else if (!no_floor && !monado) {
         std::printf("floor: none stored for this map (omarchyvr-roommap floor detect --save): height left as mapped\n");
     }
     const auto room_setup = setup::RoomSetup::load(dir);
@@ -818,16 +819,20 @@ R<void> write_offset(const std::string& dir, const store::RelocResult& res, std:
                         room_setup->describe().c_str());
         }
     } else {
+        // Monado backend (since 2026-12-06, the two layers of the SteamVR scheme): the offset is room_from_slam ALONE,
+        // y included -- pibridge-headtrack's output becomes the room frame of the map. The floor / centre / forward /
+        // play area go into the stage file (libpibridge-anchor stage.h), which Monado's pose-shm driver applies as
+        // STAGE, exactly as SteamVR applies the chaperone pi_server writes for Pimax Play. Nothing is composed into
+        // the offset, so a drift correction (`auto --track`) and a recenter (`stage recenter`) rewrite one layer each.
         if (room_setup) {
-            std::printf("room setup: centre (%s, %s) m and forward %s deg of the map become the STAGE origin and -Z; %s\n",
+            std::printf("room setup: centre (%s, %s) m and forward %s deg of the map become the STAGE origin and -Z (the "
+                        "stage file); %s\n",
                         rf::fixed(room_setup->centre[0], 2, true).c_str(),
                         rf::fixed(room_setup->centre[1], 2, true).c_str(),
                         rf::fixed(rf::to_degrees(room_setup->yaw), 1).c_str(), room_setup->describe().c_str());
-            al = store::compose(room_setup->setup_from_room(), al);
         }
-        // Monado backend: the offset carries everything (floor, centre, forward); SteamVR's stage is never read.
     }
-    std::printf("offset (app_from_slam): %s\n", fmt_align(al).c_str());
+    std::printf("offset (%s): %s\n", steamvr ? "room_from_slam, y = 0" : "room_from_slam", fmt_align(al).c_str());
     if (g::norm(al.t) > 20.0) {
         return std::unexpected("offset larger than 20 m: wrong map? not written");
     }
@@ -841,6 +846,19 @@ R<void> write_offset(const std::string& dir, const store::RelocResult& res, std:
     }
     if (auto l = take_lease(pid, writer_role(role)); !l) {
         return l;
+    }
+    if (monado && !no_floor) {
+        // the stage goes first: the driver applies it as soon as the offset is there
+        if (auto st = write_stage_file(dir, room_setup ? &*room_setup : nullptr)) {
+            if (st->empty()) {
+                std::printf("stage: no floor stored for this map (pibridge-roommap floor detect --save): none written, "
+                            "the tracker origin stays the eye height above STAGE's floor\n");
+            } else {
+                std::printf("stage: %s\n", st->c_str());
+            }
+        } else {
+            std::fprintf(stderr, "cannot write the stage: %s\n", st.error().c_str());
+        }
     }
     auto p = store::write_offset(al, pid);
     if (!p) {
@@ -1168,6 +1186,7 @@ const char* HELP =
     "pibridge-roommap floor      detect|drift|touch|set|show|follow|preview ...   (pibridge-roommap floor: details)\n"
     "pibridge-roommap setup      fast|full|show [--name NAME] [--label TEXT]   (pibridge-roommap setup: details)\n"
     "pibridge-roommap auto       [--name NAME] [--wait S]\n"
+    "pibridge-roommap stage      show|recenter [--dry-run]   (Monado backend: the stage file = floor/centre/forward)\n"
     "pibridge-roommap light      [--source broker|FILE.pxcam] [--seconds 5] [--every N] [--no-stretch] [--darken F [--noise G]]\n"
     "pibridge-roommap cycle      RESULT.toml RESULT.toml [RESULT.toml ...]\n"
     "pibridge-roommap eval       --map-a A --rec-a DIR --map-b B --rec-b DIR [--every N] [--window S]\n"
@@ -1234,11 +1253,13 @@ int main(int argc, char** argv) {
         r = cmd_light(v);
     } else if (cmd == "setup") {
         r = cmd_setup(v);
+    } else if (cmd == "stage") {
+        r = pibridge::roommap::cli::cmd_stage(v);
     } else if (cmd == "auto") {
         r = cmd_auto(v);
     } else {
         r = std::unexpected("unknown command " + pibridge::cam::rfmt::debug_str(cmd) +
-                            " (build, relocalize, apply, info, export, view, cycle, eval, floor, setup, auto)");
+                            " (build, relocalize, apply, info, export, view, cycle, eval, floor, setup, auto, stage)");
     }
     if (!r) {
         std::fprintf(stderr, "pibridge-roommap %s: %s\n", cmd.c_str(), r.error().c_str());

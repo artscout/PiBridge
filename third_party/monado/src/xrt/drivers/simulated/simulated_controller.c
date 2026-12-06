@@ -1,4 +1,5 @@
 // Copyright 2020-2023, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -39,6 +40,7 @@ struct simulated_device
 	struct xrt_device base;
 
 	struct xrt_pose center;
+	struct u_var_pose_reset center_reset;
 
 	bool active;
 };
@@ -204,28 +206,6 @@ static enum xrt_output_name wmr_outputs_array[] = {
     XRT_OUTPUT_NAME_WMR_HAPTIC,
 };
 
-static struct xrt_binding_input_pair wmr_to_simple_inputs[4] = {
-    {XRT_INPUT_SIMPLE_SELECT_CLICK, XRT_INPUT_WMR_TRIGGER_VALUE},
-    {XRT_INPUT_SIMPLE_MENU_CLICK, XRT_INPUT_WMR_MENU_CLICK},
-    {XRT_INPUT_SIMPLE_GRIP_POSE, XRT_INPUT_WMR_GRIP_POSE},
-    {XRT_INPUT_SIMPLE_AIM_POSE, XRT_INPUT_WMR_AIM_POSE},
-};
-
-static struct xrt_binding_output_pair wmr_to_simple_outputs[1] = {
-    {XRT_OUTPUT_NAME_SIMPLE_VIBRATION, XRT_OUTPUT_NAME_INDEX_HAPTIC},
-};
-
-static struct xrt_binding_profile wmr_binding_profiles[1] = {
-    {
-        .name = XRT_DEVICE_SIMPLE_CONTROLLER,
-        .inputs = wmr_to_simple_inputs,
-        .input_count = ARRAY_SIZE(wmr_to_simple_inputs),
-        .outputs = wmr_to_simple_outputs,
-        .output_count = ARRAY_SIZE(wmr_to_simple_outputs),
-    },
-};
-
-
 /*
  * ML2 Controller.
  */
@@ -242,53 +222,6 @@ static enum xrt_input_name ml2_inputs_array[] = {
 static enum xrt_output_name ml2_outputs_array[] = {
     XRT_OUTPUT_NAME_ML2_CONTROLLER_VIBRATION,
 };
-
-static struct xrt_binding_input_pair ml2_to_simple_inputs[4] = {
-    {XRT_INPUT_SIMPLE_SELECT_CLICK, XRT_INPUT_ML2_CONTROLLER_TRIGGER_VALUE},
-    {XRT_INPUT_SIMPLE_MENU_CLICK, XRT_INPUT_ML2_CONTROLLER_MENU_CLICK},
-    {XRT_INPUT_SIMPLE_GRIP_POSE, XRT_INPUT_ML2_CONTROLLER_GRIP_POSE},
-    {XRT_INPUT_SIMPLE_AIM_POSE, XRT_INPUT_ML2_CONTROLLER_AIM_POSE},
-};
-
-static struct xrt_binding_output_pair ml2_to_simple_outputs[1] = {
-    {XRT_OUTPUT_NAME_SIMPLE_VIBRATION, XRT_OUTPUT_NAME_INDEX_HAPTIC},
-};
-
-static struct xrt_binding_input_pair ml2_to_vive_wand_inputs[9] = {
-    {XRT_INPUT_VIVE_GRIP_POSE, XRT_INPUT_ML2_CONTROLLER_GRIP_POSE},
-    {XRT_INPUT_VIVE_AIM_POSE, XRT_INPUT_ML2_CONTROLLER_AIM_POSE},
-    {XRT_INPUT_VIVE_TRIGGER_CLICK, XRT_INPUT_ML2_CONTROLLER_TRIGGER_CLICK},
-    {XRT_INPUT_VIVE_TRIGGER_VALUE, XRT_INPUT_ML2_CONTROLLER_TRIGGER_VALUE},
-    {XRT_INPUT_VIVE_SQUEEZE_CLICK, XRT_INPUT_ML2_CONTROLLER_SHOULDER_CLICK},
-    // {XRT_INPUT_VIVE_SYSTEM_CLICK, NONE},
-    {XRT_INPUT_VIVE_MENU_CLICK, XRT_INPUT_ML2_CONTROLLER_MENU_CLICK},
-    {XRT_INPUT_VIVE_TRACKPAD, XRT_INPUT_ML2_CONTROLLER_TRACKPAD},
-    //  {NONE, XRT_INPUT_ML2_CONTROLLER_TRACKPAD_FORCE},
-    {XRT_INPUT_VIVE_TRACKPAD_TOUCH, XRT_INPUT_ML2_CONTROLLER_TRACKPAD_TOUCH},
-    {XRT_INPUT_VIVE_TRACKPAD_CLICK, XRT_INPUT_ML2_CONTROLLER_TRACKPAD_CLICK},
-};
-
-static struct xrt_binding_output_pair ml2_to_vive_wand_outputs[1] = {
-    {XRT_OUTPUT_NAME_VIVE_HAPTIC, XRT_OUTPUT_NAME_ML2_CONTROLLER_VIBRATION},
-};
-
-static struct xrt_binding_profile ml2_binding_profiles[2] = {
-    {
-        .name = XRT_DEVICE_SIMPLE_CONTROLLER,
-        .inputs = ml2_to_simple_inputs,
-        .input_count = ARRAY_SIZE(ml2_to_simple_inputs),
-        .outputs = ml2_to_simple_outputs,
-        .output_count = ARRAY_SIZE(ml2_to_simple_outputs),
-    },
-    {
-        .name = XRT_DEVICE_VIVE_WAND,
-        .inputs = ml2_to_vive_wand_inputs,
-        .input_count = ARRAY_SIZE(ml2_to_vive_wand_inputs),
-        .outputs = ml2_to_vive_wand_outputs,
-        .output_count = ARRAY_SIZE(ml2_to_vive_wand_outputs),
-    },
-};
-
 
 /*
  *
@@ -309,8 +242,6 @@ simulated_create_controller(enum xrt_device_name name,
 	uint32_t input_count = 0;
 	enum xrt_output_name *outputs = NULL;
 	uint32_t output_count = 0;
-	struct xrt_binding_profile *binding_profiles = NULL;
-	uint32_t binding_profile_count = 0;
 
 	switch (name) {
 	case XRT_DEVICE_SIMPLE_CONTROLLER:
@@ -327,8 +258,6 @@ simulated_create_controller(enum xrt_device_name name,
 		output_count = ARRAY_SIZE(wmr_outputs_array);
 		inputs = wmr_inputs_array;
 		outputs = wmr_outputs_array;
-		binding_profiles = wmr_binding_profiles;
-		binding_profile_count = ARRAY_SIZE(wmr_binding_profiles);
 		handedness = device_type_to_printable_handedness(type);
 		break;
 	case XRT_DEVICE_ML2_CONTROLLER:
@@ -337,8 +266,6 @@ simulated_create_controller(enum xrt_device_name name,
 		output_count = ARRAY_SIZE(ml2_outputs_array);
 		inputs = ml2_inputs_array;
 		outputs = ml2_outputs_array;
-		binding_profiles = ml2_binding_profiles;
-		binding_profile_count = ARRAY_SIZE(ml2_binding_profiles);
 
 		assert(type == XRT_DEVICE_TYPE_ANY_HAND_CONTROLLER);
 		break;
@@ -355,8 +282,6 @@ simulated_create_controller(enum xrt_device_name name,
 	sd->base.supported.hand_tracking = false;
 	sd->base.name = name;
 	sd->base.device_type = type;
-	sd->base.binding_profiles = binding_profiles;
-	sd->base.binding_profile_count = binding_profile_count;
 
 	snprintf(sd->base.str, sizeof(sd->base.str), "%s%s Controller (Simulated)", name_str, handedness);
 	snprintf(sd->base.serial, sizeof(sd->base.str), "%s%s Controller (Simulated)", name_str, handedness);
@@ -374,7 +299,8 @@ simulated_create_controller(enum xrt_device_name name,
 	sd->active = true;
 
 	u_var_add_root(sd, sd->base.str, true);
-	u_var_add_pose(sd, &sd->center, "center");
+	u_var_pose_reset_init(&sd->center_reset, &sd->center);
+	u_var_add_pose_reset(sd, &sd->center_reset, "center");
 	u_var_add_bool(sd, &sd->active, "active");
 
 	return &sd->base;

@@ -1,5 +1,5 @@
 // Copyright 2019-2024, Collabora, Ltd.
-// Copyright 2025, NVIDIA CORPORATION.
+// Copyright 2025-2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -44,6 +44,7 @@ extern "C" {
  *
  */
 
+struct xrt_allocation_collection;
 struct xrt_device;
 struct xrt_image_native;
 struct xrt_compositor;
@@ -537,48 +538,6 @@ struct xrt_layer_frame_data
  * Swapchain.
  *
  */
-
-/*!
- * Special flags for creating swapchain images.
- */
-enum xrt_swapchain_create_flags
-{
-	//! Our compositor just ignores this bit.
-	XRT_SWAPCHAIN_CREATE_PROTECTED_CONTENT = (1u << 0u),
-	//! Signals that the allocator should only allocate one image.
-	XRT_SWAPCHAIN_CREATE_STATIC_IMAGE = (1u << 1u),
-	/*!
-	 * Signals to the compositor to use the equivalent sRGB format of the UNORM swapchain.
-	 *
-	 * The swapchain must have @ref XRT_SWAPCHAIN_USAGE_MUTABLE_FORMAT and must have
-	 * both formats in the format list.
-	 */
-	XRT_SWAPCHAIN_CREATE_SAMPLE_AS_SRGB = (1u << 2u),
-};
-
-/*!
- * Usage of the swapchain images.
- */
-enum xrt_swapchain_usage_bits
-{
-	XRT_SWAPCHAIN_USAGE_COLOR = 0x00000001,
-	XRT_SWAPCHAIN_USAGE_DEPTH_STENCIL = 0x00000002,
-	XRT_SWAPCHAIN_USAGE_UNORDERED_ACCESS = 0x00000004,
-	XRT_SWAPCHAIN_USAGE_TRANSFER_SRC = 0x00000008,
-	XRT_SWAPCHAIN_USAGE_TRANSFER_DST = 0x00000010,
-	XRT_SWAPCHAIN_USAGE_SAMPLED = 0x00000020,
-	XRT_SWAPCHAIN_USAGE_MUTABLE_FORMAT = 0x00000040,
-	XRT_SWAPCHAIN_USAGE_INPUT_ATTACHMENT = 0x00000080,
-};
-
-/*!
- * The direction of a transition.
- */
-enum xrt_barrier_direction
-{
-	XRT_BARRIER_TO_APP = 1,
-	XRT_BARRIER_TO_COMP = 2,
-};
 
 /*!
  * @interface xrt_swapchain
@@ -2175,8 +2134,14 @@ struct xrt_image_native
 
 /*!
  * @interface xrt_swapchain_native
- * Base class for a swapchain that exposes a native buffer handle to be imported
- * into a client API.
+ * Native compositor swapchain: extends @ref xrt_swapchain with a process-local
+ * id and (usually) an @ref xrt_allocation_collection that owns the GPU images.
+ *
+ * Per-image native handles are not stored on this struct; clients obtain them
+ * from the @ref xrt_allocation_collection see the struct for more details.
+ * Often @ref XRT_ALLOCATION_TYPE_NATIVE_IMAGE is used to import the images
+ * into other APIS, or directly use the @ref XRT_ALLOCATION_TYPE_VULKAN_IMAGE
+ * type.
  *
  * @ingroup xrt_iface comp
  * @extends xrt_swapchain
@@ -2192,7 +2157,17 @@ struct xrt_swapchain_native
 	 */
 	xrt_limited_unique_id_t limited_unique_id;
 
-	struct xrt_image_native images[XRT_MAX_SWAPCHAIN_IMAGES];
+	/*!
+	 * Allocation collection for this swapchain's images.
+	 *
+	 * Implementations MUST set this to a non-NULL collection for swapchains
+	 * created with the @ref xrt_compositor::create_swapchain function.
+	 *
+	 * This field MUST only be NULL for imported swapchains where the
+	 * compositor implementation MAY not attach a client-side allocation
+	 * collection.
+	 */
+	struct xrt_allocation_collection *xac;
 };
 
 /*!

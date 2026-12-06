@@ -10,6 +10,8 @@
 #include "pibridge_status.h"
 
 #include <cerrno>
+#include <csignal>
+#include <ctime>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -111,6 +113,11 @@ Paths defaultPaths() {
     };
     p.roomsetup = find("pibridge-roomsetup", "roomsetup");
     p.record = find("pibridge-record", "record");
+    p.cam = find("pibridge-cam", "cam");
+    const char* dh = std::getenv("XDG_DATA_HOME");
+    const char* home = std::getenv("HOME");
+    p.devDir = (dh != nullptr && *dh == '/' ? fs::path(dh) : fs::path(home != nullptr ? home : "/tmp") / ".local/share") /
+               "pibridge" / "diagnostics";
     return p;
 }
 
@@ -275,6 +282,42 @@ Sinks realSinks(VolumeWorker& volume) {
     s.setVolume = [&volume](int p) { return volume.set(p); };
     s.spawn = spawnDetached;
     s.usage = usageOf;
+    s.camRecording = []() -> std::optional<CamRec> {
+        std::error_code ec;
+        for (const auto& e : fs::directory_iterator("/proc", ec)) {
+            const std::string name = e.path().filename().string();
+            if (name.empty() || name.find_first_not_of("0123456789") != std::string::npos) {
+                continue;
+            }
+            if (const auto cl = readFile(e.path() / "cmdline")) {
+                if (const auto f = camRecordFile(*cl)) {
+                    return CamRec{std::atol(name.c_str()), *f};
+                }
+            }
+        }
+        return std::nullopt;
+    };
+    s.terminate = [](long pid) { return pid > 0 && ::kill(static_cast<pid_t>(pid), SIGTERM) == 0; };
+    s.exists = [](const fs::path& p) {
+        std::error_code ec;
+        return fs::exists(p, ec);
+    };
+    s.fileSize = [](const fs::path& p) -> std::optional<std::uintmax_t> {
+        std::error_code ec;
+        const auto n = fs::file_size(p, ec);
+        return ec ? std::nullopt : std::optional<std::uintmax_t>(n);
+    };
+    s.makeDir = [](const fs::path& p) {
+        std::error_code ec;
+        fs::create_directories(p, ec);
+        return fs::is_directory(p, ec);
+    };
+    s.stamp = [] {
+        const std::time_t t = std::time(nullptr);
+        char b[32];
+        std::strftime(b, sizeof b, "%Y%m%d-%H%M%S", std::localtime(&t));
+        return std::string(b);
+    };
     s.recording = [] {
         // the recorder's own sign, as the app's Record card reads it: the pid in its status file runs
         return pibridge::record::runningPid(pibridge::record::Roots::fromEnv()).has_value();

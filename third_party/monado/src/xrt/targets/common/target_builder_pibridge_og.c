@@ -13,6 +13,8 @@
  * @ingroup xrt_iface
  */
 
+#include <stdlib.h>
+
 #include "xrt/xrt_config_drivers.h"
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_prober.h"
@@ -78,9 +80,21 @@ pibridge_og_open_system_impl(struct xrt_builder *xb, cJSON *config, struct xrt_p
 	tbo->head = hmd;
 	tbo->left = ctrls[0];
 	tbo->right = ctrls[1];
-	// the headset's own tracking space: y up, the floor at y = 0 (as Pimax's runtime has it)
+	// The original Crystal's own tracking space has the floor at y = 0 (as Pimax's runtime has it): STAGE = LOCAL.
+	// pibridge-headtrack's raw space has its origin at the start head: the app passes PIBRIDGE_LOCAL_ABOVE_STAGE_M (the
+	// eye height), and STAGE's floor goes that far below LOCAL, as Monado's own builders put it 1.6 m below;
+	// pibridge-roommap reads the same variable from this process (floor.cpp origin_height) and corrects the rest
+	// from the room map's floor.
 	tbo->T_stage_local = (struct xrt_pose)XRT_POSE_IDENTITY;
-	U_LOG_I("PiBridge: the original Crystal, its own inside-out (head and controllers from keepalived)");
+	if (const char *las = getenv("PIBRIDGE_LOCAL_ABOVE_STAGE_M"); las != NULL && las[0] != '\0') {
+		const float h = strtof(las, NULL);
+		if (h >= 0.5f && h <= 2.5f) {
+			tbo->T_stage_local.position.y = h;
+			U_LOG_I("PiBridge: STAGE floor %.2f m below the tracker origin (PIBRIDGE_LOCAL_ABOVE_STAGE_M)", h);
+		}
+	}
+	U_LOG_I("PiBridge: head and controllers from PiBridge's pose shared memory (pibridge-keepalived for the original "
+	        "Crystal tracking itself, pibridge-headtrack on the Monado backend)");
 	return XRT_SUCCESS;
 }
 
@@ -98,7 +112,7 @@ t_builder_pibridge_og_create(void)
 	tb->base.open_system = t_builder_open_system_static_roles;
 	tb->base.destroy = pibridge_og_destroy;
 	tb->base.identifier = "pibridge_og";
-	tb->base.name = "PiBridge: the original Pimax Crystal tracking itself";
+	tb->base.name = "PiBridge: the headset posed by PiBridge's pose shared memory (original Crystal, pibridge-headtrack)";
 	tb->base.driver_identifiers = driver_list;
 	tb->base.driver_identifier_count = ARRAY_SIZE(driver_list);
 	tb->base.exclude_from_automatic_discovery = true;

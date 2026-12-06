@@ -22,6 +22,7 @@
 #include "shared/ipc_message_channel.h"
 
 #include "ipc_client_tracking_origin.h"
+#include "ipc_client_allocation_collection.h"
 
 #include <stdio.h>
 
@@ -134,6 +135,16 @@ ipc_client_space_overseer_create(struct ipc_connection *ipc_c);
 
 uint32_t
 ipc_client_space_get_id(struct xrt_space *space);
+
+/*!
+ * Wrap a service-side space id in a client @ref xrt_space handle.
+ *
+ * @param ipc_c     Connection the space id belongs to.
+ * @param id        Service-side space id.
+ * @param out_space Pointer to receive the created client space.
+ */
+void
+ipc_client_space_create(struct ipc_connection *ipc_c, uint32_t id, struct xrt_space **out_space);
 
 xrt_result_t
 ipc_client_system_devices_create(struct ipc_connection *ipc_c, struct ipc_client_system_devices **out_icsd);

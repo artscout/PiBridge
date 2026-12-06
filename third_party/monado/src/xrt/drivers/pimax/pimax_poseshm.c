@@ -24,13 +24,20 @@
  */
 
 #include "pimax_poseshm.h"
+
+#include <stdlib.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <stddef.h>
 #include "pimax_interface.h"
+#include "pimax_stage.h"
 
 #include "math/m_api.h"
 #include "math/m_predict.h"
 #include "os/os_time.h"
 #include "util/u_debug.h"
 #include "util/u_device.h"
+#include "util/u_tracking_origin.h"
 #include "util/u_logging.h"
 #include "util/u_misc.h"
 
@@ -59,6 +66,10 @@ struct shm_device
 	float axes[4];
 };
 
+//! Who writes the file (pose_shm.h SOURCE_*): 1 pibridge-keepalived (the original Crystal), 2 pibridge-headtrack.
+#define SHM_SOURCE_HEADTRACK 2u
+static atomic_uint g_source;
+
 struct shm_state
 {
 	int64_t written_ns;
@@ -75,7 +86,7 @@ static struct
 } g_shm = {PTHREAD_MUTEX_INITIALIZER, -1, 0};
 
 static struct xrt_tracking_origin g_origin = {
-    .name = "Pimax Crystal (its own inside-out)",
+    .name = "PiBridge pose shared memory",
     .type = XRT_TRACKING_TYPE_OTHER,
     .initial_offset = XRT_POSE_IDENTITY,
 };
@@ -132,6 +143,7 @@ shm_read(struct shm_state *out)
 	}
 	out->written_ns = rd_i64(b + 16);
 	out->tracking = rd_u32(b + 24);
+	atomic_store(&g_source, rd_u32(b + 28));
 	for (int i = 0; i < 3; i++) {
 		const uint8_t *d = b + 32 + i * 96;
 		struct shm_device *o = &out->dev[i];
@@ -215,6 +227,7 @@ head_get_tracked_pose(struct xrt_device *xdev, enum xrt_input_name name, int64_t
 		flags |= XRT_SPACE_RELATION_POSITION_TRACKED_BIT;
 	}
 	relation_of(h, flags, at_ns, out);
+	pimax_stage_apply(out); // the room stage (floor / centre / forward), else the lift above STAGE's floor
 	return XRT_SUCCESS;
 }
 
@@ -297,9 +310,13 @@ ctl_update_inputs(struct xrt_device *xdev)
 	in[C_STICK_TOUCH].value.boolean = (touched & 0x08) != 0 || (pressed & 0x08) != 0;
 	in[C_STICK].value.vec2.x = on ? d->axes[2] : 0.0f;
 	in[C_STICK].value.vec2.y = on ? d->axes[3] : 0.0f;
-	// the Pimax button is PiBridge's recenter (held), not an app input, as on the Crystal Super
+	// the Pimax button is PiBridge's recenter (held), not an app input, as on the Crystal Super. When pibridge-headtrack
+	// writes the file it recenters itself (its World, the room anchor's generation) and the poses arrive recentred: a
+	// second recenter here, timed from the already shifted head, would put the head at the mirrored place.
 	atomic_store(&g_pimax_button[c->index], (pressed & 0x40) != 0);
-	pimax_hmd_recenter_button(atomic_load(&g_pimax_button[0]) || atomic_load(&g_pimax_button[1]));
+	if (atomic_load(&g_source) != SHM_SOURCE_HEADTRACK) {
+		pimax_hmd_recenter_button(atomic_load(&g_pimax_button[0]) || atomic_load(&g_pimax_button[1]));
+	}
 	return XRT_SUCCESS;
 }
 
@@ -332,6 +349,7 @@ ctl_get_tracked_pose(struct xrt_device *xdev, enum xrt_input_name name, int64_t 
 	math_pose_transform(&tip.pose, frame, &out->pose);
 	math_quat_normalize(&out->pose.orientation);
 	apply_recenter(out);
+	pimax_stage_apply(out);
 	return XRT_SUCCESS;
 }
 
@@ -353,14 +371,81 @@ ctl_destroy(struct xrt_device *xdev)
 	u_device_free(xdev);
 }
 
+/*
+ * Vibration: a game's pulse goes to whoever holds the headset's HID, as CustomHeadsetOpenVR sends it (libpibridge-hmd
+ * haptics.h): one datagram "SLOT AMP MS" per pulse on the abstract Unix socket "\0pibridge-haptic-<uid>", which
+ * pibridge-headtrack listens on (the Monado backend with PiBridge's tracking); when nobody holds the socket
+ * (pibridge-keepalived for the original Crystal), the request file $XDG_RUNTIME_DIR/pimax-haptic-request (one pending
+ * pulse). Amplitude 0..1 -> 1..100 percent, duration rounded up to ms, at least 12 ms (what games stream; a stop sends
+ * nothing), slot 2 = left, 3 = right.
+ */
+static xrt_result_t
+ctl_set_output(struct xrt_device *xdev, enum xrt_output_name name, const struct xrt_output_value *value)
+{
+	struct shm_controller *c = (struct shm_controller *)xdev;
+	if (name != XRT_OUTPUT_NAME_TOUCH_HAPTIC) {
+		return XRT_SUCCESS;
+	}
+	const float amplitude = value->vibration.amplitude;
+	if (!(amplitude > 0.0f)) {
+		return XRT_SUCCESS; // a stop: nothing is sent (as on Windows)
+	}
+	int amp = (int)lroundf(fminf(amplitude, 1.0f) * 100.0f);
+	amp = amp < 1 ? 1 : amp > 100 ? 100 : amp;
+	int64_t ms = 12;
+	if (value->vibration.duration_ns > 0) {
+		ms = (value->vibration.duration_ns + 999999) / 1000000;
+		ms = ms < 12 ? 12 : ms > 65535 ? 65535 : ms;
+	}
+	const int slot = c->index == 0 ? 2 : 3;
+	char msg[32];
+	const int m = snprintf(msg, sizeof msg, "%d %d %d\n", slot, amp, (int)ms);
+
+	static int sock = -1;
+	if (sock < 0) {
+		sock = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	}
+	if (sock >= 0) {
+		struct sockaddr_un a = {.sun_family = AF_UNIX};
+		char n[64];
+		const int nl = snprintf(n, sizeof n, "pibridge-haptic-%u", (unsigned)getuid());
+		memcpy(a.sun_path + 1, n, (size_t)nl); // abstract: sun_path[0] == 0
+		const socklen_t len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + (size_t)nl);
+		if (sendto(sock, msg, (size_t)m, MSG_DONTWAIT, (const struct sockaddr *)&a, len) == m) {
+			return XRT_SUCCESS;
+		}
+	}
+	// nobody listens on the socket: the request file, one pending pulse, written atomically
+	const char *rt = getenv("XDG_RUNTIME_DIR");
+	char dir[256];
+	if (rt != NULL && rt[0] != '\0') {
+		snprintf(dir, sizeof dir, "%s", rt);
+	} else {
+		snprintf(dir, sizeof dir, "/run/user/%u", (unsigned)getuid());
+	}
+	char path[320], tmp[328];
+	snprintf(path, sizeof path, "%s/pimax-haptic-request", dir);
+	snprintf(tmp, sizeof tmp, "%s.tmp", path);
+	FILE *f = fopen(tmp, "w");
+	if (f == NULL) {
+		return XRT_SUCCESS;
+	}
+	fputs(msg, f);
+	fclose(f);
+	rename(tmp, path);
+	return XRT_SUCCESS;
+}
+
 static struct xrt_device *
 ctl_create(int index)
 {
 	const bool left = index == 0;
-	struct shm_controller *c = U_DEVICE_ALLOCATE(struct shm_controller, U_DEVICE_ALLOC_TRACKING_NONE, C_COUNT, 0);
+	struct shm_controller *c = U_DEVICE_ALLOCATE(struct shm_controller, U_DEVICE_ALLOC_TRACKING_NONE, C_COUNT, 1);
 	if (c == NULL) {
 		return NULL;
 	}
+	c->base.outputs[0].name = XRT_OUTPUT_NAME_TOUCH_HAPTIC;
+	c->base.set_output = ctl_set_output;
 	c->index = index;
 	// the Crystal controller model: tip -> raw (inverse of "tip"), raw -> openxr_grip / openxr_aim
 	const float mx = left ? 1.0f : -1.0f;
@@ -396,9 +481,6 @@ ctl_create(int index)
 	c->base.device_type = left ? XRT_DEVICE_TYPE_LEFT_HAND_CONTROLLER : XRT_DEVICE_TYPE_RIGHT_HAND_CONTROLLER;
 	snprintf(c->base.str, XRT_DEVICE_NAME_LEN, "Pimax Crystal %s Controller", left ? "Left" : "Right");
 	snprintf(c->base.serial, XRT_DEVICE_NAME_LEN, "pimax-crystal-ctrl-%s", left ? "left" : "right");
-	size_t profiles = 0;
-	c->base.binding_profiles = pimax_ctrl_binding_profiles(left, &profiles);
-	c->base.binding_profile_count = profiles;
 	c->base.supported.orientation_tracking = true;
 	c->base.supported.position_tracking = true;
 	c->base.supported.battery_status = true;
@@ -408,6 +490,26 @@ ctl_create(int index)
 bool
 pimax_poseshm_create(struct xrt_device **out_head, struct xrt_device *out_ctrls[2])
 {
+	// upstream Monado (d960dc2a2): a tracking origin carries an id and must be added before its devices; the static
+	// one gets its id here, once (its name and type as initialised above)
+	if (g_origin.id.val == 0) {
+		u_tracking_origin_init(&g_origin, XRT_TRACKING_TYPE_OTHER, "%s", g_origin.name);
+		// The original Crystal's poses are floor-relative: the origin stays at the floor (identity, as initialised).
+		// pibridge-headtrack's are relative to the start head: the app says how high that is above the floor
+		// (PIBRIDGE_LOCAL_ABOVE_STAGE_M, the eye height), as Monado's own drivers lift theirs by 1.6 m. The lift is
+		// applied by pimax_stage_apply (not the origin's initial_offset, which the space overseer copies once): the
+		// room stage replaces it once the room map has placed the room (pimax_stage.h), and the stage carries the
+		// floor itself.
+		float lift = 0.0f;
+		if (const char *las = getenv("PIBRIDGE_LOCAL_ABOVE_STAGE_M"); las != NULL && las[0] != '\0') {
+			const float h = strtof(las, NULL);
+			if (h >= 0.5f && h <= 2.5f) {
+				lift = h;
+				U_LOG_I("PiBridge pose shm: the tracker origin %.2f m above the STAGE floor until a room stage", h);
+			}
+		}
+		pimax_stage_init(lift);
+	}
 	struct xrt_device *head = U_DEVICE_ALLOCATE(struct xrt_device, U_DEVICE_ALLOC_TRACKING_NONE, 1, 0);
 	if (head == NULL) {
 		return false;
@@ -418,7 +520,7 @@ pimax_poseshm_create(struct xrt_device **out_head, struct xrt_device *out_ctrls[
 	head->tracking_origin = &g_origin;
 	head->name = XRT_DEVICE_GENERIC_HMD;
 	head->device_type = XRT_DEVICE_TYPE_GENERIC_TRACKER; // not the head role: the Pimax HMD is (this is its pose)
-	snprintf(head->str, XRT_DEVICE_NAME_LEN, "Pimax Crystal head (its own inside-out)");
+	snprintf(head->str, XRT_DEVICE_NAME_LEN, "PiBridge head (pose shared memory)");
 	snprintf(head->serial, XRT_DEVICE_NAME_LEN, "pimax-crystal-head");
 	head->supported.orientation_tracking = true;
 	head->supported.position_tracking = true;

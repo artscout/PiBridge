@@ -15,10 +15,10 @@ add_library(pibridge_app_core STATIC
     src/core/apps_vdf.cpp src/core/apps_steam.cpp src/core/apps_own.cpp src/core/apps_launch.cpp src/core/apps_launch.h
     src/core/apps_runtime.cpp src/core/apps_runtime.h src/core/monado_devices.cpp src/core/monado_devices.h
     src/core/runner.h src/core/state.h
-    src/core/rec_setup.cpp src/core/rec_setup.h src/core/rec_steps.cpp src/core/rec_steps.h
+    src/core/dev_options.cpp src/core/dev_options.h src/core/rec_setup.cpp src/core/rec_setup.h src/core/rec_steps.cpp src/core/rec_steps.h
     src/core/rec_check.cpp src/core/rec_check.h src/core/rec_session.cpp src/core/rec_session.h
     src/core/roomsetup.cpp src/core/roomsetup.h src/core/inside_out.cpp src/core/inside_out.h src/core/io_session.cpp src/core/io_session.h
-    src/core/monado_build.cpp src/core/monado_build.h src/core/anchor_offset.cpp src/core/anchor_offset.h src/core/roommap_link.cpp src/core/roommap_link.h src/core/vr_backend.cpp src/core/vr_backend.h src/core/openxr_runtime.cpp src/core/openxr_runtime.h src/core/steamvr_drivers.cpp src/core/steamvr_drivers.h
+    src/core/monado_build.cpp src/core/monado_build.h src/core/anchor_offset.cpp src/core/anchor_offset.h src/core/roommap_link.cpp src/core/roommap_link.h src/core/vr_backend.cpp src/core/vr_backend.h src/core/openxr_runtime.cpp src/core/openxr_runtime.h src/core/openvr_runtime.cpp src/core/openvr_runtime.h src/core/steamvr_drivers.cpp src/core/steamvr_drivers.h
     src/core/device_info.cpp src/core/device_info.h src/core/sound_test.cpp src/core/sound_test.h
     src/core/vr_backgrounds.cpp src/core/vr_backgrounds.h src/core/vr_panel.cpp src/core/vr_panel.h
     src/core/overlay_control.cpp src/core/overlay_control.h
@@ -46,7 +46,7 @@ add_executable(pibridge-app
     src/pages/room.cpp src/pages/room.h src/pages/help_window.cpp src/pages/help_window.h
     src/pages/vrhome.cpp src/pages/vrhome.h
     src/pages/sound_tests.cpp src/pages/sound_tests.h
-    src/pages/display.cpp src/pages/display.h src/pages/recording.cpp src/pages/recording.h
+    src/pages/display.cpp src/pages/display.h src/pages/recording.cpp src/pages/recording.h src/pages/developer.cpp src/pages/developer.h
     src/pages/record_card.cpp src/pages/record_card.h
     src/qv/preview.cpp src/qv/preview.h src/qv/layerinstall.cpp)
 set_target_properties(pibridge-app PROPERTIES OUTPUT_NAME pibridge)

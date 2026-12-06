@@ -18,6 +18,13 @@
 
 namespace pibridge::app {
 
+// The VR API a game ships, from its install folder: an OpenXR loader (openxr_loader.dll, libopenxr_loader.so), the
+// SteamVR API (openvr_api.dll, libopenvr_api.so), both, or neither found (a non-VR game, or one not looked at).
+enum class SteamVrApi { Unknown, OpenXr, OpenVr, Both };
+QString steamVrApiWord(SteamVrApi a); // "OpenXR" / "OpenVR" / "OpenXR + OpenVR" / ""
+// Looks through `installDir` (five folders deep, at most 20000 entries); Unknown for a missing folder.
+SteamVrApi steamVrApiOf(const QString& installDir);
+
 struct SteamGame {
     QString appId;      // "620980"
     QString name;       // "Beat Saber"
@@ -26,6 +33,7 @@ struct SteamGame {
     bool vr = false;       // SteamVR lists it as a VR app (or a VR overlay)
     QString cover;         // a cover image file, "" when Steam has none cached
     bool coverPortrait = false; // the cover is a 2:3 capsule (else a wide header)
+    SteamVrApi api = SteamVrApi::Unknown; // looked up for the VR games (and all of them when SteamVR's list is missing)
 };
 
 struct SteamLibrary {

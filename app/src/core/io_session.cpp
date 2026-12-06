@@ -19,6 +19,7 @@
 #include <csignal>
 #include <unistd.h>
 
+#include "openvr_runtime.h"
 #include "paths.h"
 #include "steamvr.h"
 #include "system.h"
@@ -268,6 +269,43 @@ IoSessionControl::Deps IoSessionControl::realDeps(IoVariant v, Conf& conf, IoLin
         return f.open(QIODevice::ReadOnly) ? homeStateOf(f.readAll(), pid) : QString();
     };
     d.takeWorldReturn = [] { return QFile::remove(worldReturnPath()); };
+    d.openVrClientDir = [&conf](const QString& monado) {
+        conf.reload();
+        return sessionOpenVrDirFor(monado, conf.value("openvr_client", QStringLiteral("xrizer")),
+                                   QCoreApplication::applicationDirPath());
+    };
+    d.openVrRuntime = [clientDir = d.openVrClientDir](bool on, const QString& monado) {
+        // Steam games with the SteamVR API start on this Monado: its OpenVR client goes first in openvrpaths.vrpath,
+        // copied under the home folder first (the Steam Linux Runtime container sees no /usr of ours)
+        const QString stage = openVrStageDir();
+        const QString vrpath = openVrPathsFile();
+        if (!on) {
+            const QString steamVr = QDir::homePath() + QStringLiteral("/.local/share/Steam/steamapps/common/SteamVR");
+            const bool haveSteamVr = QFileInfo(steamVr + QStringLiteral("/bin/vrstartup.sh")).isFile();
+            if (auto r = dropOpenVrRuntime(vrpath, stage, haveSteamVr ? steamVr : QString()); !r) {
+                std::fprintf(stderr, "pibridge: openvrpaths.vrpath: %s\n", qPrintable(r.error()));
+            }
+            return;
+        }
+        const QString src = clientDir(monado);
+        if (src.isEmpty()) {
+            std::fprintf(stderr, "pibridge: no OpenVR client for Monado (xrizer, or st-openvr in the build): Steam "
+                                 "games with the SteamVR API stay on SteamVR\n");
+            return;
+        }
+        const auto staged = stageMonadoOpenVr(src, stage);
+        if (!staged) {
+            std::fprintf(stderr, "pibridge: the OpenVR client not copied: %s\n", qPrintable(staged.error()));
+            return;
+        }
+        if (auto r = setOpenVrRuntime(vrpath, *staged); !r) {
+            std::fprintf(stderr, "pibridge: openvrpaths.vrpath: %s\n", qPrintable(r.error()));
+        } else {
+            std::fprintf(stderr, "pibridge: openvrpaths.vrpath runtime: the OpenVR client (%s, from %s)\n",
+                         qPrintable(*staged), qPrintable(src));
+        }
+    };
+    d.openVrRuntime(false, {}); // a session that ended without its restore (a crash) left it first: SteamVR back
     d.vrserverRunning = [links] {
         return links.steamvrRunning ? links.steamvrRunning() : processRunning(QStringLiteral("vrserver"));
     };
@@ -576,6 +614,7 @@ bool IoSessionControl::start() {
     startError_.clear();
     driverNote_.clear();
     homeTried_ = false;
+    openVrSet_ = false;
     homePid_ = 0;
     homeExited_ = false;
     homeYielded_ = false;
@@ -799,6 +838,10 @@ void IoSessionControl::tick() {
         emit changed();
         return;
     }
+    if (session_->state() == RecState::Recording && !openVrSet_ && d_.openVrRuntime) {
+        d_.openVrRuntime(true, setup_.monado.path); // before the home: a game started from it may be OpenVR
+        openVrSet_ = true;
+    }
     if (session_->state() == RecState::Recording && !homeTried_) {
         startXrOverlay();
         startHome();
@@ -815,6 +858,10 @@ void IoSessionControl::tick() {
     if (!session_->active()) {
         stopHome(false); // Monado ended by itself: the home goes too
         stopXrOverlay();
+        if (openVrSet_ && d_.openVrRuntime) {
+            d_.openVrRuntime(false, setup_.monado.path);
+            openVrSet_ = false;
+        }
     }
     if (homePid_ > 0 && homeTermMs_ >= 0 && !homeKilled_ && now - homeTermMs_ >= kRecOtherTermMs) {
         d_.procs->signal(homePid_, SIGKILL); // that PID only
@@ -991,7 +1038,15 @@ void IoSessionControl::startRoom() {
         // PiBridge (2026-12-05): then the gated drift estimator (pooled 4-s fits every 5 s, consensus, plausibility;
         // applied about the head at a fraction of its own turn): Basalt's yaw drift (0.6-1.7 deg/min) and the
         // position drift it brings. PIBRIDGE_ROOM_FOLLOW=0 in the extra environment turns it off (docs/pibridge-roommap.md).
+        // 2026-12-06: a DRY RUN by default (the estimator logs its decisions, writes nothing): the first session in
+        // which its fits passed the gates wrote 8 corrections in 75 s whose yaw wandered -0.3..-1.7 deg and back to
+        // +2.5 deg within 3 min (the fix's own scatter, not a drift) and the applier turned them into the world
+        // moving while the head moved ("the environment rides along with the head"). PIBRIDGE_ROOM_TRACK=1 in the
+        // extra environment makes it write again, once the dry runs show the estimate holds.
         spec.args << QStringLiteral("--track");
+        if (!setup_.extraEnv.contains(QStringLiteral("PIBRIDGE_ROOM_TRACK=1"))) {
+            spec.args << QStringLiteral("--dry-run");
+        }
     }
     // the room tool's own switches from the extra environment (PIBRIDGE_ROOM_FOLLOW, PIBRIDGE_ROOM_FOLLOW_TAU, ...)
     for (const QString& w : setup_.extraEnv) {
@@ -1109,6 +1164,10 @@ QString IoSessionControl::runtimeJson() const {
     return runtimeJson_;
 }
 
+QString IoSessionControl::monadoOpenVrDir() const {
+    return d_.openVrClientDir ? d_.openVrClientDir(setup_.monado.path) : monadoOpenVrDirFor(setup_.monado.path);
+}
+
 MonadoReadiness IoSessionControl::monadoReadiness() const {
     MonadoInputs in;
     in.runtimeJson = runtimeJson_;
@@ -1152,6 +1211,10 @@ void IoSessionControl::shutdown() {
     if (session_) {
         session_->shutdown();
     }
+    if (openVrSet_ && d_.openVrRuntime) {
+        d_.openVrRuntime(false, setup_.monado.path);
+        openVrSet_ = false;
+    }
     if (d_.variant == IoVariant::SteamVr) {
         restoreDrivers();
     }
@@ -1159,12 +1222,31 @@ void IoSessionControl::shutdown() {
     endMarker();
 }
 
+IoSessionControl* TrackingRuntime::monadoControl() const {
+    if (direct_ && direct_->active()) {
+        return direct_;
+    }
+    if (tracking_.variant() == IoVariant::MonadoDirect) {
+        return &tracking_;
+    }
+    return direct_;
+}
+
 AppTarget TrackingRuntime::target() const {
+    if (tracking_.variant() == IoVariant::MonadoDirect) {
+        return AppTarget::Monado; // the Monado backend: its main session runs Monado directly
+    }
     return direct_ && direct_->active() ? AppTarget::Monado : AppTarget::SteamVr;
 }
 
 MonadoReadiness TrackingRuntime::monado() const {
-    return direct_ ? direct_->monadoReadiness() : MonadoReadiness{};
+    const IoSessionControl* c = monadoControl();
+    return c ? c->monadoReadiness() : MonadoReadiness{};
+}
+
+bool TrackingRuntime::monadoOpenVr() const {
+    const IoSessionControl* c = monadoControl();
+    return c && !c->monadoOpenVrDir().isEmpty();
 }
 
 bool TrackingRuntime::steamVrThroughTracking() const {
@@ -1173,7 +1255,7 @@ bool TrackingRuntime::steamVrThroughTracking() const {
 }
 
 bool TrackingRuntime::startTracking(QString* why) {
-    IoSessionControl* c = target() == AppTarget::Monado ? direct_ : &tracking_;
+    IoSessionControl* c = target() == AppTarget::Monado ? monadoControl() : &tracking_;
     if (!c) {
         return false;
     }

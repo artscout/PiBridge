@@ -1,4 +1,5 @@
 // Copyright 2019-2023, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -32,6 +33,23 @@ gui_ogl_draw_image(uint32_t width, uint32_t height, uint32_t tex_id, float scale
  */
 void
 gui_ogl_draw_background(uint32_t width, uint32_t height, uint32_t tex_id, bool rotate_180, bool flip_y);
+
+/*!
+ * Draw the given texture to the background of the current OS window, scaled
+ * to fit inside of the given rectangle keeping the aspect ratio and centered.
+ *
+ * @ingroup gui
+ */
+void
+gui_ogl_draw_background_rect(uint32_t width,
+                             uint32_t height,
+                             uint32_t tex_id,
+                             bool rotate_180,
+                             bool flip_y,
+                             float min_x,
+                             float min_y,
+                             float max_x,
+                             float max_y);
 
 
 #ifdef __cplusplus

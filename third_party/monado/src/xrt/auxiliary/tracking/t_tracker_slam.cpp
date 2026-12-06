@@ -25,7 +25,7 @@
 #include "math/m_filter_fifo.h"
 #include "math/m_filter_one_euro.h"
 #include "math/m_predict.h"
-#include "math/m_relation_history.h"
+#include "math/m_relation_history.hpp"
 #include "math/m_space.h"
 #include "math/m_vec3.h"
 
@@ -40,6 +40,7 @@
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/version.hpp>
 
+#include <array>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -226,8 +227,10 @@ struct TrajectoryWriter : public CSVWriter<xrt_pose_sample>
 {
 	TrajectoryWriter(const string &dir, const string &fn, bool e) : CSVWriter<xrt_pose_sample>(dir, fn, e)
 	{
-		column_names = {"timestamp [ns]", "p_RS_R_x [m]", "p_RS_R_y [m]", "p_RS_R_z [m]",
-		                "q_RS_w []",      "q_RS_x []",    "q_RS_y []",    "q_RS_z []"};
+		column_names = {
+		    "timestamp [ns]", "p_RS_R_x [m]", "p_RS_R_y [m]", "p_RS_R_z [m]",
+		    "q_RS_w []",      "q_RS_x []",    "q_RS_y []",    "q_RS_z []",
+		};
 	}
 };
 
@@ -270,11 +273,13 @@ struct TrackerSlam
 	struct vit_tracker_extension_set exts; //!< VIT tracker supported extensions
 	struct vit_tracker *tracker;           //!< Pointer to the tracker created by the loaded VIT system;
 
-	struct xrt_slam_sinks sinks = {};                       //!< Pointers to the sinks below
-	struct xrt_frame_sink cam_sinks[XRT_TRACKING_MAX_CAMS]; //!< Sends camera frames to the SLAM system
-	struct xrt_imu_sink imu_sink = {};                      //!< Sends imu samples to the SLAM system
-	struct xrt_pose_sink gt_sink = {};                      //!< Register groundtruth trajectory for stats
-	struct xrt_hand_masks_sink hand_masks_sink = {};        //!< Register latest masks to ignore
+	struct xrt_slam_sinks sinks = {};                                //!< Pointers to the sinks below
+	struct xrt_frame_sink cam_sinks[XRT_TRACKING_MAX_FRAME_SOURCES]; //!< Sends camera frames to the SLAM system
+	struct xrt_imu_sink imu_sink = {};                               //!< Sends imu samples to the SLAM system
+	struct xrt_pose_sink gt_sink = {};                               //!< Register groundtruth trajectory for stats
+
+	//! Mask sinks
+	struct xrt_device_masks_sink mask_sinks[XRT_TRACKING_MAX_MASK_SINKS] = {};
 
 	bool submit;        //!< Whether to submit data pushed to sinks to the SLAM tracker
 	uint32_t cam_count; //!< Number of cameras used for tracking
@@ -287,10 +292,13 @@ struct TrackerSlam
 	struct openvr_tracker *ovr_tracker;    //!< OpenVR lighthouse tracker
 
 	// Used mainly for checking that the timestamps come in order
-	timepoint_ns last_imu_ts;                     //!< Last received IMU sample timestamp
-	vector<timepoint_ns> last_cam_ts;             //!< Last received image timestamp per cam
-	struct xrt_hand_masks_sample last_hand_masks; //!< Last received hand masks info
-	Mutex last_hand_masks_mutex;                  //!< Mutex for @ref last_hand_masks
+	timepoint_ns last_imu_ts;         //!< Last received IMU sample timestamp
+	vector<timepoint_ns> last_cam_ts; //!< Last received image timestamp per cam
+
+	//! Mutex for @ref last_masks
+	Mutex last_masks_mutex;
+	//! Last received masks info
+	std::array<struct xrt_device_masks_sample, XRT_TRACKING_MAX_MASK_SINKS> last_masks;
 
 	// Prediction
 
@@ -772,12 +780,10 @@ flush_poses(TrackerSlam &t)
 		xrt_vec3 nvel{data.vx, data.vy, data.vz};
 
 		// Last relation
-		xrt_space_relation lr = XRT_SPACE_RELATION_ZERO;
-		int64_t lts;
-		t.slam_rels.get_latest(&lts, &lr);
-		xrt_quat lrot = lr.pose.orientation;
+		auto latest = t.slam_rels.getLatest().value_or(math::RelationHistoryEntry{});
+		xrt_quat lrot = latest.relation.pose.orientation;
 
-		double dt = time_ns_to_s(nts - lts);
+		double dt = time_ns_to_s(nts - latest.timestamp);
 
 		SLAM_TRACE("Dequeued SLAM pose ts=%ld p=[%f,%f,%f] r=[%f,%f,%f,%f]", //
 		           nts, data.px, data.py, data.pz, data.ox, data.oy, data.oz, data.ow);
@@ -791,7 +797,7 @@ flush_poses(TrackerSlam &t)
 
 		// Push to relationship history unless we are debugging prediction
 		if (t.dbg_pred_counter % t.dbg_pred_every == 0) {
-			t.slam_rels.push(rel, nts);
+			t.slam_rels.pushOrUpdate({rel, nts}, false);
 		}
 		t.dbg_pred_counter = (t.dbg_pred_counter + 1) % t.dbg_pred_every;
 
@@ -824,15 +830,17 @@ predict_pose(TrackerSlam &t, timepoint_ns when_ns, struct xrt_space_relation *ou
 	SLAM_DASSERT(valid_pred_type, "Invalid prediction type (%d)", t.pred_type);
 
 	// Get last relation computed purely from SLAM data
-	xrt_space_relation rel{};
-	int64_t rel_ts;
-	bool empty = !t.slam_rels.get_latest(&rel_ts, &rel);
+	auto latest = t.slam_rels.getLatest();
+	bool empty = !latest.has_value();
 
 	// Stop if there is no previous relation to use for prediction
 	if (empty) {
 		out_relation->relation_flags = XRT_SPACE_RELATION_BITMASK_NONE;
 		return;
 	}
+
+	auto &rel = latest->relation;
+	const auto rel_ts = latest->timestamp;
 
 	// Use only last SLAM pose without prediction if PREDICTION_NONE
 	if (t.pred_type == SLAM_PRED_NONE) {
@@ -843,7 +851,9 @@ predict_pose(TrackerSlam &t, timepoint_ns when_ns, struct xrt_space_relation *ou
 	// Use only SLAM data if asking for an old point in time or PREDICTION_SP_SO_SA_SL
 	SLAM_DASSERT_(rel_ts < INT64_MAX);
 	if (t.pred_type == SLAM_PRED_POSE_ONLY || when_ns <= (int64_t)rel_ts) {
-		t.slam_rels.get(when_ns, out_relation);
+		math::RelationHistoryEntry entry{};
+		t.slam_rels.get(when_ns, entry);
+		*out_relation = entry.relation;
 		return;
 	}
 
@@ -911,8 +921,11 @@ filter_pose(TrackerSlam &t, timepoint_ns when_ns, struct xrt_space_relation *out
 
 		if (out_relation->relation_flags & XRT_SPACE_RELATION_ORIENTATION_VALID_BIT) {
 			// Don't save w component as we can retrieve it knowing these are (almost) unit quaternions
-			xrt_vec3 rot = {out_relation->pose.orientation.x, out_relation->pose.orientation.y,
-			                out_relation->pose.orientation.z};
+			xrt_vec3 rot = {
+			    out_relation->pose.orientation.x,
+			    out_relation->pose.orientation.y,
+			    out_relation->pose.orientation.z,
+			};
 			m_ff_vec3_f32_push(t.filter.rot_ff, &rot, when_ns);
 		}
 
@@ -1200,16 +1213,20 @@ t_slam_gt_sink_push(struct xrt_pose_sink *sink, xrt_pose_sample *sample)
 	xrt_sink_push_pose(t.euroc_recorder->gt, sample);
 }
 
-//! Receive and register masks to use in the next image
-extern "C" void
-t_slam_hand_mask_sink_push(struct xrt_hand_masks_sink *sink, struct xrt_hand_masks_sample *hand_masks)
-{
-	XRT_TRACE_MARKER();
+#define DEFINE_MASK_PUSH(idx)                                                                                          \
+	extern "C" void t_slam_mask_sink_push_##idx(struct xrt_device_masks_sink *sink,                                \
+	                                            struct xrt_device_masks_sample *device_masks)                      \
+	{                                                                                                              \
+		XRT_TRACE_MARKER();                                                                                    \
+                                                                                                                       \
+		auto &t = *container_of(sink, TrackerSlam, mask_sinks[idx]);                                           \
+		unique_lock lock(t.last_masks_mutex);                                                                  \
+		t.last_masks[idx] = *device_masks;                                                                     \
+	}
 
-	auto &t = *container_of(sink, TrackerSlam, hand_masks_sink);
-	unique_lock lock(t.last_hand_masks_mutex);
-	t.last_hand_masks = *hand_masks;
-}
+XRT_TRACKING_FOR_EACH_MASK_SINK(DEFINE_MASK_PUSH)
+
+#undef DEFINE_MASK_PUSH
 
 //! Receive and send IMU samples to the external SLAM system
 extern "C" void
@@ -1307,30 +1324,35 @@ receive_frame(TrackerSlam &t, struct xrt_frame *frame, uint32_t cam_index)
 	default: SLAM_ERROR("Unknown image format"); return;
 	}
 
-	xrt_hand_masks_sample hand_masks{};
+	std::array<struct xrt_device_masks_sample, XRT_TRACKING_MAX_MASK_SINKS> mask_samples;
 	{
-		unique_lock lock(t.last_hand_masks_mutex);
-		hand_masks = t.last_hand_masks;
+		unique_lock masks_lock(t.last_masks_mutex);
+		// Copy only what we need
+		for (uint32_t sink = 0; sink < XRT_TRACKING_MAX_MASK_SINKS; sink++) {
+			mask_samples[sink].views[cam_index] = t.last_masks[sink].views[cam_index];
+		}
 	}
 
-	auto &view = hand_masks.views[cam_index];
 	std::vector<vit_mask_t> masks;
-	if (view.enabled) {
-		for (auto &hand : view.hands) {
-			if (!hand.enabled) {
+
+	for (auto &mask_sample : mask_samples) {
+		auto &device_view = mask_sample.views[cam_index];
+		for (auto &device : device_view.devices) {
+			if (!device.enabled) {
 				continue;
 			}
+
 			vit_mask_t mask{};
-			mask.x = hand.rect.x;
-			mask.y = hand.rect.y;
-			mask.w = hand.rect.w;
-			mask.h = hand.rect.h;
+			mask.x = device.rect.x;
+			mask.y = device.rect.y;
+			mask.w = device.rect.w;
+			mask.h = device.rect.h;
 			masks.push_back(mask);
 		}
-
-		sample.mask_count = masks.size();
-		sample.masks = masks.empty() ? nullptr : masks.data();
 	}
+
+	sample.mask_count = masks.size();
+	sample.masks = masks.empty() ? nullptr : masks.data();
 
 	{
 		XRT_TRACE_IDENT(slam_push);
@@ -1347,12 +1369,12 @@ receive_frame(TrackerSlam &t, struct xrt_frame *frame, uint32_t cam_index)
 		xrt_sink_push_frame(t.euroc_recorder->cams[cam_id], frame);                                            \
 	}
 
-XRT_TRACKING_FOR_EACH_CAM(DEFINE_RECEIVE_CAM)
+XRT_TRACKING_FOR_EACH_FRAME_SOURCE(DEFINE_RECEIVE_CAM)
 
 #define USE_RECEIVE_CAM(cam_id) t_slam_receive_cam##cam_id,
 
-void (*t_slam_receive_cam[XRT_TRACKING_MAX_CAMS])(xrt_frame_sink *,
-                                                  xrt_frame *) = {XRT_TRACKING_FOR_EACH_CAM(USE_RECEIVE_CAM)};
+void (*t_slam_receive_cam[XRT_TRACKING_MAX_FRAME_SOURCES])(xrt_frame_sink *, xrt_frame *) = {
+    XRT_TRACKING_FOR_EACH_FRAME_SOURCE(USE_RECEIVE_CAM)};
 
 
 extern "C" void
@@ -1422,13 +1444,12 @@ t_slam_get_latest_pose(struct xrt_tracked_slam *xts, int64_t *out_ts_ns, struct 
 {
 	auto &t = *container_of(xts, TrackerSlam, base);
 	flush_poses(t);
-	int64_t ts = 0;
-	xrt_space_relation rel = XRT_SPACE_RELATION_ZERO;
-	if (!t.slam_rels.get_latest(&ts, &rel)) {
+	const auto latest = t.slam_rels.getLatest();
+	if (!latest.has_value()) {
 		return false;
 	}
-	*out_ts_ns = ts;
-	*out_relation = rel;
+	*out_ts_ns = latest->timestamp;
+	*out_relation = latest->relation;
 	return true;
 }
 
@@ -1537,8 +1558,13 @@ t_slam_create(struct xrt_frame_context *xfctx,
 	t.gt_sink.push_pose = t_slam_gt_sink_push;
 	t.sinks.gt = &t.gt_sink;
 
-	t.hand_masks_sink.push_hand_masks = t_slam_hand_mask_sink_push;
-	t.sinks.hand_masks = &t.hand_masks_sink;
+#define COPY_MASK_SINKS(idx)                                                                                           \
+	t.mask_sinks[idx].push_device_masks = t_slam_mask_sink_push_##idx;                                             \
+	t.sinks.masks[idx] = &t.mask_sinks[idx];
+
+	XRT_TRACKING_FOR_EACH_MASK_SINK(COPY_MASK_SINKS)
+
+#undef COPY_MASK_SINKS
 
 	t.submit = config->submit_from_start;
 	t.cam_count = config->cam_count;
@@ -1552,7 +1578,9 @@ t_slam_create(struct xrt_frame_context *xfctx,
 
 	t.last_imu_ts = INT64_MIN;
 	t.last_cam_ts = vector<timepoint_ns>(t.cam_count, INT64_MIN);
-	t.last_hand_masks = xrt_hand_masks_sample{};
+	for (auto &last_mask : t.last_masks) {
+		last_mask = xrt_device_masks_sample{};
+	}
 
 	t.pred_type = config->prediction;
 

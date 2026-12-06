@@ -1,5 +1,5 @@
 // Copyright 2019-2023, Collabora, Ltd.
-// Copyright 2024-2025, NVIDIA CORPORATION.
+// Copyright 2024-2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -21,6 +21,7 @@ extern "C" {
 
 struct xrt_instance;
 struct xrt_system_devices;
+struct gui_program;
 
 struct u_debug_gui;
 
@@ -50,6 +51,12 @@ struct u_debug_gui_create_info
 	char window_title[U_DEBUG_GUI_WINDOW_TITLE_MAX];
 
 	enum u_debug_gui_open open;
+
+	/*!
+	 * Creates and pushes the first scene, called on the debug gui thread.
+	 * If NULL the regular debug scene is used.
+	 */
+	void (*create_scene)(struct gui_program *p);
 };
 
 /*!

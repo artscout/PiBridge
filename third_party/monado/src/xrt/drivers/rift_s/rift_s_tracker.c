@@ -231,7 +231,7 @@ rift_s_create_slam_tracker(struct rift_s_tracker *t, struct xrt_frame_context *x
 static int
 rift_s_create_hand_tracker(struct rift_s_tracker *t,
                            struct xrt_frame_context *xfctx,
-                           struct xrt_hand_masks_sink *masks_sink,
+                           struct xrt_device_masks_sink *masks_sink,
                            struct xrt_slam_sinks **out_sinks,
                            struct xrt_device **out_device)
 {
@@ -351,12 +351,12 @@ rift_s_tracker_create(struct xrt_tracking_origin *origin,
 	math_pose_transform(&left_cam_from_device, &t->device_from_imu, &t->left_cam_from_imu);
 
 	// Decide whether to initialize the SLAM tracker
-	bool slam_wanted = debug_get_bool_option_rift_s_slam();
-	bool slam_enabled = slam_supported && slam_wanted;
+	const bool slam_wanted = debug_get_bool_option_rift_s_slam();
+	const bool slam_enabled = slam_supported && slam_wanted;
 
 	// Decide whether to initialize the hand tracker
-	bool hand_wanted = debug_get_bool_option_rift_s_handtracking();
-	bool hand_enabled = hand_supported && hand_wanted;
+	const bool hand_wanted = debug_get_bool_option_rift_s_handtracking();
+	const bool hand_enabled = hand_supported && hand_wanted;
 
 	t->tracking.slam_enabled = slam_enabled;
 	t->tracking.hand_enabled = hand_enabled;
@@ -403,21 +403,20 @@ rift_s_tracker_create(struct xrt_tracking_origin *origin,
 	// Initialize hand tracker
 	struct xrt_slam_sinks *hand_sinks = NULL;
 	struct xrt_device *hand_device = NULL;
-	struct xrt_hand_masks_sink *masks_sink = slam_sinks ? slam_sinks->hand_masks : NULL;
+	struct xrt_device_masks_sink *masks_sink = slam_sinks ? slam_sinks->masks[0] : NULL;
 	if (t->tracking.hand_enabled) {
 		int hand_status = rift_s_create_hand_tracker(t, xfctx, masks_sink, &hand_sinks, &hand_device);
 		if (hand_status != 0 || hand_sinks == NULL || hand_device == NULL) {
 			RIFT_S_WARN("Unable to setup the hand tracker");
 
 			// Disable hand tracking since it failed to init
-			hand_enabled = false;
 			t->tracking.hand_enabled = false;
 		}
 	}
 
 	// Setup sinks depending on tracking configuration
 	struct xrt_slam_sinks entry_sinks = {0};
-	if (slam_enabled && hand_enabled) {
+	if (slam_sinks && hand_sinks) {
 		struct xrt_frame_sink *entry_cam0_sink = NULL;
 		struct xrt_frame_sink *entry_cam1_sink = NULL;
 
@@ -427,9 +426,9 @@ rift_s_tracker_create(struct xrt_tracking_origin *origin,
 		entry_sinks = *slam_sinks;
 		entry_sinks.cams[0] = entry_cam0_sink;
 		entry_sinks.cams[1] = entry_cam1_sink;
-	} else if (slam_enabled) {
+	} else if (slam_sinks) {
 		entry_sinks = *slam_sinks;
-	} else if (hand_enabled) {
+	} else if (hand_sinks) {
 		entry_sinks = *hand_sinks;
 	} else {
 		entry_sinks = (struct xrt_slam_sinks){0};

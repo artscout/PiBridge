@@ -19,7 +19,7 @@
 
 #include "xrt/xrt_prober.h"
 
-#include "os/os_hid.h"
+#include "hid/h_hid.h"
 #include "os/os_time.h"
 #include "os/os_threading.h"
 #include "xrt/xrt_byte_order.h"
@@ -36,6 +36,7 @@
 #include "util/u_logging.h"
 #include "util/u_linux.h"
 #include "util/u_trace_marker.h"
+#include "util/u_tracking_origin.h"
 #include "util/u_var.h"
 
 #include "hydra_interface.h"
@@ -154,8 +155,8 @@ struct hydra_device;
 struct hydra_system
 {
 	struct xrt_tracking_origin base;
-	struct os_hid_device *data_hid;
-	struct os_hid_device *command_hid;
+	struct h_hid_device *data_hid;
+	struct h_hid_device *command_hid;
 
 	struct os_thread_helper usb_thread;
 
@@ -373,8 +374,8 @@ hydra_system_read_data_hid(struct hydra_system *hs)
 	assert(hs);
 	uint8_t buffer[128];
 
-	int ret = os_hid_read(hs->data_hid, buffer, sizeof(buffer),
-	                      20); // 20ms is a generous number above the 16.66ms we expect to receive reports at (60hz)
+	int ret = h_hid_read(hs->data_hid, buffer, sizeof(buffer),
+	                     20); // 20ms is a generous number above the 16.66ms we expect to receive reports at (60hz)
 
 	timepoint_ns now = os_monotonic_get_ns();
 
@@ -435,11 +436,11 @@ hydra_system_enter_motion_control(struct hydra_system *hs, timepoint_ns now)
 	         "attempt %d",
 	         hs->motion_attempt_number);
 
-	os_hid_set_feature(hs->command_hid, HYDRA_REPORT_START_MOTION, sizeof(HYDRA_REPORT_START_MOTION));
+	h_hid_set_feature(hs->command_hid, HYDRA_REPORT_START_MOTION, sizeof(HYDRA_REPORT_START_MOTION));
 
 	// Doing a throwaway get-feature now.
 	uint8_t buf[91] = {0};
-	os_hid_get_feature(hs->command_hid, 0, buf, sizeof(buf));
+	h_hid_get_feature(hs->command_hid, 0, buf, sizeof(buf));
 
 	hydra_sm_transition(&hs->sm, HYDRA_SM_LISTENING_AFTER_SET_FEATURE, now);
 }
@@ -647,16 +648,16 @@ hydra_system_remove_child(struct hydra_system *hs, struct hydra_device *hd)
 			         "Sending command to re-enter gamepad mode "
 			         "and pausing while it takes effect.");
 
-			os_hid_set_feature(hs->command_hid, HYDRA_REPORT_START_GAMEPAD,
-			                   sizeof(HYDRA_REPORT_START_GAMEPAD));
+			h_hid_set_feature(hs->command_hid, HYDRA_REPORT_START_GAMEPAD,
+			                  sizeof(HYDRA_REPORT_START_GAMEPAD));
 			os_nanosleep(2 * 1000 * 1000 * 1000);
 		}
 		if (hs->data_hid != NULL) {
-			os_hid_destroy(hs->data_hid);
+			h_hid_destroy(hs->data_hid);
 			hs->data_hid = NULL;
 		}
 		if (hs->command_hid != NULL) {
-			os_hid_destroy(hs->command_hid);
+			h_hid_destroy(hs->command_hid);
 			hs->command_hid = NULL;
 		}
 		free(hs);
@@ -686,46 +687,6 @@ hydra_device_destroy(struct xrt_device *xdev)
 		(hd->base.inputs[HYDRA_INDEX_##NAME].name = XRT_INPUT_HYDRA_##NAME);                                   \
 	} while (0)
 
-static struct xrt_binding_input_pair touch_inputs[19] = {
-    {XRT_INPUT_TOUCH_X_CLICK, XRT_INPUT_HYDRA_2_CLICK},
-    {XRT_INPUT_TOUCH_X_TOUCH, XRT_INPUT_HYDRA_2_CLICK},
-    {XRT_INPUT_TOUCH_Y_CLICK, XRT_INPUT_HYDRA_4_CLICK},
-    {XRT_INPUT_TOUCH_Y_TOUCH, XRT_INPUT_HYDRA_4_CLICK},
-    {XRT_INPUT_TOUCH_MENU_CLICK, XRT_INPUT_HYDRA_MIDDLE_CLICK},
-    {XRT_INPUT_TOUCH_A_CLICK, XRT_INPUT_HYDRA_1_CLICK},
-    {XRT_INPUT_TOUCH_A_TOUCH, XRT_INPUT_HYDRA_1_CLICK},
-    {XRT_INPUT_TOUCH_B_CLICK, XRT_INPUT_HYDRA_3_CLICK},
-    {XRT_INPUT_TOUCH_B_TOUCH, XRT_INPUT_HYDRA_3_CLICK},
-    {XRT_INPUT_TOUCH_SYSTEM_CLICK, XRT_INPUT_HYDRA_MIDDLE_CLICK},
-    {XRT_INPUT_TOUCH_SQUEEZE_VALUE, XRT_INPUT_HYDRA_BUMPER_CLICK},
-    {XRT_INPUT_TOUCH_TRIGGER_TOUCH, XRT_INPUT_HYDRA_TRIGGER_VALUE},
-    {XRT_INPUT_TOUCH_TRIGGER_VALUE, XRT_INPUT_HYDRA_TRIGGER_VALUE},
-    {XRT_INPUT_TOUCH_THUMBSTICK_CLICK, XRT_INPUT_HYDRA_JOYSTICK_CLICK},
-    {XRT_INPUT_TOUCH_THUMBSTICK, XRT_INPUT_HYDRA_JOYSTICK_VALUE},
-    {XRT_INPUT_TOUCH_GRIP_POSE, XRT_INPUT_HYDRA_GRIP_POSE},
-    {XRT_INPUT_TOUCH_AIM_POSE, XRT_INPUT_HYDRA_AIM_POSE},
-};
-
-static struct xrt_binding_input_pair simple_inputs[4] = {
-    {XRT_INPUT_SIMPLE_SELECT_CLICK, XRT_INPUT_HYDRA_TRIGGER_VALUE},
-    {XRT_INPUT_SIMPLE_MENU_CLICK, XRT_INPUT_HYDRA_MIDDLE_CLICK},
-    {XRT_INPUT_SIMPLE_GRIP_POSE, XRT_INPUT_HYDRA_GRIP_POSE},
-    {XRT_INPUT_SIMPLE_AIM_POSE, XRT_INPUT_HYDRA_AIM_POSE},
-};
-
-static struct xrt_binding_profile binding_profiles[2] = {
-    {
-        .name = XRT_DEVICE_TOUCH_CONTROLLER,
-        .inputs = touch_inputs,
-        .input_count = ARRAY_SIZE(touch_inputs),
-    },
-    {
-        .name = XRT_DEVICE_SIMPLE_CONTROLLER,
-        .inputs = simple_inputs,
-        .input_count = ARRAY_SIZE(simple_inputs),
-    },
-};
-
 int
 hydra_found(struct xrt_prober *xp,
             struct xrt_prober_device **devices,
@@ -737,34 +698,32 @@ hydra_found(struct xrt_prober *xp,
 	struct xrt_prober_device *dev = devices[index];
 	int ret;
 
-	struct os_hid_device *data_hid = NULL;
+	struct h_hid_device *data_hid = NULL;
 	ret = xrt_prober_open_hid_interface(xp, dev, 0, &data_hid);
 	if (ret != 0) {
 		return -1;
 	}
-	struct os_hid_device *command_hid = NULL;
+	struct h_hid_device *command_hid = NULL;
 	ret = xrt_prober_open_hid_interface(xp, dev, 1, &command_hid);
 	if (ret != 0) {
-		os_hid_destroy(data_hid);
+		h_hid_destroy(data_hid);
 		return -1;
 	}
 
 	// Create the system
 	struct hydra_system *hs = U_TYPED_CALLOC(struct hydra_system);
-	hs->base.type = XRT_TRACKING_TYPE_MAGNETIC;
-	snprintf(hs->base.name, XRT_TRACKING_NAME_LEN, "%s", "Sixense Magnetic Tracking");
+	u_tracking_origin_init(&hs->base, XRT_TRACKING_TYPE_MAGNETIC, "Sixense Magnetic Tracking");
 	// Arbitrary static transform from local space to base.
 	hs->base.initial_offset.position.y = 1.0f;
 	hs->base.initial_offset.position.z = -0.25f;
-	hs->base.initial_offset.orientation.w = 1.0f;
 
 	ret = os_thread_helper_init(&hs->usb_thread);
 	if (ret < 0) {
 		HS_ERROR(hs, "Failed to init USB thread.");
 	after_system_err:
 		free(hs);
-		os_hid_destroy(command_hid);
-		os_hid_destroy(data_hid);
+		h_hid_destroy(command_hid);
+		h_hid_destroy(data_hid);
 		return -1;
 	}
 
@@ -824,9 +783,6 @@ hydra_found(struct xrt_prober *xp,
 		m_filter_euro_quat_init(&hd->state.motion_vector_filters.orientation, fc_min, fc_min_d, beta);
 
 		m_relation_history_create(&hd->state.relation_history);
-
-		hd->base.binding_profiles = binding_profiles;
-		hd->base.binding_profile_count = ARRAY_SIZE(binding_profiles);
 
 		hd->base.tracking_origin = &hs->base;
 

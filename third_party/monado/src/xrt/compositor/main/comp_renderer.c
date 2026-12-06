@@ -235,7 +235,7 @@ renderer_frame_gpu_state(struct comp_renderer *r)
 	switch (ret) {
 	case VK_SUCCESS: return "frame GPU work finished (timestamps written): stuck after it, in the present/flip";
 	case VK_NOT_READY: return "frame GPU work NOT finished (timestamps missing): stuck in compositor GPU work";
-	default: return vk_result_string(ret);
+	default: return vk_str_result(ret);
 	}
 }
 
@@ -302,7 +302,7 @@ renderer_gpu_still_stuck(struct comp_renderer *r)
 		return true;
 	}
 	COMP_ERROR(r->c, "GPU work completed again after %.1f s (%s), %" PRIu64 " frames skipped%s.",
-	           (double)(os_monotonic_get_ns() - r->stuck_since_ns) / 1e9, vk_result_string(ret),
+	           (double)(os_monotonic_get_ns() - r->stuck_since_ns) / 1e9, vk_str_result(ret),
 	           r->stuck_skipped_frames,
 	           r->display_released ? "; the display was released, not presenting again" : "; resuming");
 	r->gpu_stuck = false;
@@ -337,7 +337,7 @@ renderer_wait_fence_bounded(struct comp_renderer *r, VkFence fence, const char *
 			return true;
 		}
 		if (ret != VK_TIMEOUT) {
-			COMP_ERROR(r->c, "%s: vkWaitForFences: %s", what, vk_result_string(ret));
+			COMP_ERROR(r->c, "%s: vkWaitForFences: %s", what, vk_str_result(ret));
 			return ret != VK_ERROR_DEVICE_LOST; // device lost: treat as stuck, never submit again
 		}
 		COMP_ERROR(r->c, "%s: GPU not done after %" PRId64 " s; %s.", what, s, renderer_frame_gpu_state(r));
@@ -395,7 +395,7 @@ renderer_wait_queue_idle(struct comp_renderer *r)
 		vk_queue_unlock(vk->main_queue);
 	}
 	if (ret != VK_SUCCESS) {
-		COMP_ERROR(r->c, "bounded queue idle: %s, falling back to vkQueueWaitIdle", vk_result_string(ret));
+		COMP_ERROR(r->c, "bounded queue idle: %s, falling back to vkQueueWaitIdle", vk_str_result(ret));
 		vk_queue_lock(vk->main_queue);
 		vk->vkQueueWaitIdle(vk->main_queue->queue);
 		vk_queue_unlock(vk->main_queue);
@@ -501,14 +501,9 @@ calc_scanout_compensation_ns(struct comp_renderer *r)
 		return 0;
 	}
 
-	struct xrt_device_compositor_mode compositor_mode = {
-	    .frame_interval_ns = r->c->frame_interval_ns,
-	};
+	struct xrt_device_compositor_mode mode = {.frame_interval_ns = r->c->frame_interval_ns};
 	struct xrt_device_compositor_info device_compositor_info = {0};
-	xrt_result_t xret = xrt_device_get_compositor_info( //
-	    xdev,                                           //
-	    &compositor_mode,                               //
-	    &device_compositor_info);                       //
+	xrt_result_t xret = xrt_device_get_compositor_info(xdev, &mode, &device_compositor_info);
 
 	if (xret != XRT_SUCCESS) {
 		COMP_WARN(r->c, "xrt_device_get_compositor_info failed, assuming 0 scanout time");
@@ -720,7 +715,7 @@ renderer_create_renderings_and_fences(struct comp_renderer *r)
 		    NULL,                         //
 		    &r->fences[i]);               //
 		if (ret != VK_SUCCESS) {
-			COMP_ERROR(r->c, "vkCreateFence: %s", vk_result_string(ret));
+			COMP_ERROR(r->c, "vkCreateFence: %s", vk_str_result(ret));
 		}
 
 		char buf[] = "Comp Renderer X_XXXX_XXXX";
@@ -895,7 +890,7 @@ renderer_init(struct comp_renderer *r, struct comp_compositor *c, VkExtent2D scr
 	    &c->shaders,                 //
 	    scratch_extent);             //
 	if (ret != VK_SUCCESS) {
-		COMP_ERROR(c, "comp_mirror_init: %s", vk_result_string(ret));
+		COMP_ERROR(c, "comp_mirror_init: %s", vk_str_result(ret));
 		assert(false && "Whelp, can't return a error. But should never really fail.");
 	}
 
@@ -924,7 +919,7 @@ renderer_wait_for_last_fence(struct comp_renderer *r)
 
 	ret = vk->vkWaitForFences(vk->device, 1, &r->fences[r->fenced_buffer], VK_TRUE, UINT64_MAX);
 	if (ret != VK_SUCCESS) {
-		COMP_ERROR(r->c, "vkWaitForFences: %s", vk_result_string(ret));
+		COMP_ERROR(r->c, "vkWaitForFences: %s", vk_str_result(ret));
 	}
 
 	r->fenced_buffer = -1;
@@ -1040,7 +1035,7 @@ renderer_acquire_swapchain_image(struct comp_renderer *r)
 	ret = comp_target_acquire(r->c->target, &buffer_index);
 
 	while ((ret == VK_ERROR_OUT_OF_DATE_KHR) || (ret == VK_SUBOPTIMAL_KHR)) {
-		COMP_DEBUG(r->c, "Received %s.", vk_result_string(ret));
+		COMP_DEBUG(r->c, "Received %s.", vk_str_result(ret));
 
 		if (!renderer_ensure_images_and_renderings(r, true)) {
 			// Failed on force recreate.
@@ -1060,7 +1055,7 @@ renderer_acquire_swapchain_image(struct comp_renderer *r)
 		return;
 	}
 	if (ret != VK_SUCCESS) {
-		COMP_ERROR(r->c, "comp_target_acquire: %s", vk_result_string(ret));
+		COMP_ERROR(r->c, "comp_target_acquire: %s", vk_str_result(ret));
 	}
 
 	r->acquired_buffer = buffer_index;
@@ -1103,7 +1098,7 @@ renderer_present_swapchain_image(struct comp_renderer *r, uint64_t desired_prese
 		return ret != VK_ERROR_OUT_OF_DATE_KHR;
 	}
 	if (ret != VK_SUCCESS) {
-		COMP_ERROR(r->c, "vk_swapchain_present: %s", vk_result_string(ret));
+		COMP_ERROR(r->c, "vk_swapchain_present: %s", vk_str_result(ret));
 		return false;
 	}
 	return true;

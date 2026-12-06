@@ -608,9 +608,9 @@ render_distortion_images_fini(struct render_resources *r);
  * Behaviour for this function is undefined if the GPU has not completed before
  * calling this function, so make sure to call vkQueueWaitIdle or wait on the
  * fence that the work was submitted with have fully completed. See other
- * limitation mentioned for @ref vk_convert_timestamps_to_host_ns .
+ * limitation mentioned for @ref vk_convert_device_timestamps_to_host_ns .
  *
- * @see vk_convert_timestamps_to_host_ns
+ * @see vk_convert_device_timestamps_to_host_ns
  *
  * @public @memberof render_resources
  */
@@ -643,37 +643,10 @@ render_resources_get_duration(struct render_resources *r, uint64_t *out_gpu_dura
  */
 struct render_scratch_color_image
 {
-	VkDeviceMemory device_memory;
 	VkImage image;
 	VkImageView srgb_view;
 	VkImageView unorm_view;
 };
-
-/*!
- * Helper struct to hold scratch images.
- */
-struct render_scratch_images
-{
-	VkExtent2D extent;
-
-	struct render_scratch_color_image color[XRT_MAX_VIEWS];
-};
-
-/*!
- * Ensure that the scratch images are created and have the given extent.
- *
- * @public @memberof render_scratch_images
- */
-bool
-render_scratch_images_ensure(struct render_resources *r, struct render_scratch_images *rsi, VkExtent2D extent);
-
-/*!
- * Close all resources on the given @ref render_scratch_images.
- *
- * @public @memberof render_scratch_images
- */
-void
-render_scratch_images_fini(struct render_resources *r, struct render_scratch_images *rsi);
 
 
 /*
@@ -1244,6 +1217,17 @@ struct render_chroma_key_info
 };
 
 /*!
+ * Advanced blend factors sent to the compute layer shader.
+ */
+struct render_advanced_blend_info
+{
+	uint32_t src_factor_color;
+	uint32_t dst_factor_color;
+	uint32_t src_factor_alpha;
+	uint32_t dst_factor_alpha;
+};
+
+/*!
  * UBO data that is sent to the compute layer shaders.
  *
  * @relates render_compute
@@ -1276,8 +1260,11 @@ struct render_compute_layer_ubo_data
 			uint32_t layer_type;
 			uint32_t unpremultiplied_alpha;
 			uint32_t inverted_alpha;
-			uint32_t _padding0;
+			uint32_t advanced_blending;
 		} layer_data;
+
+		//! Advanced blend factors.
+		struct render_advanced_blend_info advanced_blend;
 
 		/*!
 		 * Which image/sampler(s) correspond to each layer.

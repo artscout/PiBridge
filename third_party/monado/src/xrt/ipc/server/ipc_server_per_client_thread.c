@@ -12,13 +12,16 @@
 #include "util/u_misc.h"
 #include "util/u_trace_marker.h"
 
+#include "xrt/xrt_allocation_collection.h"
 #include "xrt/xrt_body_tracker.h"
 #include "xrt/xrt_hand_tracker.h"
+#include "xrt/xrt_io_cache.h"
 
 #include "shared/ipc_protocol.h"
 #include "shared/ipc_shmem.h"
 #include "shared/ipc_utils.h"
 #include "server/ipc_server.h"
+#include "server/ipc_server_thread_shutdown.h"
 #include "ipc_server_generated.h"
 
 #ifndef XRT_OS_WINDOWS
@@ -182,6 +185,11 @@ common_shutdown(volatile struct ipc_client_state *ics)
 		xrt_app_instance_destroy((struct xrt_app_instance **)&ics->objects.xainsts[i]);
 	}
 
+	// Destroy input/output caches owned by this client.
+	for (uint32_t i = 0; i < IPC_MAX_CLIENT_IO_CACHES; i++) {
+		xrt_io_cache_destroy((struct xrt_io_cache **)&ics->objects.xics[i]);
+	}
+
 	// Clear the tracking origins array.
 	for (uint32_t i = 0; i < XRT_SYSTEM_MAX_DEVICES; i++) {
 		/*
@@ -189,6 +197,11 @@ common_shutdown(volatile struct ipc_client_state *ics)
 		 * so we just set the pointer to NULL.
 		 */
 		ics->objects.xtracks[i] = NULL;
+	}
+
+	// Clear the allocation collections array.
+	for (uint32_t i = 0; i < IPC_MAX_CLIENT_ALLOCATION_COLLECTIONS; i++) {
+		xrt_allocation_collection_reference((struct xrt_allocation_collection **)&ics->objects.xacs[i], NULL);
 	}
 
 	// Make sure undestroyed plane detections are cleaned up
@@ -260,8 +273,8 @@ client_loop(volatile struct ipc_client_state *ics)
 	}
 
 	struct ipc_thread *it = &ics->server->threads[ics->server_thread_index];
-	it->state = IPC_THREAD_RUNNING;
-	while (it->state == IPC_THREAD_RUNNING) {
+	ipc_server_client_thread_set_running(ics->server, it);
+	while (ipc_server_client_thread_is_running(ics->server, it)) {
 		const int half_a_second_ms = 500;
 		struct epoll_event event = XRT_STRUCT_INIT;
 		int ret = 0;
@@ -367,8 +380,8 @@ client_loop(volatile struct ipc_client_state *ics)
 	    ics->server->callback_data);          //
 
 	struct ipc_thread *it = &ics->server->threads[ics->server_thread_index];
-	it->state = IPC_THREAD_RUNNING;
-	while (it->state == IPC_THREAD_RUNNING) {
+	ipc_server_client_thread_set_running(ics->server, it);
+	while (ipc_server_client_thread_is_running(ics->server, it)) {
 		uint8_t buf[IPC_BUF_SIZE] = {0};
 		DWORD len = 0;
 		BOOL bret = false;

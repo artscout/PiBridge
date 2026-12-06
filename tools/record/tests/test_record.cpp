@@ -913,7 +913,7 @@ TEST(records_a_file_and_finishes_it_on_sigint) {
     CHECK(fs::exists(st.file) && fs::file_size(st.file) == st.frames * 258 * 240 * 4);
     CHECK(fs::path(st.file).filename().string().starts_with("pimax-"));
     const std::string args = readAll(o.ffLog);
-    CHECK(contains(args, "-video_size 258x240 -framerate 30 -i pipe:0 -thread_queue_size 1024 -f pulse -i @DEFAULT_MONITOR@ "
+    CHECK(contains(args, "-video_size 258x240 -framerate 30 -i pipe:0 -f pulse -i @DEFAULT_MONITOR@ "
                          "-c:v h264_nvenc"));
     CHECK(contains(args, "-f mp4 " + st.file));
     CHECK(!fs::exists(o.ring)); // the recorder removed its ring

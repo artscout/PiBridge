@@ -9,6 +9,7 @@
 #include "pibridge/roommap/light.h"
 #include "pibridge/roommap/session.h"
 #include "pibridge/roommap/stereo.h"
+#include "pibridge/roommap/setup.h"
 #include "pibridge/roommap/store.h"
 
 #include <cstdint>
@@ -61,5 +62,9 @@ R<void> cmd_floor(Args v);
 R<void> cmd_setup(Args v);
 R<void> cmd_auto(Args v);
 R<std::string> write_stage_bounds(std::uint32_t pid, std::array<double, 2> play_area);
+/// The Monado backend's stage file (anchor/stage.h) from the room's floor.toml and room setup: what was written, in
+/// words; "" when the room has no stored floor (the stage is then removed). Written right before the offset.
+R<std::string> write_stage_file(const std::string& dir, const setup::RoomSetup* room_setup);
+R<void> cmd_stage(Args v);
 
 } // namespace pibridge::roommap::cli

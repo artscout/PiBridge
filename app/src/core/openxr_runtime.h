@@ -8,6 +8,7 @@
 
 #include <QString>
 #include <expected>
+#include <optional>
 
 namespace pibridge::app {
 
@@ -23,5 +24,32 @@ QString steamVrRuntimeJsonFor(const QString& steamVrStartup);
 // runtime we know is kept once as <path>.pibridge-backup. Error: plain words.
 std::expected<void, QString> setActiveRuntime(const QString& path, const QString& target);
 QString openXrRuntimeWord(OpenXrRuntime r); // "SteamVR" / "Monado" / "other" / "none"
+
+// Steam games run in the Steam Linux Runtime container (pressure-vessel), which sees the home folder but neither /usr
+// nor $XDG_RUNTIME_DIR (only a few sockets of it: pulse, pipewire, wayland, dbus). Two variables in Steam's environment
+// make a game reach Monado there (measured 2026-12-05 on SteamLinuxRuntime_4; Envision does the same):
+//   PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1          the active OpenXR runtime's library comes into the container
+//                                                       (needed for a Monado under /usr; a build under the home folder
+//                                                       is seen anyway)
+//   PRESSURE_VESSEL_FILESYSTEMS_RW=<runtime>/monado_comp_ipc   Monado's IPC socket is shared in: without it the
+//                                                       runtime loads but cannot connect (XR_ERROR_RUNTIME_UNAVAILABLE,
+//                                                       Beat Saber's "OpenXR runtime not found")
+// A game started by Steam gets Steam's environment, never PiBridge's. PiBridge sets both in its own environment (a
+// Steam it starts inherits them), writes them for the login session into $XDG_CONFIG_HOME/environment.d/
+// 60-pibridge-steam.conf (systemd's environment generator; from the next login), and offers Restart Steam when the
+// running Steam lacks them.
+inline constexpr char kSteamOpenXrImportVar[] = "PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES";
+inline constexpr char kSteamFilesystemsVar[] = "PRESSURE_VESSEL_FILESYSTEMS_RW";
+// The two as KEY=value for `runtimeDir` ($XDG_RUNTIME_DIR; "" = only the import).
+QStringList steamContainerEnv(const QString& runtimeDir);
+QString steamContainerEnvFile(const QString& configHome = {});
+// Writes the file (unchanged when it already says so). True when written.
+std::expected<bool, QString> writeSteamContainerEnv(const QString& file, const QString& runtimeDir);
+// Puts both into this process's environment (the socket path appended to a PRESSURE_VESSEL_FILESYSTEMS_RW the user
+// already has, once).
+void exportSteamContainerEnv(const QString& runtimeDir);
+// The running Steam client has both (/proc/<pid>/environ of a process named steam; the socket path somewhere in its
+// PRESSURE_VESSEL_FILESYSTEMS_RW). nullopt = no Steam running or not readable.
+std::optional<bool> steamContainerEnvOk(const QString& runtimeDir, const QString& procRoot = QStringLiteral("/proc"));
 
 } // namespace pibridge::app

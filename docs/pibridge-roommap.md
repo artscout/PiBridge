@@ -65,8 +65,30 @@ turns follow, confirm and track off):
   `PIBRIDGE_ROOM_FOLLOW_GAP`, `PIBRIDGE_ROOM_FOLLOW_WIN`), filtered with this time constant, written in 1 mm steps.
 - `PIBRIDGE_DRIFT_GLIDE=old|hidden` makes pibridge-headtrack glide a drift correction the old way (about the world
   origin) instead of applying it about the head while the user turns.
-- SteamVR backend only (Monado's offset carries the whole room setup). It ends with the session or when another writer
-  takes the lease (a room setup).
+- Both backends since 2026-12-06 (the offset is room_from_slam on either; the Monado backend's room setup lives in the
+  stage file, below). It ends with the session or when another writer takes the lease (a room setup).
+
+### The Monado backend's stage (2026-12-06)
+
+The two layers of the SteamVR scheme, now on Monado too, modelled on how Pimax Play keeps the room on Windows (its SLAM
+engine relocalises into a saved map and `pi_server` hands SteamVR its own chaperone file with the standing pose in the
+map frame): the room map gives `room_from_slam`, which is the whole `anchor.offset` (y included, nothing composed) and
+makes pibridge-headtrack's output the room frame of the map; the room setup's floor, centre, forward and play area go
+into `$XDG_RUNTIME_DIR/pibridge/monado/stage` (`libpibridge-anchor/include/pibridge/anchor/stage.h`: `pibridge-stage 1`,
+`room`, `floor`, `centre`, `yaw`, `size`), which Monado's pose-shm driver applies as STAGE (`drivers/pimax/pimax_stage.h`,
+re-read when it changes, only while the offset exists; the ipc server answers the STAGE bounds from `size`). Without a
+stage the tracker origin is lifted `PIBRIDGE_LOCAL_ABOVE_STAGE_M` above STAGE's floor as before. `write_offset` writes the
+stage right before the offset (`auto`, `apply`, `setup`); a room without `floor.toml` removes it. `pibridge-roommap stage
+show` prints it; `stage recenter` makes the live head (ring through the offset = room frame) the centre and forward,
+keeps the floor and saves centre / yaw into the room's `room-setup.toml` (the boundary stays where the walls are; the
+play area is refitted) -- pibridge-headtrack runs it for the Pimax button and the dashboards' Recenter once a stage is
+in place (before that its own live-world recenter, as before). `auto --track` writes the corrected `room_from_slam`
+itself (the `app_from_room` composition is gone); `floor follow` refuses while a stage is in place (the floor is the
+stage's); `floor show` reports the head above the stage's floor. Tests: `pibridge_anchor_world`
+(`stage_file_text_paths_and_maths`), `pibridge_anchor_monado` (`monado_pose_shm_driver_applies_our_stage`: the driver
+header itself, built from the checkout, applies the file this library writes: lift without a stage, the stage once the
+offset exists, the centre on the floor at STAGE's origin, a recenter picked up by mtime, the lift again when the file
+goes). Not run live yet.
 
 Not ported / different:
 - PiBridge changes (2026-10-19): under SteamVR (the session pid is pibridge-headtrack, or a vrserver with Monado's

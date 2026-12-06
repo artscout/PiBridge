@@ -200,6 +200,33 @@ Steam games and your own programs as cover tiles, like the library of the Window
   AppId=<id>` (Steam's `reaper`), checked every 2 s while the page is visible.
 - **Play**: `steam steam://rungameid/<id>`, detached (Steam starts SteamVR itself for a VR game). STARTING for up to
   45 s, then RUNNING once the game is seen. Steam games cannot be stopped from here.
+- **On the Monado backend** (or while "Monado directly" runs) a VR game waits for Monado as an own app does (Play
+  starts tracking when it is off), then starts through Steam on Monado; SteamVR never runs. Which way it reaches Monado
+  is read from the game's folder (the badge on the tile: OpenXR / OpenVR / XR+VR):
+  - an OpenXR game (Beat Saber: `openxr_loader.dll`) finds Monado as the system's active OpenXR runtime
+    (`~/.config/openxr/1/active_runtime.json`, pointed at it first). Steam's game container (pressure-vessel) sees the
+    home folder but neither `/usr` nor `$XDG_RUNTIME_DIR` (only a few of its sockets), so Steam's own environment
+    needs `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1` (the runtime library of a Monado under `/usr` comes in) and
+    `PRESSURE_VESSEL_FILESYSTEMS_RW=$XDG_RUNTIME_DIR/monado_comp_ipc` (Monado's IPC socket is shared in; without it
+    the runtime loads but cannot connect: `XR_ERROR_RUNTIME_UNAVAILABLE`, "OpenXR runtime not found"). PiBridge sets
+    both for itself (a Steam it starts inherits them), writes them for the login session into
+    `~/.config/environment.d/60-pibridge-steam.conf` when the backend is switched to Monado, and the Apps page shows
+    **Restart Steam** while the running Steam lacks them (`steam -shutdown`, then `steam` again from PiBridge).
+  - a game with the SteamVR API (`openvr_api.dll`) finds the session's OpenVR client: xrizer (OpenVR on OpenXR,
+    GPL-3.0-or-later; `third_party/xrizer`, built by our CMake when cargo is there (`PIBRIDGE_BUILD_XRIZER`, with the
+    OpenXR loader linked in: native games in older Steam runtimes have no libopenxr_loader.so.1) and installed as
+    `<prefix>/share/pibridge/xrizer/bin/linux64/vrclient.so`; `~/.local/share/pibridge/xrizer` is looked at first)
+    when it is there,
+    else Monado's own `st-openvr` (head only: no controllers, no input; conf `openvr_client = monado` picks it). The
+    one chosen is copied to `~/.local/share/pibridge/st-openvr` for the container and goes in as `runtime[0]` of
+    `~/.config/openvr/openvrpaths.vrpath`: the Monado session puts it first when Monado comes up and takes it out when
+    the session ends (SteamVR's folder stays behind it, so SteamVR's own lookups still find SteamVR). The game also
+    gets the active OpenXR runtime pointed at Monado, as xrizer reaches Monado through it. Without any client such a
+    game shows "Needs SteamVR" with the reason. Monado's st-openvr (upstream, 2026) knows only the head: no
+    controllers, its input calls stubs and CanRenderScene false, so a game drew a few frames and stood still; xrizer
+    is the default since 3.0.0. Logs: xrizer writes into Steam's `~/.local/share/Steam/logs/console-linux.txt`.
+  - the backend switch also sets `power.autoLaunchSteamVROnButtonPress = false` in `steamvr.vrsettings` for Monado
+    (Steam would start SteamVR when a controller wakes) and takes the key out again for the SteamVR backend.
 
 #### Own apps (`core/apps_own.*`, `core/apps_launch.*`)
 - **Add app... / Edit**: name, program (file dialog), arguments (one line, shell-like quoting), working folder (empty

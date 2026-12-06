@@ -8,6 +8,7 @@
 #include "pibridge_test.h"
 
 #include <cmath>
+#include <string_view>
 #include <functional>
 
 using namespace pibridge::cam;
@@ -268,9 +269,18 @@ TEST(still_headset_holds_and_rezeroes_a_drifting_tracker_without_a_loss) {
     const auto o = s.output(0);
     CHECK(close3(o.held_pos, {0.0, 0.0, 0.0}, 1e-9));
     CHECK(qangle_deg(qmul(qconj(qmul(o.fix3dof, QUAT_ID)), tilt)) < 1e-6);
-    // New tracker world after the reset (another origin and yaw): silently re-aligned at the held position.
-    auto [ev2, ts2] = feed(s, ts + 40'000'000, 10, true, [](std::uint64_t i) {
-        return geom::add(Vec3{5.0, 0.0, 0.0}, Vec3{0.0001 * static_cast<double>(i), 0.0, 0.0});
+    // A restarted tracker starts at its own origin: poses far from it (a diverged start, live 2026-12-05: -26 m) are
+    // refused, nothing is aligned to them, the tracker stays to be reset again.
+    auto [evx, tsx] = feed(s, ts + 40'000'000, 10, true, [](std::uint64_t i) {
+        return geom::add(Vec3{0.0, -26.0, 0.0}, Vec3{0.0001 * static_cast<double>(i), 0.0, 0.0});
+    });
+    CHECK((evx & events::ACQUIRED) == 0);
+    CHECK(s.state() != TrackState::Tracking);
+    CHECK(s.acquisitions == 1); // the first acquisition only: nothing new was aligned
+    CHECK(std::string_view(s.output(0).reason).find("far from its origin") != std::string_view::npos);
+    // New tracker world after the reset (near its origin, another yaw): silently re-aligned at the held position.
+    auto [ev2, ts2] = feed(s, tsx + 40'000'000, 10, true, [](std::uint64_t i) {
+        return geom::add(Vec3{0.2, 0.0, 0.0}, Vec3{0.0001 * static_cast<double>(i), 0.0, 0.0});
     });
     CHECK((ev2 & (events::ACQUIRED | events::LOST)) == 0);
     CHECK(s.state() == TrackState::Tracking);
@@ -279,11 +289,134 @@ TEST(still_headset_holds_and_rezeroes_a_drifting_tracker_without_a_loss) {
     CHECK(geom::norm(s.head_world(l.pos, l.q)) < 0.002);
     // Moving (not still): no hold, the output follows the tracker.
     auto [ev3, ts3] = feed(s, ts2 + 40'000'000, 10, false,
-                           [](std::uint64_t i) { return Vec3{5.0 + 0.05 * static_cast<double>(i), 0.0, 0.0}; });
+                           [](std::uint64_t i) { return Vec3{0.2 + 0.05 * static_cast<double>(i), 0.0, 0.0}; });
     (void)ts3;
     CHECK((ev3 & events::RESET_WANTED) == 0);
     l = *s.last();
     CHECK(s.head_world(l.pos, l.q)[0] > 0.3);
+}
+
+TEST(runaway_while_still_is_reset_at_once_not_after_the_backoff) {
+    // Live 2026-12-05 13:03: on the desk a fresh Basalt with no landmarks ran away at 0.06 m/s^2 (-27 m in 30 s). A
+    // runaway is not a creep (3 mm/s): the reset comes at once, the hold masks it, the back-off is for creeps.
+    Supervisor s(with_acquire(3), {0.0, 0.0, 0.0});
+    auto [ev0, t0] = feed(s, 1'000'000'000, 5, true, [](std::uint64_t) { return Vec3{0.0, 0.0, 0.0}; });
+    (void)ev0;
+    CHECK(s.state() == TrackState::Tracking);
+    // the hold begins; the tracker accelerates at 0.4 m/s^2 (a start in the hand)
+    std::uint64_t ts = t0;
+    std::uint64_t reset_at = 0;
+    std::uint32_t ev = 0;
+    for (std::uint64_t i = 1; i <= 50 && reset_at == 0; i++) {
+        ts = t0 + i * 40'000'000;
+        const double t = static_cast<double>(i) * 0.04;
+        s.set_still(true);
+        const auto o = s.update(ts, TrackSample{ts, {0.0, -0.5 * 0.4 * t * t, 0.0}, QUAT_ID, QUAT_ID});
+        ev |= o.events;
+        if ((o.events & events::RESET_WANTED) != 0) {
+            reset_at = ts;
+            CHECK(std::string_view(o.reason).find("ran away") != std::string_view::npos);
+        }
+    }
+    CHECK(reset_at != 0 && reset_at - t0 <= 700'000'000); // 3 cm at 0.39 s, the speed test at 0.3 s and on
+    CHECK((ev & events::REZEROED) != 0 && (ev & events::LOST) == 0);
+    CHECK(close3(s.output(0).held_pos, {0.0, 0.0, 0.0}, 1e-9)); // held at the hold's position
+    // the fresh tracker takes over (3 poses near its origin), then runs away again: without the guard the back-off
+    // (streak 1: 2 s) would let it run; a runaway is reset again after reset_every_ns (1 s)
+    auto [ev1, t1] = feed(s, reset_at + 40'000'000, 3, true, [](std::uint64_t) { return Vec3{0.0, 0.0, 0.0}; });
+    (void)ev1;
+    CHECK(s.state() == TrackState::Tracking);
+    std::uint64_t reset2 = 0;
+    for (std::uint64_t i = 1; i <= 80 && reset2 == 0; i++) {
+        ts = t1 + i * 40'000'000;
+        const double t = static_cast<double>(i) * 0.04;
+        s.set_still(true);
+        const auto o = s.update(ts, TrackSample{ts, {0.0, -0.5 * 0.4 * t * t, 0.0}, QUAT_ID, QUAT_ID});
+        if ((o.events & events::RESET_WANTED) != 0) {
+            reset2 = ts;
+        }
+    }
+    CHECK(reset2 != 0);
+    CHECK(reset2 - reset_at > 1'000'000'000 && reset2 - reset_at < 1'600'000'000);
+    CHECK(close3(s.output(0).held_pos, {0.0, 0.0, 0.0}, 1e-9));
+    CHECK(s.still_resets == 2 && s.losses == 0);
+    // guard off: the second reset waits for the back-off (2 s after the first)
+    Supervisor u(with_acquire(3), {0.0, 0.0, 0.0});
+    GuardParams g;
+    g.still_speed_m_s = 0.0;
+    u.set_guard_params(g);
+    feed(u, 1'000'000'000, 5, true, [](std::uint64_t) { return Vec3{0.0, 0.0, 0.0}; });
+    std::uint64_t ur1 = 0, ur2 = 0;
+    for (std::uint64_t i = 1; i <= 200 && ur2 == 0; i++) {
+        ts = t0 + i * 40'000'000;
+        u.set_still(true);
+        const double t = static_cast<double>(i) * 0.04;
+        Vec3 pos{0.0, -0.5 * 0.4 * t * t, 0.0};
+        if (ur1 != 0) {
+            const double t2 = static_cast<double>(ts - ur1) / 1e9;
+            pos = t2 < 0.15 ? Vec3{0.0, 0.0, 0.0} : Vec3{0.0, -0.5 * 0.4 * t2 * t2, 0.0};
+        }
+        const auto o = u.update(ts, TrackSample{ts, pos, QUAT_ID, QUAT_ID});
+        if ((o.events & events::RESET_WANTED) != 0) {
+            (ur1 == 0 ? ur1 : ur2) = ts;
+        }
+    }
+    CHECK(ur1 != 0 && ur2 != 0 && ur2 - ur1 > 2'000'000'000);
+}
+
+TEST(a_pose_far_from_its_origin_is_a_runaway_and_the_reset_waits_for_a_quiet_imu) {
+    // Live 2026-12-05 13:14: Basalt set up in the hand ran +5 m in 5 s (0.4 m/s^2), smooth enough for the speed test.
+    Supervisor s(with_acquire(3), {0.0, 0.0, 0.0});
+    auto [ev0, t0] = feed(s, 1'000'000'000, 5, false, [](std::uint64_t) { return Vec3{0.0, 0.0, 0.0}; });
+    (void)ev0;
+    CHECK(s.state() == TrackState::Tracking);
+    std::uint64_t lost_at = 0, ts = t0;
+    for (std::uint64_t i = 1; i <= 200 && lost_at == 0; i++) {
+        ts = t0 + i * 40'000'000;
+        const double t = static_cast<double>(i) * 0.04;
+        s.set_reset_ok(false); // the head keeps moving
+        const auto o = s.update(ts, TrackSample{ts, {0.0, 0.5 * 0.4 * t * t, 0.0}, QUAT_ID, QUAT_ID});
+        if ((o.events & events::LOST) != 0) {
+            lost_at = ts;
+            CHECK(std::string_view(o.reason) == "position runaway (vertical)");
+        }
+    }
+    CHECK(lost_at != 0);
+    const double t_lost = static_cast<double>(lost_at - t0) / 1e9;
+    CHECK(t_lost > 3.1 && t_lost < 3.3); // 2 m at 3.16 s
+    CHECK(s.output(0).held_pos[1] < 2.1);
+    // the tracker goes on rising smoothly: never re-acquired (the bound is absolute), and the reset due 3 s after the
+    // loss waits for a quiet IMU ...
+    std::uint32_t ev = 0;
+    std::uint64_t ts2 = lost_at;
+    for (std::uint64_t i = 1; i <= 150; i++) { // 6 s
+        ts2 = lost_at + i * 40'000'000;
+        const double t = static_cast<double>(ts2 - t0) / 1e9;
+        s.set_reset_ok(false);
+        const auto o = s.update(ts2, TrackSample{ts2, {0.0, 0.5 * 0.4 * t * t, 0.0}, QUAT_ID, QUAT_ID});
+        ev |= o.events;
+        if (i == 100) {
+            CHECK(s.reset_waiting()); // 4 s after the loss: due, waiting
+        }
+    }
+    CHECK((ev & (events::ACQUIRED | events::RESET_WANTED)) == 0);
+    CHECK(s.state() == TrackState::Lost);
+    // ... and comes the moment the IMU is quiet
+    s.set_reset_ok(true);
+    auto o = s.update(ts2 + 40'000'000, std::nullopt);
+    CHECK((o.events & events::RESET_WANTED) != 0);
+    CHECK(!s.reset_waiting());
+    // a head that never stops: the reset comes anyway reset_wait_ns (5 s) past the due time
+    Supervisor w(with_acquire(3), {0.0, 0.0, 0.0});
+    feed(w, 1'000'000'000, 5, false, [](std::uint64_t) { return Vec3{0.0, 0.0, 0.0}; });
+    w.set_reset_ok(false);
+    auto ow = w.update(t0 + 40'000'000, TrackSample{t0 + 40'000'000, {0.0, 20.0, 0.0}, QUAT_ID, QUAT_ID});
+    CHECK((ow.events & events::LOST) != 0 && std::string_view(ow.reason) == "position runaway (vertical)");
+    const std::uint64_t lost2 = t0 + 40'000'000;
+    ow = w.update(lost2 + 7'900'000'000, std::nullopt);
+    CHECK((ow.events & events::RESET_WANTED) == 0 && w.reset_waiting());
+    ow = w.update(lost2 + 8'100'000'000, std::nullopt);
+    CHECK((ow.events & events::RESET_WANTED) != 0);
 }
 
 TEST(still_rezero_off_is_the_old_dropout) {
@@ -297,8 +430,9 @@ TEST(still_rezero_off_is_the_old_dropout) {
         feed(s, 1'000'000'000, 25, true, [&](std::uint64_t i) { return drift(static_cast<double>(i) * 0.04); });
     CHECK((ev & events::LOST) != 0 && (ev & events::RESET_WANTED) != 0);
     CHECK(s.still_resets == 1 && s.losses == 1);
+    // the restarted tracker near its origin (a far pose would be a diverged start, refused: rezero_max_m)
     auto [ev2, ts2] = feed(s, ts + 40'000'000, 10, true,
-                           [](std::uint64_t i) { return Vec3{5.0 + 0.0001 * static_cast<double>(i), 0.0, 0.0}; });
+                           [](std::uint64_t i) { return Vec3{0.2 + 0.0001 * static_cast<double>(i), 0.0, 0.0}; });
     (void)ts2;
     CHECK((ev2 & events::ACQUIRED) != 0);
     CHECK(s.acquisitions == 2);

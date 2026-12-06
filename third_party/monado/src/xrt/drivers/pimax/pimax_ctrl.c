@@ -264,103 +264,8 @@ ctl(struct xrt_device *xdev)
 #define C_INFO(c, ...) U_LOG_XDEV_IFL_I(&(c)->base, (c)->ctx->log_level, __VA_ARGS__)
 #define C_WARN(c, ...) U_LOG_XDEV_IFL_W(&(c)->base, (c)->ctx->log_level, __VA_ARGS__)
 
-/*
- * Binding profiles (khr/simple_controller and Valve Index emulate this device).
- */
-static struct xrt_binding_input_pair simple_inputs_left[4] = {
-    {XRT_INPUT_SIMPLE_SELECT_CLICK, XRT_INPUT_TOUCH_TRIGGER_VALUE},
-    {XRT_INPUT_SIMPLE_MENU_CLICK, XRT_INPUT_TOUCH_MENU_CLICK},
-    {XRT_INPUT_SIMPLE_GRIP_POSE, XRT_INPUT_TOUCH_GRIP_POSE},
-    {XRT_INPUT_SIMPLE_AIM_POSE, XRT_INPUT_TOUCH_AIM_POSE},
-};
-static struct xrt_binding_input_pair simple_inputs_right[4] = {
-    {XRT_INPUT_SIMPLE_SELECT_CLICK, XRT_INPUT_TOUCH_TRIGGER_VALUE},
-    {XRT_INPUT_SIMPLE_MENU_CLICK, XRT_INPUT_TOUCH_SYSTEM_CLICK},
-    {XRT_INPUT_SIMPLE_GRIP_POSE, XRT_INPUT_TOUCH_GRIP_POSE},
-    {XRT_INPUT_SIMPLE_AIM_POSE, XRT_INPUT_TOUCH_AIM_POSE},
-};
-static struct xrt_binding_output_pair simple_outputs[1] = {
-    {XRT_OUTPUT_NAME_SIMPLE_VIBRATION, XRT_OUTPUT_NAME_TOUCH_HAPTIC},
-};
-
-#define INDEX_COMMON                                                                                                   \
-	{XRT_INPUT_INDEX_TRIGGER_VALUE, XRT_INPUT_TOUCH_TRIGGER_VALUE},                                                \
-	    {XRT_INPUT_INDEX_TRIGGER_TOUCH, XRT_INPUT_TOUCH_TRIGGER_TOUCH},                                            \
-	    {XRT_INPUT_INDEX_SQUEEZE_VALUE, XRT_INPUT_TOUCH_SQUEEZE_VALUE},                                            \
-	    {XRT_INPUT_INDEX_THUMBSTICK, XRT_INPUT_TOUCH_THUMBSTICK},                                                  \
-	    {XRT_INPUT_INDEX_THUMBSTICK_CLICK, XRT_INPUT_TOUCH_THUMBSTICK_CLICK},                                      \
-	    {XRT_INPUT_INDEX_THUMBSTICK_TOUCH, XRT_INPUT_TOUCH_THUMBSTICK_TOUCH},                                      \
-	    {XRT_INPUT_INDEX_GRIP_POSE, XRT_INPUT_TOUCH_GRIP_POSE}, {XRT_INPUT_INDEX_AIM_POSE, XRT_INPUT_TOUCH_AIM_POSE}
-static struct xrt_binding_input_pair index_inputs_left[10] = {
-    INDEX_COMMON,
-    {XRT_INPUT_INDEX_A_CLICK, XRT_INPUT_TOUCH_X_CLICK},
-    {XRT_INPUT_INDEX_B_CLICK, XRT_INPUT_TOUCH_Y_CLICK},
-};
-static struct xrt_binding_input_pair index_inputs_right[10] = {
-    INDEX_COMMON,
-    {XRT_INPUT_INDEX_A_CLICK, XRT_INPUT_TOUCH_A_CLICK},
-    {XRT_INPUT_INDEX_B_CLICK, XRT_INPUT_TOUCH_B_CLICK},
-};
-static struct xrt_binding_output_pair index_outputs[1] = {
-    {XRT_OUTPUT_NAME_INDEX_HAPTIC, XRT_OUTPUT_NAME_TOUCH_HAPTIC},
-};
-
-// XR_EXT_hand_interaction for hand-only apps: pinch / aim activate = trigger (ready = finger on the trigger),
-// grasp = squeeze. Monado only offers the profile when a device maps it; the Touch profile still wins when suggested.
-static struct xrt_binding_input_pair hand_interaction_inputs[8] = {
-    {XRT_INPUT_HAND_PINCH_VALUE, XRT_INPUT_TOUCH_TRIGGER_VALUE},
-    {XRT_INPUT_HAND_PINCH_READY, XRT_INPUT_TOUCH_TRIGGER_TOUCH},
-    {XRT_INPUT_HAND_AIM_ACTIVATE_VALUE, XRT_INPUT_TOUCH_TRIGGER_VALUE},
-    {XRT_INPUT_HAND_AIM_ACTIVATE_READY, XRT_INPUT_TOUCH_TRIGGER_TOUCH},
-    {XRT_INPUT_HAND_GRASP_VALUE, XRT_INPUT_TOUCH_SQUEEZE_VALUE},
-    {XRT_INPUT_HAND_GRASP_READY, XRT_INPUT_TOUCH_SQUEEZE_VALUE},
-    {XRT_INPUT_HAND_AIM_POSE, XRT_INPUT_TOUCH_AIM_POSE},
-    {XRT_INPUT_HAND_GRIP_POSE, XRT_INPUT_TOUCH_GRIP_POSE},
-};
-
-#define HAND_INTERACTION_PROFILE                                                                                       \
-	{                                                                                                              \
-		.name = XRT_DEVICE_EXT_HAND_INTERACTION, .inputs = hand_interaction_inputs,                            \
-		.input_count = ARRAY_SIZE(hand_interaction_inputs), .outputs = NULL, .output_count = 0,                \
-	}
-
-static struct xrt_binding_profile profiles_left[3] = {
-    {.name = XRT_DEVICE_SIMPLE_CONTROLLER,
-     .inputs = simple_inputs_left,
-     .input_count = ARRAY_SIZE(simple_inputs_left),
-     .outputs = simple_outputs,
-     .output_count = ARRAY_SIZE(simple_outputs)},
-    {.name = XRT_DEVICE_INDEX_CONTROLLER,
-     .inputs = index_inputs_left,
-     .input_count = ARRAY_SIZE(index_inputs_left),
-     .outputs = index_outputs,
-     .output_count = ARRAY_SIZE(index_outputs)},
-    HAND_INTERACTION_PROFILE,
-};
-static struct xrt_binding_profile profiles_right[3] = {
-    {.name = XRT_DEVICE_SIMPLE_CONTROLLER,
-     .inputs = simple_inputs_right,
-     .input_count = ARRAY_SIZE(simple_inputs_right),
-     .outputs = simple_outputs,
-     .output_count = ARRAY_SIZE(simple_outputs)},
-    {.name = XRT_DEVICE_INDEX_CONTROLLER,
-     .inputs = index_inputs_right,
-     .input_count = ARRAY_SIZE(index_inputs_right),
-     .outputs = index_outputs,
-     .output_count = ARRAY_SIZE(index_outputs)},
-    HAND_INTERACTION_PROFILE,
-};
-
-/*
- * Device functions.
- */
-
-struct xrt_binding_profile *
-pimax_ctrl_binding_profiles(bool left, size_t *out_count)
-{
-	*out_count = ARRAY_SIZE(profiles_left);
-	return left ? profiles_left : profiles_right;
-}
+/* Binding profiles: upstream generates the rebindings (a/bindings/rebindings, the JSON files) for XRT_DEVICE_TOUCH_CONTROLLER
+ * (khr/simple_controller, Valve Index and ext/hand_interaction emulate this device). */
 
 static void
 ctx_unref(struct pimax_ctrl_ctx *ctx)
@@ -564,6 +469,11 @@ track_thread(void *arg)
 					continue;
 				}
 				seen[i] = h->frame_ns;
+				if (h->leds == 0) {
+					// pibridge-ctrltrack's IMU prediction of a lost controller (pose file kind bit 2, no
+					// LEDs): this fuser holds a lost controller itself
+					continue;
+				}
 				struct xrt_pose body_aim = {
 				    .orientation = {h->quat[0], h->quat[1], h->quat[2], h->quat[3]},
 				    .position = {h->pos[0], h->pos[1], h->pos[2]},
@@ -1434,8 +1344,6 @@ ctl_create(struct pimax_ctrl_ctx *ctx, int index)
 	c->base.device_type = left ? XRT_DEVICE_TYPE_LEFT_HAND_CONTROLLER : XRT_DEVICE_TYPE_RIGHT_HAND_CONTROLLER;
 	snprintf(c->base.str, XRT_DEVICE_NAME_LEN, "Pimax Dream Air %s Controller", left ? "Left" : "Right");
 	snprintf(c->base.serial, XRT_DEVICE_NAME_LEN, "pimax-ctrl-%s", left ? "left" : "right");
-	c->base.binding_profiles = left ? profiles_left : profiles_right;
-	c->base.binding_profile_count = ARRAY_SIZE(profiles_left);
 	c->base.supported.orientation_tracking = ctx->imu_mode || ctx->track;
 	c->base.supported.position_tracking = ctx->track;
 	c->base.supported.battery_status = true;

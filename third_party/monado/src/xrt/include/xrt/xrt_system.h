@@ -16,6 +16,7 @@
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_body_tracker.h"
 #include "xrt/xrt_hand_tracker.h"
+#include "xrt/xrt_io_cache.h"
 #include "xrt/xrt_limits.h"
 
 #ifdef __cplusplus
@@ -24,6 +25,7 @@ extern "C" {
 
 struct xrt_instance;
 struct xrt_system_devices;
+struct xrt_space_overseer;
 struct xrt_session;
 struct xrt_compositor_native;
 struct xrt_session_info;
@@ -205,6 +207,39 @@ struct xrt_system_roles
 		0, -1, -1, -1, XRT_DEVICE_INVALID, XRT_DEVICE_INVALID, XRT_DEVICE_INVALID,                             \
 	}
 
+/*!
+ * Features supported by a @ref xrt_system_devices as a whole, modeled after
+ * @ref xrt_device_supported.
+ *
+ * Filled in by the system when the system devices are created, and read by
+ * the state trackers so they don't have to inspect individual devices.
+ *
+ * @see xrt_device_supported, xrt_system_devices::supported
+ * @ingroup xrt_iface
+ */
+struct xrt_system_devices_supported
+{
+	bool orientation_tracking;
+	bool position_tracking;
+	bool hand_tracking;
+	bool eye_gaze;
+	bool presence;
+	bool force_feedback;
+	bool face_tracking;
+
+	//! Body tracking with @ref XRT_INPUT_FB_BODY_TRACKING.
+	bool body_tracking_fb;
+	//! Body tracking with @ref XRT_INPUT_META_FULL_BODY_TRACKING.
+	bool full_body_tracking_meta;
+	//! Body tracking with @ref XRT_INPUT_BD_BODY_TRACKING or @ref XRT_INPUT_BD_BODY_TRACKING_WITHOUT_ARM.
+	bool body_tracking_bd;
+	bool body_tracking_calibration;
+	bool body_tracking_fidelity;
+
+	bool planes;
+	enum xrt_plane_detection_capability_flags_ext plane_capability_flags;
+};
+
 
 /*!
  * A collection of @ref xrt_device, and an interface for identifying the roles
@@ -214,6 +249,21 @@ struct xrt_system_roles
  */
 struct xrt_system_devices
 {
+	/*!
+	 * Features supported by these system devices. Filled in by the system
+	 * at creation time and is static, it doesn't change during runtime.
+	 * State trackers use this field to decide which features to announce
+	 * support for to applications, for instance which extensions or system
+	 * properties to expose.
+	 *
+	 * On systems that support hot-plug the capabilities themselves may come
+	 * and go, for example a @ref xrt_hand_tracker object may stop returning
+	 * hand poses when a device is unplugged. So for features backed by
+	 * hot-plug capable interfaces, such as hand-tracking, these fields only
+	 * describe possible capabilities rather than currently available ones.
+	 */
+	struct xrt_system_devices_supported supported;
+
 	/*!
 	 * All devices known in the system.
 	 *
@@ -313,7 +363,6 @@ struct xrt_system_devices
 		} hand_tracking;
 	} static_roles;
 
-
 	/*!
 	 * Function to get the dynamic input device roles from this system
 	 * devices, see @ref xrt_system_roles for more information.
@@ -344,6 +393,17 @@ struct xrt_system_devices
 	xrt_result_t (*create_hand_tracker)(struct xrt_system_devices *xsysd,
 	                                    const struct xrt_hand_tracker_create_info *info,
 	                                    struct xrt_hand_tracker **out_xht);
+
+	/*!
+	 * Create a @ref xrt_io_cache from this system devices object.
+	 *
+	 * @param xsysd   Pointer to self.
+	 * @param xso     Space overseer used when creating input spaces.
+	 * @param out_xic Created input/output cache.
+	 */
+	xrt_result_t (*create_io_cache)(struct xrt_system_devices *xsysd,
+	                                struct xrt_space_overseer *xso,
+	                                struct xrt_io_cache **out_xic);
 
 	/*!
 	 * Increment the usage count of a feature.
@@ -410,6 +470,19 @@ xrt_system_devices_create_hand_tracker(struct xrt_system_devices *xsysd,
                                        struct xrt_hand_tracker **out_xht)
 {
 	return xsysd->create_hand_tracker(xsysd, info, out_xht);
+}
+
+/*!
+ * @copydoc xrt_system_devices::create_io_cache
+ *
+ * @public @memberof xrt_system_devices
+ */
+XRT_NONNULL_ALL static inline xrt_result_t
+xrt_system_devices_create_io_cache(struct xrt_system_devices *xsysd,
+                                   struct xrt_space_overseer *xso,
+                                   struct xrt_io_cache **out_xic)
+{
+	return xsysd->create_io_cache(xsysd, xso, out_xic);
 }
 
 /*!

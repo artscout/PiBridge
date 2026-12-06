@@ -1,5 +1,6 @@
 // Copyright 2016-2019, Philipp Zabel
 // Copyright 2019-2023, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -26,7 +27,7 @@
 #include "math/m_api.h"
 #include "math/m_predict.h"
 
-#include "os/os_hid.h"
+#include "hid/h_hid.h"
 #include "os/os_time.h"
 
 #include "vive.h"
@@ -71,17 +72,17 @@ vive_device_destroy(struct xrt_device *xdev)
 	os_mutex_destroy(&d->fusion.mutex);
 
 	if (d->mainboard_dev != NULL) {
-		os_hid_destroy(d->mainboard_dev);
+		h_hid_destroy(d->mainboard_dev);
 		d->mainboard_dev = NULL;
 	}
 
 	if (d->sensors_dev != NULL) {
-		os_hid_destroy(d->sensors_dev);
+		h_hid_destroy(d->sensors_dev);
 		d->sensors_dev = NULL;
 	}
 
 	if (d->watchman_dev != NULL) {
-		os_hid_destroy(d->watchman_dev);
+		h_hid_destroy(d->watchman_dev);
 		d->watchman_dev = NULL;
 	}
 
@@ -255,7 +256,7 @@ vive_mainboard_get_device_info(struct vive_device *d)
 	uint16_t type;
 	int ret;
 
-	ret = os_hid_get_feature(d->mainboard_dev, report.id, (uint8_t *)&report, sizeof(report));
+	ret = h_hid_get_feature(d->mainboard_dev, report.id, (uint8_t *)&report, sizeof(report));
 	if (ret < 0)
 		return ret;
 
@@ -281,7 +282,7 @@ static bool
 vive_mainboard_power_on(struct vive_device *d)
 {
 	int ret;
-	ret = os_hid_set_feature(d->mainboard_dev, (const uint8_t *)&power_on_report, sizeof(power_on_report));
+	ret = h_hid_set_feature(d->mainboard_dev, (const uint8_t *)&power_on_report, sizeof(power_on_report));
 	VIVE_DEBUG(d, "Power on: %d", ret);
 	return true;
 }
@@ -290,7 +291,7 @@ static bool
 vive_mainboard_power_off(struct vive_device *d)
 {
 	int ret;
-	ret = os_hid_set_feature(d->mainboard_dev, (const uint8_t *)&power_off_report, sizeof(power_off_report));
+	ret = h_hid_set_feature(d->mainboard_dev, (const uint8_t *)&power_off_report, sizeof(power_off_report));
 	VIVE_DEBUG(d, "Power off: %d", ret);
 
 	return true;
@@ -552,7 +553,7 @@ vive_mainboard_read_one_msg(struct vive_device *d)
 {
 	uint8_t buffer[64];
 
-	int ret = os_hid_read(d->mainboard_dev, buffer, sizeof(buffer), 1000);
+	int ret = h_hid_read(d->mainboard_dev, buffer, sizeof(buffer), 1000);
 	if (ret == 0) {
 		// Time out
 		return true;
@@ -615,7 +616,7 @@ vive_sensors_enable_watchman(struct vive_device *d, bool enable_sensors)
 
 	/* Enable vsync timestamps, enable/disable sensor reports */
 	buf[1] = enable_sensors ? 0x00 : 0x01;
-	ret = os_hid_set_feature(d->sensors_dev, buf, sizeof(buf));
+	ret = h_hid_set_feature(d->sensors_dev, buf, sizeof(buf));
 	if (ret < 0)
 		return ret;
 
@@ -625,7 +626,7 @@ vive_sensors_enable_watchman(struct vive_device *d, bool enable_sensors)
 	 */
 	buf[0] = 0x07;
 	buf[1] = 0x02;
-	return os_hid_set_feature(d->sensors_dev, buf, sizeof(buf));
+	return h_hid_set_feature(d->sensors_dev, buf, sizeof(buf));
 }
 
 static void
@@ -712,14 +713,14 @@ _is_report_size_valid(struct vive_device *d, int size, int report_size, int repo
 
 static bool
 vive_sensors_read_one_msg(struct vive_device *d,
-                          struct os_hid_device *dev,
+                          struct h_hid_device *dev,
                           uint32_t report_id,
                           int report_size,
                           void (*process_cb)(struct vive_device *d, const void *buffer))
 {
 	uint8_t buffer[64];
 
-	int ret = os_hid_read(dev, buffer, sizeof(buffer), 1000);
+	int ret = h_hid_read(dev, buffer, sizeof(buffer), 1000);
 	if (ret == 0) {
 		VIVE_ERROR(d, "Device %p timeout.", (void *)dev);
 		// Time out
@@ -751,16 +752,17 @@ static void
 _print_v2_pulse(
     struct vive_device *d, uint8_t sensor_id, uint8_t flag, uint32_t timestamp, uint32_t data, uint32_t mask)
 {
-	char data_str[32];
+	char data_str[33] = {0};
 
 	for (int k = 0; k < 32; k++) {
-		uint8_t idx = 32 - k - 1;
-		bool d = (data >> (idx)) & 1u;
-		bool m = (mask >> (idx)) & 1u;
-		if (m)
-			sprintf(&data_str[k], "%d", d);
-		else
-			sprintf(&data_str[k], "_");
+		const uint8_t idx = 32 - k - 1;
+		const bool m = (mask >> (idx)) & 1u;
+		if (m) {
+			const bool d = (data >> (idx)) & 1u;
+			data_str[k] = (d ? '1' : '0');
+		} else {
+			data_str[k] = '_';
+		}
 	}
 
 	VIVE_TRACE(d,
@@ -806,7 +808,7 @@ vive_sensors_read_lighthouse_msg(struct vive_device *d)
 {
 	uint8_t buffer[64];
 
-	int ret = os_hid_read(d->watchman_dev, buffer, sizeof(buffer), 1000);
+	int ret = h_hid_read(d->watchman_dev, buffer, sizeof(buffer), 1000);
 	if (ret == 0) {
 		// basestations not present/powered off
 		VIVE_TRACE(d, "Watchman device timed out.");
@@ -957,16 +959,16 @@ vive_device_setup_ui(struct vive_device *d)
 		u_var_add_button(d, &d->gui.switch_tracker_btn, "Switch to 3DoF Tracking");
 	}
 	u_var_add_pose(d, &d->pose, "Tracked Pose");
-	u_var_add_pose(d, &d->offset, "Pose Offset");
+	u_var_add_pose_reset(d, &d->gui.offset, "Pose Offset");
 	u_var_add_draggable_f32(d, &d->tracked_offset_ms, "Timecode offset(ms)");
 
 	u_var_add_gui_header(d, NULL, "3DoF Tracking");
 	m_imu_3dof_add_vars(&d->fusion.i3dof, d, "");
 	u_var_add_gui_header(d, NULL, "Calibration");
-	u_var_add_vec3_f32(d, &d->config.imu.acc_scale, "acc_scale");
-	u_var_add_vec3_f32(d, &d->config.imu.acc_bias, "acc_bias");
-	u_var_add_vec3_f32(d, &d->config.imu.gyro_scale, "gyro_scale");
-	u_var_add_vec3_f32(d, &d->config.imu.gyro_bias, "gyro_bias");
+	u_var_add_vec3_f32_reset(d, &d->gui.acc_scale, "acc_scale");
+	u_var_add_vec3_f32_reset(d, &d->gui.acc_bias, "acc_bias");
+	u_var_add_vec3_f32_reset(d, &d->gui.gyro_scale, "gyro_scale");
+	u_var_add_vec3_f32_reset(d, &d->gui.gyro_bias, "gyro_bias");
 
 	u_var_add_gui_header(d, NULL, "SLAM Tracking");
 	u_var_add_ro_text(d, d->gui.slam_status, "Tracker status");
@@ -1093,9 +1095,9 @@ vive_device_get_compositor_info(struct xrt_device *xdev,
 }
 
 struct vive_device *
-vive_device_create(struct os_hid_device *mainboard_dev,
-                   struct os_hid_device *sensors_dev,
-                   struct os_hid_device *watchman_dev,
+vive_device_create(struct h_hid_device *mainboard_dev,
+                   struct h_hid_device *sensors_dev,
+                   struct h_hid_device *watchman_dev,
                    enum VIVE_VARIANT variant,
                    struct vive_tracking_status tstatus,
                    struct vive_source *vs)
@@ -1167,6 +1169,11 @@ vive_device_create(struct os_hid_device *mainboard_dev,
 		free(config);
 	}
 
+	u_var_vec3_f32_reset_init(&d->gui.acc_scale, &d->config.imu.acc_scale);
+	u_var_vec3_f32_reset_init(&d->gui.acc_bias, &d->config.imu.acc_bias);
+	u_var_vec3_f32_reset_init(&d->gui.gyro_scale, &d->config.imu.gyro_scale);
+	u_var_vec3_f32_reset_init(&d->gui.gyro_bias, &d->config.imu.gyro_bias);
+
 	// FoV values from config.
 	d->base.hmd->distortion.fov[0] = d->config.distortion.fov[0];
 	d->base.hmd->distortion.fov[1] = d->config.distortion.fov[1];
@@ -1207,6 +1214,7 @@ vive_device_create(struct os_hid_device *mainboard_dev,
 	d->source = vs;
 	d->pose = (struct xrt_pose)XRT_POSE_IDENTITY;
 	d->offset = (struct xrt_pose)XRT_POSE_IDENTITY;
+	u_var_pose_reset_init(&d->gui.offset, &d->offset);
 
 	int ret;
 
@@ -1235,6 +1243,7 @@ vive_device_create(struct os_hid_device *mainboard_dev,
 	case VIVE_VARIANT_PRO2: snprintf(d->base.str, XRT_DEVICE_NAME_LEN, "HTC Vive Pro 2 (vive)"); break;
 	case VIVE_VARIANT_INDEX: snprintf(d->base.str, XRT_DEVICE_NAME_LEN, "Valve Index (vive)"); break;
 	case VIVE_VARIANT_BEYOND: snprintf(d->base.str, XRT_DEVICE_NAME_LEN, "Bigscreen Beyond (vive)"); break;
+	case VIVE_VARIANT_PIMAX_P2: snprintf(d->base.str, XRT_DEVICE_NAME_LEN, "Pimax P2 (vive)"); break;
 	case VIVE_UNKNOWN: snprintf(d->base.str, XRT_DEVICE_NAME_LEN, "Unknown HMD (vive)"); break;
 	}
 	snprintf(d->base.serial, XRT_DEVICE_NAME_LEN, "%s", d->config.firmware.device_serial_number);

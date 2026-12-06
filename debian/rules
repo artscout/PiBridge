@@ -18,6 +18,13 @@ PIBRIDGE_GODOT ?= $(firstword $(wildcard $(HOME)/.local/share/pibridge/godot/God
 # its export templates: the builder's own (debhelper gives the build a HOME of its own)
 GODOT_DATA_HOME ?= $(or $(XDG_DATA_HOME),$(HOME)/.local/share)
 
+# xrizer (third_party/xrizer, the Monado backend's OpenVR client) is built by cargo: the builder's own (rustup's
+# proxy needs its RUSTUP_HOME / CARGO_HOME, and debhelper gives the build a HOME of its own). Crates come from
+# crates.io (the builder's cache in CARGO_HOME). Without cargo the package goes without xrizer (st-openvr then).
+PIBRIDGE_CARGO ?= $(firstword $(wildcard $(HOME)/.cargo/bin/cargo) $(shell command -v cargo))
+export RUSTUP_HOME ?= $(HOME)/.rustup
+export CARGO_HOME ?= $(HOME)/.cargo
+
 MONADO_BUILD  = build-deb-monado
 MONADO_PREFIX = /usr/lib/pibridge/monado
 MONADO_DEST   = $(CURDIR)/debian/pibridge-monado
@@ -33,6 +40,7 @@ override_dh_auto_configure:
 	    -DPIBRIDGE_SYSTEMD_USER_UNIT_DIR=lib/systemd/user \
 	    -DPIBRIDGE_BUILD_TESTS=OFF \
 	    -DPIBRIDGE_DEV_PATHS=OFF \
+	    $(if $(PIBRIDGE_CARGO),-DPIBRIDGE_BUILD_XRIZER=ON -DPIBRIDGE_CARGO=$(PIBRIDGE_CARGO),-DPIBRIDGE_BUILD_XRIZER=OFF) \
 	    -DPIBRIDGE_EXPORT_WORLD=ON -DPIBRIDGE_GODOT=$(PIBRIDGE_GODOT) -DPIBRIDGE_GODOT_DATA_HOME=$(GODOT_DATA_HOME)
 
 # The Monado fork, configured as docs/INSTALL.md 7.2.1 says, without what PiBridge never uses (samples, tests, ONNX
@@ -55,9 +63,9 @@ override_dh_auto_build:
 override_dh_auto_install:
 	dh_auto_install --destdir=debian/pibridge
 	DESTDIR=$(MONADO_DEST) cmake --install $(MONADO_BUILD)
-	# only the runtime: no headers, no Monado units, no OpenVR client shim
-	rm -rf $(MONADO_DEST)$(MONADO_PREFIX)/include $(MONADO_DEST)$(MONADO_PREFIX)/lib/systemd \
-	       $(MONADO_DEST)$(MONADO_PREFIX)/share/st-openvr
+	# only the runtime: no headers, no Monado units (share/st-openvr stays: Monado's OpenVR client, the app puts it in
+	# openvrpaths.vrpath while "Monado directly" runs so Steam games start on Monado)
+	rm -rf $(MONADO_DEST)$(MONADO_PREFIX)/include $(MONADO_DEST)$(MONADO_PREFIX)/lib/systemd
 
 # pibridge-world carries the world's pack inside the executable: never stripped (Godot's template is stripped already).
 override_dh_strip:

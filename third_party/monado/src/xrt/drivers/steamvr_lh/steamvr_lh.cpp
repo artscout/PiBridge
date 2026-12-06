@@ -9,18 +9,24 @@
  */
 
 #include "xrt/xrt_config_arch.h"
+#include "xrt/xrt_config_drivers.h"
 #include "xrt/xrt_system.h"
 
 #include "interfaces/context.hpp"
+
+#include "os/os_time.h"
 
 #include "util/u_var.h"
 #include "util/u_device.h"
 #include "util/u_time.h"
 #include "os/os_time.h"
-
-#include "vive/vive_bindings.h"
+#include "util/u_tracking_origin.h"
 
 #include "math/m_api.h"
+
+#ifdef XRT_BUILD_DRIVER_PIMAX_P2
+#include "pimax_p2/pimax_p2.h"
+#endif
 
 #include "openvr_driver.h"
 
@@ -75,6 +81,9 @@ namespace {
 #define OVR_PLAT_SUBDIR "linuxarm64"
 #elif defined(XRT_ARCH_X86_64)
 #define OVR_PLAT_SUBDIR "linux64"
+// risc-v 64-bit support is not official - added so it can build
+#elif defined(XRT_ARCH_RISCV64)
+#define OVR_PLAT_SUBDIR "linuxrv64"
 #else
 #error "steamvr_lh: Unknown Linux Architecture"
 #endif
@@ -157,9 +166,7 @@ Context::create(const std::string &steam_install,
 	std::shared_ptr<Context> c =
 	    std::make_shared<Context>(steam_install, steamvr_install, debug_get_log_option_lh_log());
 	c->providers = std::move(providers);
-	std::strncpy(c->name, "SteamVR Lighthouse Tracking", XRT_TRACKING_NAME_LEN);
-	c->type = XRT_TRACKING_TYPE_LIGHTHOUSE;
-	c->initial_offset = XRT_POSE_IDENTITY;
+	u_tracking_origin_init(c.get(), XRT_TRACKING_TYPE_LIGHTHOUSE, "SteamVR Lighthouse Tracking");
 	for (vr::IServerTrackedDeviceProvider *const &driver : c->providers) {
 		vr::EVRInitError err = driver->Init(c.get());
 		if (err != vr::VRInitError_None) {
@@ -182,8 +189,8 @@ Context::create(const std::string &steam_install,
 }
 
 Context::Context(const std::string &steam_install, const std::string &steamvr_install, u_logging_level level)
-    : settings(steam_install, steamvr_install, this), resources(level, steamvr_install), log_level(level),
-      frame_thread_run(true), frame_thread()
+    : xrt_tracking_origin{}, settings(steam_install, steamvr_install, this), resources(level, steamvr_install),
+      log_level(level), frame_thread_run(true), frame_thread()
 {}
 
 Context::~Context()
@@ -309,7 +316,7 @@ Context::setup_hmd(const char *serial, vr::ITrackedDeviceServerDriver *driver)
 	}
 
 	u_var_add_root(hmd, "SteamVR HMD Device", true);
-	u_var_add_f32(hmd, &hmd->ipd, "IPD");
+	u_var_add_f32(hmd, &hmd->lh_ipd, "Lighthouse IPD");
 
 	u_var_add_f32(hmd, &distortion.fov[0].angle_up, "View 0 FovAngleUp");
 	u_var_add_f32(hmd, &distortion.fov[0].angle_down, "View 0 FovAngleDown");
@@ -363,23 +370,6 @@ Context::setup_controller(const char *serial, vr::ITrackedDeviceServerDriver *dr
 	if (err != vr::VRInitError_None) {
 		CTX_ERR("Activating controller failed: error %u", err);
 		return false;
-	}
-
-	enum xrt_device_name name = device->name;
-	switch (name) {
-	case XRT_DEVICE_VIVE_WAND:
-		device->binding_profiles = vive_binding_profiles_wand;
-		device->binding_profile_count = vive_binding_profiles_wand_count;
-		break;
-	case XRT_DEVICE_INDEX_CONTROLLER:
-		device->binding_profiles = vive_binding_profiles_index;
-		device->binding_profile_count = vive_binding_profiles_index_count;
-		break;
-	case XRT_DEVICE_FLIPVR:
-		device->binding_profiles = vive_binding_profiles_flipvr;
-		device->binding_profile_count = vive_binding_profiles_flipvr_count;
-		break;
-	default: break;
 	}
 
 	return true;
@@ -675,9 +665,7 @@ Context::GetRawTrackedDevicePoses(float fPredictedSecondsFromNow,
 	// This is the bare minimum required for SlimeVR's HMD feedback to work
 	if (unTrackedDevicePoseArrayCount != 10 || this->hmd == nullptr)
 		return;
-	const uint64_t time =
-	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
-	        .count();
+	const int64_t time = os_monotonic_get_ns();
 	xrt_space_relation head = {};
 	xrt_device_get_tracked_pose(this->hmd, XRT_INPUT_GENERIC_HEAD_POSE, time, &head);
 	xrt_matrix_3x3 rot = {};
@@ -748,19 +736,14 @@ Context::create_component_common(vr::PropertyContainerHandle_t container,
 }
 
 xrt_input *
-Context::update_component_common_locked(vr::VRInputComponentHandle_t handle,
-                                        double offset,
-                                        std::chrono::steady_clock::time_point now)
+Context::update_component_common_locked(vr::VRInputComponentHandle_t handle, double offset)
 {
 	xrt_input *input{nullptr};
 
 	if (handle != vr::k_ulInvalidInputComponentHandle) {
 		input = this->input.handle_to_input[handle];
-		std::chrono::duration<double, std::chrono::seconds::period> offset_dur(offset);
-		std::chrono::duration offset = (now + offset_dur).time_since_epoch();
-		int64_t timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(offset).count();
 		input->active = true;
-		input->timestamp = timestamp;
+		input->timestamp = os_monotonic_get_ns() + time_s_to_ns(offset);
 	}
 
 	return input;
@@ -1102,6 +1085,15 @@ Context::Log(const char *pchLogMessage)
 extern "C" enum xrt_result
 steamvr_lh_create_devices(struct xrt_prober *xp, struct xrt_system_devices *xsysd)
 {
+	// Pimax P2 init needs to happen before lighthouse init, as it may disconnect the HMD lighthouse USB device if
+	// PIMAX_REBOOT is enabled, which resets the USB hub in the headset.
+	// The lighthouse driver does not reconnect to USB devices and will stop tracking devices that have been
+	// disconnected.
+#ifdef XRT_BUILD_DRIVER_PIMAX_P2
+	pimax_p2_device *pdev = nullptr;
+	pimax_p2_init(&pdev);
+#endif
+
 	u_logging_level level = debug_get_log_option_lh_log();
 	// The driver likes to create a bunch of transient folders -
 	// let's try to make sure they're created where they normally are.
@@ -1186,6 +1178,15 @@ steamvr_lh_create_devices(struct xrt_prober *xp, struct xrt_system_devices *xsys
 		if (ctx->hmd->variant == VIVE_VARIANT_PRO2 && !ctx->hmd->init_vive_pro_2(xp)) {
 			U_LOG_IFL_W(level, "Found Vive Pro 2, but failed to initialize.");
 		}
+#ifdef XRT_BUILD_DRIVER_PIMAX_P2
+		if (ctx->hmd->variant == VIVE_VARIANT_PIMAX_P2 && (pdev == nullptr || !ctx->hmd->init_pimax(pdev))) {
+			U_LOG_IFL_W(level, "Found Pimax P2, but failed to initialize.");
+		}
+#else
+		if (ctx->hmd->variant == VIVE_VARIANT_PIMAX_P2) {
+			U_LOG_IFL_W(level, "Found Pimax P2, but the driver is not compiled in.");
+		}
+#endif
 
 		xsysd->static_xdevs[xsysd->static_xdev_count++] = ctx->hmd;
 		ctx->hmd->in_system = true;

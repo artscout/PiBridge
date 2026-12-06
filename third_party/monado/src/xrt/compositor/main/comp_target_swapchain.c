@@ -91,6 +91,24 @@ destroy_old(struct comp_target_swapchain *cts, VkSwapchainKHR old)
 	}
 }
 
+/*!
+ * Only the first call creates the pacer, so a failed first swapchain creation
+ * locks in a pacer picked without any swapchain properties.
+ */
+static void
+ensure_pacer(struct comp_target_swapchain *cts, bool use_display_timing_if_available)
+{
+	struct vk_bundle *vk = get_vk(cts);
+
+	int64_t now_ns = os_monotonic_get_ns();
+	if (cts->upc == NULL && use_display_timing_if_available && vk->has_GOOGLE_display_timing) {
+		struct u_pc_display_timing_config config = u_pc_display_timing_get_default_config();
+		u_pc_display_timing_create(cts->base.c->frame_interval_ns, &config, &cts->upc);
+	} else if (cts->upc == NULL) {
+		u_pc_fake_create(cts->base.c->frame_interval_ns, now_ns, &cts->upc);
+	}
+}
+
 static void
 destroy_image_views(struct comp_target_swapchain *cts)
 {
@@ -271,15 +289,15 @@ check_surface_present_mode(struct comp_target_swapchain *cts,
 	struct u_pp_sink_stack_only sink;
 	u_pp_delegate_t dg = u_pp_sink_stack_only_init(&sink);
 
-	u_pp(dg, "Present mode %s not supported, available:", vk_present_mode_string(present_mode));
+	u_pp(dg, "Present mode %s not supported, available:", vk_str_present_mode(present_mode));
 
 	if (!image_usage_supported) {
 		u_pp(dg, "Requested image_usage 0x%x not supported for present mode %s.", image_usage,
-		     vk_present_mode_string(present_mode));
+		     vk_str_present_mode(present_mode));
 	}
 
 	for (uint32_t i = 0; i < info->present_mode_count; i++) {
-		u_pp(dg, "\n\t%s", vk_present_mode_string(info->present_modes[i]));
+		u_pp(dg, "\n\t%s", vk_str_present_mode(info->present_modes[i]));
 	}
 
 	COMP_ERROR(cts->base.c, "%s", sink.buffer);
@@ -374,10 +392,10 @@ done:
 	           "VkSurfaceFormatKHR"
 	           "\n\tpicked: [format = %s, colorSpace = %s]"
 	           "\n\tpreferred: [format = %s, colorSpace = %s]",
-	           vk_format_string(out_surface_format->format),          //
-	           vk_color_space_string(out_surface_format->colorSpace), //
-	           vk_format_string(create_info->formats[0]),             //
-	           vk_color_space_string(cts->preferred.color_space));    //
+	           vk_str_format(out_surface_format->format),          //
+	           vk_str_color_space(out_surface_format->colorSpace), //
+	           vk_str_format(create_info->formats[0]),             //
+	           vk_str_color_space(cts->preferred.color_space));    //
 
 	return true;
 }
@@ -458,7 +476,7 @@ check_surface_counter_caps(struct comp_target *ct, struct vk_bundle *vk, struct 
 
 	VkResult ret = vk->vkGetPhysicalDeviceSurfaceCapabilities2EXT(vk->physical_device, cts->surface.handle, &caps);
 	if (ret != VK_SUCCESS) {
-		COMP_ERROR(ct->c, "vkGetPhysicalDeviceSurfaceCapabilities2EXT: %s", vk_result_string(ret));
+		COMP_ERROR(ct->c, "vkGetPhysicalDeviceSurfaceCapabilities2EXT: %s", vk_str_result(ret));
 		return false;
 	}
 
@@ -491,7 +509,7 @@ get_surface_counter_val(struct comp_target *ct)
 	} else if (ret == VK_ERROR_OUT_OF_DATE_KHR) {
 		COMP_ERROR(cts->base.c, "vkGetSwapchainCounterEXT: Swapchain out of date!");
 	} else {
-		COMP_ERROR(cts->base.c, "vkGetSwapchainCounterEXT: %s", vk_result_string(ret));
+		COMP_ERROR(cts->base.c, "vkGetSwapchainCounterEXT: %s", vk_str_result(ret));
 	}
 
 	return counter_val;
@@ -514,7 +532,7 @@ vblank_event_func(struct comp_target *ct, int64_t *out_timestamp_ns)
 	VkFence vblank_event_fence = VK_NULL_HANDLE;
 	ret = vk->vkRegisterDisplayEventEXT(vk->device, cts->display, &event_info, NULL, &vblank_event_fence);
 	if (ret != VK_SUCCESS) {
-		COMP_ERROR(ct->c, "vkRegisterDisplayEventEXT: %s", vk_result_string(ret));
+		COMP_ERROR(ct->c, "vkRegisterDisplayEventEXT: %s", vk_str_result(ret));
 		return false;
 	}
 
@@ -558,7 +576,7 @@ vblank_event_func(struct comp_target *ct, int64_t *out_timestamp_ns)
 	} else if (ret == VK_TIMEOUT) {
 		COMP_WARN(ct->c, "vkWaitForFences: VK_TIMEOUT");
 	} else {
-		COMP_ERROR(ct->c, "vkWaitForFences: %s", vk_result_string(ret));
+		COMP_ERROR(ct->c, "vkWaitForFences: %s", vk_str_result(ret));
 	}
 
 	vk->vkDestroyFence(vk->device, vblank_event_fence, NULL);
@@ -676,7 +694,7 @@ target_init_semaphores(struct comp_target_swapchain *cts)
 
 	ret = vk->vkCreateSemaphore(vk->device, &info, NULL, &cts->base.semaphores.present_complete);
 	if (ret != VK_SUCCESS) {
-		COMP_ERROR(cts->base.c, "vkCreateSemaphore: %s", vk_result_string(ret));
+		COMP_ERROR(cts->base.c, "vkCreateSemaphore: %s", vk_str_result(ret));
 	}
 
 	VK_NAME_SEMAPHORE(vk, cts->base.semaphores.present_complete,
@@ -685,7 +703,7 @@ target_init_semaphores(struct comp_target_swapchain *cts)
 	cts->base.semaphores.render_complete_is_timeline = false;
 	ret = vk->vkCreateSemaphore(vk->device, &info, NULL, &cts->base.semaphores.render_complete);
 	if (ret != VK_SUCCESS) {
-		COMP_ERROR(cts->base.c, "vkCreateSemaphore: %s", vk_result_string(ret));
+		COMP_ERROR(cts->base.c, "vkCreateSemaphore: %s", vk_str_result(ret));
 	}
 
 	VK_NAME_SEMAPHORE(vk, cts->base.semaphores.render_complete, "comp_target_swapchain semaphore render complete");
@@ -710,16 +728,9 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 
 	assert(present_queue != NULL);
 
-	int64_t now_ns = os_monotonic_get_ns();
 	// Some platforms really don't like the pacing_compositor code.
 	bool use_display_timing_if_available =
 	    debug_get_bool_option_use_display_timing() && cts->timing_usage == COMP_TARGET_USE_DISPLAY_IF_AVAILABLE;
-	if (cts->upc == NULL && use_display_timing_if_available && vk->has_GOOGLE_display_timing) {
-		struct u_pc_display_timing_config config = u_pc_display_timing_get_default_config();
-		u_pc_display_timing_create(ct->c->frame_interval_ns, &config, &cts->upc);
-	} else if (cts->upc == NULL) {
-		u_pc_fake_create(ct->c->frame_interval_ns, now_ns, &cts->upc);
-	}
 
 	// Free old image views.
 	destroy_image_views(cts);
@@ -742,8 +753,9 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 	struct vk_surface_info info = {0};
 	ret = vk_surface_info_fill_in(vk, &info, cts->surface.handle);
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vk_surface_info_fill_in: %s", vk_result_string(ret));
+		VK_ERROR(vk, "vk_surface_info_fill_in: %s", vk_str_result(ret));
 		destroy_old(cts, old_swapchain_handle);
+		ensure_pacer(cts, use_display_timing_if_available);
 		return;
 	}
 
@@ -887,7 +899,8 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 	destroy_old(cts, old_swapchain_handle);
 
 	if (ret != VK_SUCCESS) {
-		COMP_ERROR(ct->c, "vkCreateSwapchainKHR: %s", vk_result_string(ret));
+		COMP_ERROR(ct->c, "vkCreateSwapchainKHR: %s", vk_str_result(ret));
+		ensure_pacer(cts, use_display_timing_if_available);
 		return;
 	}
 
@@ -932,6 +945,8 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 	}
 #endif
 
+	ensure_pacer(cts, use_display_timing_if_available);
+
 	// Done now.
 	return;
 
@@ -939,6 +954,7 @@ error_print_and_free:
 	vk_print_surface_info(vk, &info, U_LOGGING_ERROR);
 	destroy_old(cts, old_swapchain_handle);
 	vk_surface_info_destroy(&info);
+	ensure_pacer(cts, use_display_timing_if_available);
 }
 
 static bool
@@ -1152,8 +1168,31 @@ comp_target_swapchain_is_shared_presentable_image(struct comp_target *ct)
  */
 
 static void
+comp_target_swapchain_allocate_frame(struct comp_target *ct, int64_t *out_frame_id)
+{
+	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
+
+	int64_t frame_id = -1;
+	u_pc_allocate_frame(cts->upc, &frame_id);
+
+	cts->current_frame_id = frame_id;
+
+	*out_frame_id = frame_id;
+}
+
+static void
+comp_target_swapchain_update_present_offset(struct comp_target *ct,
+                                            int64_t frame_id,
+                                            int64_t present_to_display_offset_ns)
+{
+	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
+
+	u_pc_update_present_offset(cts->upc, frame_id, present_to_display_offset_ns);
+}
+
+static void
 comp_target_swapchain_calc_frame_pacing(struct comp_target *ct,
-                                        int64_t *out_frame_id,
+                                        int64_t frame_id,
                                         int64_t *out_wake_up_time_ns,
                                         int64_t *out_desired_present_time_ns,
                                         int64_t *out_present_slop_ns,
@@ -1161,7 +1200,6 @@ comp_target_swapchain_calc_frame_pacing(struct comp_target *ct,
 {
 	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
 
-	int64_t frame_id = -1;
 	int64_t wake_up_time_ns = 0;
 	int64_t desired_present_time_ns = 0;
 	int64_t present_slop_ns = 0;
@@ -1170,19 +1208,16 @@ comp_target_swapchain_calc_frame_pacing(struct comp_target *ct,
 	int64_t min_display_period_ns = 0;
 	int64_t now_ns = os_monotonic_get_ns();
 
-	u_pc_predict(cts->upc,                     //
-	             now_ns,                       //
-	             &frame_id,                    //
-	             &wake_up_time_ns,             //
-	             &desired_present_time_ns,     //
-	             &present_slop_ns,             //
-	             &predicted_display_time_ns,   //
-	             &predicted_display_period_ns, //
-	             &min_display_period_ns);      //
+	u_pc_predict_frame(cts->upc,                     //
+	                   frame_id,                     //
+	                   now_ns,                       //
+	                   &wake_up_time_ns,             //
+	                   &desired_present_time_ns,     //
+	                   &present_slop_ns,             //
+	                   &predicted_display_time_ns,   //
+	                   &predicted_display_period_ns, //
+	                   &min_display_period_ns);      //
 
-	cts->current_frame_id = frame_id;
-
-	*out_frame_id = frame_id;
 	*out_wake_up_time_ns = wake_up_time_ns;
 	*out_desired_present_time_ns = desired_present_time_ns;
 	*out_predicted_display_time_ns = predicted_display_time_ns;
@@ -1345,6 +1380,8 @@ comp_target_swapchain_init_and_set_fnptrs(struct comp_target_swapchain *cts,
 	cts->base.acquire = comp_target_swapchain_acquire_next_image;
 	cts->base.present = comp_target_swapchain_present;
 	cts->base.wait_for_present = comp_target_swapchain_wait_for_present;
+	cts->base.allocate_frame = comp_target_swapchain_allocate_frame;
+	cts->base.update_present_offset = comp_target_swapchain_update_present_offset;
 	cts->base.calc_frame_pacing = comp_target_swapchain_calc_frame_pacing;
 	cts->base.mark_timing_point = comp_target_swapchain_mark_timing_point;
 	cts->base.update_timings = comp_target_swapchain_update_timings;

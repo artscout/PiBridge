@@ -10,13 +10,26 @@ set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
 add_library(
 	st_gui_base STATIC
 	gui_common.h
+	gui_draw.c
+	gui_draw.h
+	gui_draw_var.c
+	gui_draw_var.h
 	gui_imgui.h
 	gui_ogl.c
 	gui_ogl.h
 	gui_ogl_sink.c
+	gui_scale.c
 	gui_scene.cpp
 	gui_scene_debug.c
 	gui_stb.c
+	gui_var_finder.cpp
+	gui_var_finder.h
+	gui_var_render.c
+	gui_var_render.h
+	gui_var_views.c
+	gui_var_views.h
+	gui_var_window_picker.c
+	gui_var_window_picker.h
 	gui_widget_native_images.c
 	gui_widget_native_images.h
 	gui_window_record.c
@@ -30,6 +43,7 @@ target_link_libraries(
 		aux_util_sink
 		aux_os
 		aux_ogl
+		aux_glue
 		xrt-external-imgui
 	)
 target_include_directories(st_gui_base INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/..)
@@ -88,5 +102,13 @@ if(XRT_BUILD_DRIVER_REMOTE)
 endif()
 
 if(XRT_HAVE_SDL2)
+	add_library(st_gui_sdl2 STATIC gui_sdl2.c gui_sdl2.h)
+	target_link_libraries(
+		st_gui_sdl2
+		PUBLIC st_gui_base xrt-external-imgui-sdl2
+		PRIVATE aux_util aux_ogl
+		)
+	target_include_directories(st_gui_sdl2 INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+
 	target_link_libraries(st_gui PUBLIC xrt-external-imgui-sdl2)
 endif()

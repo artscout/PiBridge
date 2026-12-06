@@ -3,7 +3,9 @@
 // checkout) writes the head ring, which this library reads, and reads the offset file this library writes.
 // Skipped (77) without the checkout.
 #include "pibridge/anchor/rustx.h"
+#include "pibridge/anchor/stage.h"
 #include "pibridge/anchor/world.h"
+#include "pibridge/cam/rustfmt.h"
 #include "pibridge_test.h"
 
 #include <cmath>
@@ -15,12 +17,15 @@
 
 using namespace pibridge;
 namespace g = cam::geom;
+namespace rf = cam::rfmt;
 
 #ifdef PIBRIDGE_HAVE_MONADO_ANCHOR
 extern "C" {
 void pibridge_monado_anchor_query(std::int64_t at_ns, const float p[7], std::uint32_t flags, float out[7]);
 int pibridge_monado_anchor_state(float offset[7], float applied[7]);
 void pibridge_monado_clock_shift(std::int64_t ns);
+void pibridge_monado_stage_init(float lift_m);
+int pibridge_monado_stage_query(const float p[7], float out[7], char* room, std::size_t room_len);
 }
 
 TEST(monado_ring_and_our_offset) {
@@ -101,6 +106,71 @@ TEST(monado_ring_and_our_offset) {
     pibridge_monado_clock_shift(300000000);
     pibridge_monado_anchor_query(static_cast<std::int64_t>(t0 + 4000000ull * 142), p, ori | pos, out);
     CHECK((pibridge_monado_anchor_state(so, sa) & 2) == 0);
+    std::filesystem::remove_all(d);
+}
+TEST(monado_pose_shm_driver_applies_our_stage) {
+    const char* t = std::getenv("TMPDIR");
+    const std::string d = std::string(t != nullptr ? t : "/tmp") + "/anchor-stage-" + std::to_string(anchor::rs::process_id());
+    std::filesystem::remove_all(d);
+    std::filesystem::create_directories(d);
+    const std::string stage = d + "/stage", off = d + "/anchor.offset";
+    ::setenv("PIBRIDGE_STAGE_FILE", stage.c_str(), 1);
+    ::setenv("PIMAX_ANCHOR_FILE", off.c_str(), 1);
+    // a stage of an earlier session: the driver deletes it at its start
+    CHECK(cam::write_file(stage, "pibridge-stage 1\nfloor 9\ncentre 9 9\nyaw 90\n").has_value());
+    pibridge_monado_stage_init(1.65f);
+    CHECK(!cam::path_exists(stage));
+    // no stage: the lift (the tracker origin the eye height above STAGE's floor); the orientation untouched
+    const float p[7] = {0.5f, 0.1f, -0.25f, 0.0f, 0.3826834f, 0.0f, 0.9238795f};
+    float out[7];
+    char room[64];
+    CHECK(pibridge_monado_stage_query(p, out, room, sizeof room) == 0);
+    CHECK(std::abs(out[0] - 0.5f) < 1e-6 && std::abs(out[1] - 1.75f) < 1e-6 && std::abs(out[2] + 0.25f) < 1e-6);
+    CHECK(out[4] == p[4] && out[6] == p[6]);
+    // our stage, but no offset yet: still the lift (the tracker world is raw)
+    anchor::Stage st;
+    st.room = "home";
+    st.floor_y = -1.6425;
+    st.centre = {0.3125, -0.845};
+    st.yaw = rf::to_radians(37.5);
+    st.size = std::array<double, 2>{2.0, 2.5};
+    CHECK(anchor::write_stage(stage, st).has_value());
+    pibridge_monado_clock_shift(300000000);
+    CHECK(pibridge_monado_stage_query(p, out, room, sizeof room) == 0);
+    CHECK(std::abs(out[1] - 1.75f) < 1e-6);
+    // the offset arrives: the stage applies -- the same numbers as our stage_from_room (float rounding)
+    CHECK(cam::write_file(off, "pimax-anchor-offset 1\npid 1\npose 0 0 0 0 0 0 1\n").has_value());
+    pibridge_monado_clock_shift(300000000);
+    CHECK(pibridge_monado_stage_query(p, out, room, sizeof room) == 1);
+    CHECK(std::string(room) == "home");
+    const g::Pose sfr = anchor::stage_from_room(st);
+    const g::Vec3 want = sfr.apply({p[0], p[1], p[2]});
+    for (int i = 0; i < 3; i++) {
+        CHECK(std::abs(out[i] - want[i]) < 1e-5);
+    }
+    // the orientation: yaw(-37.5) * yaw(45) = yaw(7.5)
+    const double half = rf::to_radians(7.5) / 2;
+    CHECK(std::abs(out[4] - std::sin(half)) < 1e-5 && std::abs(out[6] - std::cos(half)) < 1e-5);
+    // the centre on the floor is STAGE's origin
+    const float c[7] = {0.3125f, -1.6425f, -0.845f, 0, 0, 0, 1};
+    pibridge_monado_clock_shift(300000000);
+    CHECK(pibridge_monado_stage_query(c, out, room, sizeof room) == 1);
+    CHECK(std::abs(out[0]) < 1e-5 && std::abs(out[1]) < 1e-5 && std::abs(out[2]) < 1e-5);
+    // a recenter rewrites the file: picked up by its mtime (one kernel tick later)
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    const anchor::Stage rc = anchor::recentred(st, g::Pose{g::rot_x(0.0), {2.0, 0.1, -3.0}});
+    CHECK(anchor::write_stage(stage, rc).has_value());
+    pibridge_monado_clock_shift(300000000);
+    const float h[7] = {2.0f, 0.1f, -3.0f, 0, 0, 0, 1};
+    CHECK(pibridge_monado_stage_query(h, out, room, sizeof room) == 1);
+    CHECK(std::abs(out[0]) < 1e-5 && std::abs(out[2]) < 1e-5 && std::abs(out[1] - (0.1 + 1.6425)) < 1e-4);
+    // the stage removed (a room without a stored floor placed): the lift again
+    anchor::remove_stage(stage);
+    pibridge_monado_clock_shift(300000000);
+    CHECK(pibridge_monado_stage_query(p, out, room, sizeof room) == 0);
+    CHECK(std::abs(out[1] - 1.75f) < 1e-6);
+    ::unsetenv("PIBRIDGE_STAGE_FILE");
+    ::unsetenv("PIMAX_ANCHOR_FILE");
     std::filesystem::remove_all(d);
 }
 #else

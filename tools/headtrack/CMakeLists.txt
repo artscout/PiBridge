@@ -4,7 +4,7 @@
 add_library(pibridge_headtrack_core STATIC src/headtrack.cpp src/shadow_take.cpp src/sysmon.cpp src/vit_host.cpp src/world.cpp)
 target_include_directories(pibridge_headtrack_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
                                                    PRIVATE ${PROJECT_SOURCE_DIR}/winbridge)
-target_link_libraries(pibridge_headtrack_core PUBLIC pibridge_hmd pibridge_cam pibridge_ctrl pibridge_ctrltrack pibridge_common ${CMAKE_DL_LIBS})
+target_link_libraries(pibridge_headtrack_core PUBLIC pibridge_hmd pibridge_cam pibridge_ctrl pibridge_ctrltrack pibridge_anchor pibridge_common ${CMAKE_DL_LIBS})
 
 add_executable(pibridge-headtrack src/main.cpp)
 target_link_libraries(pibridge-headtrack PRIVATE pibridge_headtrack_core)

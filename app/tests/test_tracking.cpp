@@ -178,6 +178,38 @@ TEST(env_and_readiness_of_the_original_crystal_on_monado) {
     CHECK(!recReadiness(s, {}).blocking.join(QString()).contains(QStringLiteral("Lighthouse module")));
 }
 
+TEST(monado_backend_tracks_with_pibridge_headtrack) {
+    // the Monado backend on the Crystal Super: pibridge-headtrack holds the headset and writes the pose shm,
+    // monado-service shows the picture posed by it (the pose-shm builder, no device, no SLAM of its own)
+    RecSetup s = fakeRecSetup(QStringLiteral("/r"));
+    s.backend = VrBackend::Monado;
+    s.monadoHeadtrack = true;
+    const IoSettings io = IoSettings::recommended();
+    CHECK(io.headtrack && io.slam);
+    const IoSessionEnv e = buildIoEnv(io, s, 90, {}, {});
+    for (const char* want : {"XRT_BUILDER=pibridge_og", "PIMAX_NO_DEVICE=1", "PIMAX_SLAM=0", "PIMAX_CTRL_TRACK=0",
+                             "PIBRIDGE_BACKEND=monado", "PIMAX_FPS=90"}) {
+        CHECK(has(e.monado, want));
+    }
+    CHECK(!hasPrefix(e.monado, "PIMAX_MODEL") && !hasPrefix(e.monado, "PIMAX_ANCHOR") && !hasPrefix(e.monado, "VIT_SYSTEM_LIBRARY_PATH"));
+    CHECK(e.ctrltrack); // pibridge-ctrltrack runs beside it
+    // headtrack gets the generic settings (the output layer's switches, the anchor hook) and the Monado backend
+    CHECK(!e.headtrack.isEmpty() && has(e.headtrack, "PIMAX_SLAM=1") && has(e.headtrack, "PIMAX_ANCHOR=1"));
+    s.eyeHeight = 1.65;
+    CHECK(has(buildIoEnv(io, s, 90, {}, {}).monado, "PIBRIDGE_LOCAL_ABOVE_STAGE_M=1.650")); // STAGE's floor below the start head
+    const RecProcSpec h = headtrackSpec(s, QStringLiteral("/l"));
+    CHECK(h.env.contains(QStringLiteral("PIBRIDGE_BACKEND=monado")) && !h.env.contains(QStringLiteral("PIBRIDGE_BACKEND=steamvr")));
+    CHECK(h.args.contains(QStringLiteral("--vit")));
+    // the SteamVR backend: headtrack's environment as before
+    s.backend = VrBackend::SteamVr;
+    s.monadoHeadtrack = false;
+    CHECK(headtrackSpec(s, QStringLiteral("/l")).env.contains(QStringLiteral("PIBRIDGE_BACKEND=steamvr")));
+    // without pibridge-headtrack the Monado backend cannot start
+    s.backend = VrBackend::Monado;
+    s.headtrack.path.clear();
+    CHECK(recReadiness(s, {}).blocking.join(QString()).contains(QStringLiteral("pibridge-headtrack was not found")));
+}
+
 TEST(controller_engine_and_tracker_switches) {
     // pibridge-ctrltrack's tracker is not a setting (the sliding window; PIBRIDGE_CTRL_TRACKER only for experiments)
     RecSetup s = fakeRecSetup(QStringLiteral("/r"));
@@ -718,6 +750,22 @@ TEST(start_inside_out_readiness) {
     CHECK(ioChip(RecState::Idle, false).text == QStringLiteral("NOT READY"));
 }
 
+TEST(monado_backend_session_starts_headtrack_before_monado) {
+    LiveRig r;
+    r.setup.backend = VrBackend::Monado;
+    r.setup.monadoHeadtrack = true;
+    CHECK(r.c->start());
+    CHECK(r.names() == QStringList{QStringLiteral("broker")});
+    r.at(600);
+    CHECK((r.names() == QStringList{QStringLiteral("broker"), QStringLiteral("ctrltrack"), QStringLiteral("headtrack"),
+                                    QStringLiteral("monado")}));
+    CHECK(has(r.procs->started[2].env, "PIBRIDGE_BACKEND=monado"));
+    CHECK(has(r.procs->started[3].env, "XRT_BUILDER=pibridge_og") && has(r.procs->started[3].env, "PIMAX_NO_DEVICE=1"));
+    r.at(600 + kIoSettleMs);
+    CHECK(r.c->state() == RecState::Recording);
+    CHECK(r.c->message().contains(QStringLiteral("PiBridge's head and controller tracking")));
+}
+
 TEST(start_inside_out_runs_and_stops_exactly_what_it_started) {
     LiveRig r;
     CHECK(r.c->start());
@@ -950,7 +998,8 @@ TEST(room_map_auto_starts_with_a_saved_room_and_stops_by_pid) {
     QStringList want{QStringLiteral("auto"), QStringLiteral("--name"), QStringLiteral("home"), QStringLiteral("--wait"),
                      QStringLiteral("120"), QStringLiteral("--backend"), vrBackendName(currentVrBackend())};
     if (r.setup.io.slam && r.setup.io.slamEngine == SlamEngine::Basalt) {
-        want << QStringLiteral("--confirm") << QStringLiteral("12"); // Basalt: the start fix checked once more
+        // Basalt: the start fix checked once more, then the gated drift estimator (2026-12-05)
+        want << QStringLiteral("--confirm") << QStringLiteral("12") << QStringLiteral("--track") << QStringLiteral("--dry-run");
     }
     CHECK(m.args == want);
     CHECK(m.logPath == r.c->session()->logDir() + QStringLiteral("/roommap.log"));
@@ -1114,7 +1163,9 @@ TEST(room_map_words_files_and_gates) {
     CHECK(!eyeHeightOf(QString(), QString()));
     CHECK(std::fabs(*eyeHeightOf(QStringLiteral("1.78"), QString()) - 1.66608) < 1e-9);
     CHECK(*eyeHeightOf(QStringLiteral("1.78"), QStringLiteral("1,68 m")) == 1.68);
-    CHECK(!eyeHeightOf(QStringLiteral("178"), QString()));            // centimetres: not taken
+    CHECK(std::fabs(*eyeHeightOf(QStringLiteral("178"), QString()) - 1.66608) < 1e-9); // centimetres: taken as 1.78 m
+    CHECK(*eyeHeightOf(QStringLiteral("178"), QStringLiteral("168")) == 1.68);
+    CHECK(!eyeHeightOf(QStringLiteral("17"), QString()));              // neither metres nor centimetres
     CHECK(*eyeHeightOf(QStringLiteral("1.78"), QStringLiteral("x")) == *derivedEyeHeight(QStringLiteral("1.78")));
     CHECK((roomMapHeadsetArgs(QStringLiteral("home"), QStringLiteral("/t/rm"), QStringLiteral("/r"), 1.68).mid(9) ==
            QStringList{QStringLiteral("--eye-height"), QStringLiteral("1.680")}));

@@ -29,14 +29,17 @@ constexpr std::uint32_t MAGIC = 0x434E4150u;
 constexpr std::size_t SLOTS = 128, HDR = 16, SLOT = 40, SIZE = HDR + SLOTS * SLOT;
 constexpr double SLEW_M_S = 0.05, SLEW_DEG_S = 2.0;
 
-// The anchor files of the SteamVR backend (libpibridge-anchor backend.h; pibridge-headtrack is that backend by
-// definition): <runtime>/pibridge/steamvr/<leaf>, the explicit PIMAX_ANCHOR_* file first. Monado's files are its own.
+// The anchor files of the backend pibridge-headtrack tracks for (libpibridge-anchor backend.h: PIBRIDGE_BACKEND, set by
+// the app's session; "steamvr" unless it says "monado"): <runtime>/pibridge/<backend>/<leaf>, the explicit
+// PIMAX_ANCHOR_* file first. pibridge-roommap and pibridge-roomsetup read the same backend's files (--backend).
 std::string path_of(const char* env, const char* leaf) {
     if (const char* e = std::getenv(env); e != nullptr && *e != '\0') {
         return e;
     }
     const char* d = std::getenv("XDG_RUNTIME_DIR");
-    const std::string dir = std::string(d != nullptr && *d != '\0' ? d : "/tmp") + "/pibridge/steamvr";
+    const char* b = std::getenv("PIBRIDGE_BACKEND");
+    const std::string backend = b != nullptr && std::string_view(b) == "monado" ? "monado" : "steamvr";
+    const std::string dir = std::string(d != nullptr && *d != '\0' ? d : "/tmp") + "/pibridge/" + backend;
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     return dir + "/" + leaf;
@@ -170,9 +173,27 @@ World::World() : ring_path_(path_of("PIMAX_ANCHOR_HEAD_FILE", "anchor.head")),
     // cannot move it. Default OFF: today the chaperone's universe carries the floor (its standing translation y), so
     // applying it here too would double it (the old "2 m above the floor" bug). Moving the floor onto this held anchor
     // needs the chaperone written floor-neutral in the same change -- see the plan. PIMAX_ANCHOR_VERTICAL=1 to try it.
-    apply_vertical_ = false;
-    if (const char* e = std::getenv("PIMAX_ANCHOR_VERTICAL"); e != nullptr && e[0] == '1') {
-        apply_vertical_ = true;
+    // The Monado backend (PIBRIDGE_BACKEND=monado, since 2026-12-05): no chaperone, so the anchor carries the floor: a
+    // room offset's vertical is applied (small: Monado's STAGE already lies the eye height below the start head, the
+    // pose-shm builder's PIBRIDGE_LOCAL_ABOVE_STAGE_M; the room map corrects the rest).
+    const char* bk = std::getenv("PIBRIDGE_BACKEND");
+    apply_vertical_ = bk != nullptr && std::string_view(bk) == "monado";
+    if (const char* e = std::getenv("PIMAX_ANCHOR_VERTICAL"); e != nullptr && (e[0] == '1' || e[0] == '0')) {
+        apply_vertical_ = e[0] == '1';
+    }
+    // How high this tracker's origin (the start head) lies above Monado's STAGE floor (the pose-shm builder's
+    // PIBRIDGE_LOCAL_ABOVE_STAGE_M): written next to the ring for pibridge-roommap (floor.cpp origin_height), which
+    // cannot rely on /proc/<pid>/environ (unreadable for a process with capabilities).
+    if (const char* las = std::getenv("PIBRIDGE_LOCAL_ABOVE_STAGE_M"); las != nullptr && *las != '\0') {
+        const std::string p = path_of("PIBRIDGE_ORIGIN_HEIGHT_FILE", "origin-height");
+        const std::string tmp = p + "." + std::to_string(::getpid()) + ".tmp";
+        if (FILE* f = std::fopen(tmp.c_str(), "w"); f != nullptr) {
+            std::fprintf(f, "%s\n", las);
+            std::fclose(f);
+            if (::rename(tmp.c_str(), p.c_str()) != 0) {
+                ::unlink(tmp.c_str());
+            }
+        }
     }
     if (live_owner(ring_path_) != 0) {
         return; // another live tracker owns the room anchor: its ring and offset stay (room anchor off here)

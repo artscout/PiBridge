@@ -681,16 +681,52 @@ int imu_log_bench(const std::string& path, const std::string& calib_json, bool p
         return V3{a.second.p[0] + (b.second.p[0] - a.second.p[0]) * f, a.second.p[1] + (b.second.p[1] - a.second.p[1]) * f,
                   a.second.p[2] + (b.second.p[2] - a.second.p[2]) * f};
     };
+    // BENCH_FIX_VEL=FIXES.csv (pibridge-ctrlbench --dump with BENCH_DUMP_FIXES, the same session): the tracker's
+    // velocity of each fix (head frame), handed to the fuser as headtrack does live (the log does not carry it)
+    std::map<std::uint64_t, V3> fix_vel;
+    if (const char* fv = std::getenv("BENCH_FIX_VEL"); fv != nullptr && *fv != '\0') {
+        if (FILE* f = std::fopen(fv, "r"); f != nullptr) {
+            char line[512];
+            while (std::fgets(line, sizeof line, f) != nullptr) {
+                unsigned long long ns = 0;
+                unsigned fr = 0, slot = 0;
+                double x, y, z, qx, qy, qz, qw, rms, vx, vy, vz;
+                unsigned leds = 0, cams = 0, few = 0, model = 0;
+                if (std::sscanf(line, "%u,%llu,%u,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%u,%u,%lf,%u,%u,%lf,%lf,%lf", &fr, &ns, &slot,
+                                &x, &y, &z, &qx, &qy, &qz, &qw, &leds, &cams, &rms, &few, &model, &vx, &vy, &vz) == 18 &&
+                    slot == hand) {
+                    fix_vel[ns] = V3{vx, vy, vz};
+                }
+            }
+            std::fclose(f);
+        }
+        std::printf("tracker velocities: %zu fixes\n", fix_vel.size());
+    }
     // 1. the whole log replayed without cuts: how often the replay's verdicts agree with the logged ones, and the
     // overshoot after hard stops (the shown pose past where the hand came to rest, along the motion)
     {
         fu::Fuser fz(hand, cfg, cal);
         std::size_t same = 0, n = 0;
         std::vector<std::pair<std::uint64_t, V3>> shown, logged;
+        std::vector<fu::P> shown_head, shown_pose;
+        std::vector<std::size_t> fix_at; // shown index each fix arrived before (the step metric)
         for (const auto& l : lines) {
             if (l.kind == 'I') {
                 fz.sample_acc(l.t, l.dev, l.g, l.a);
+            } else if (l.kind == 'O' && cfg.passthrough) {
+                // headtrack's passthrough: the tracker's fixes and predictions as they are
+                std::optional<V3> v;
+                if (const auto it = fix_vel.find(l.t); it != fix_vel.end()) {
+                    v = fu::qrot(l.head.q, it->second);
+                }
+                fz.pass_fix(l.t, l.w, l.head, v, l.verdict == "pred", l.rms, l.leds);
+                fix_at.push_back(shown.size());
+                same += 1;
+                n++;
             } else if (l.kind == 'O') {
+                if (const auto it = fix_vel.find(l.t); it != fix_vel.end()) {
+                    fz.optical_velocity(l.t, fu::qrot(l.head.q, it->second));
+                }
                 const std::string v = fz.optical_with(l.t, l.w, l.head, l.rms, l.leds, std::nullopt);
                 same += v == l.verdict;
                 n++;
@@ -698,8 +734,26 @@ int imu_log_bench(const std::string& path, const std::string& calib_json, bool p
                 const auto [st, p] = fz.get(l.t, l.head);
                 if (st != fu::State::None) {
                     shown.emplace_back(l.t, p.p);
+                    shown_head.push_back(l.head);
+                    shown_pose.push_back(p);
                 }
                 logged.emplace_back(l.t, l.w.p);
+            }
+        }
+        // BENCH_SHOWN_OUT=FILE: the replay's shown positions with the head (t_ns,x,y,z,hx,hy,hz,hqx,hqy,hqz,hqw), to compare with another truth
+        if (const char* out = std::getenv("BENCH_SHOWN_OUT"); out != nullptr && *out != '\0') {
+            if (FILE* f = std::fopen(out, "w"); f != nullptr) {
+                for (std::size_t i = 0; i < shown.size(); i++) {
+                    const auto& [t, p] = shown[i];
+                    const fu::P& h = shown_head[i];
+                    const fu::Q& cq = shown_pose[i].q;
+                    // the 12th column: 1 when a fix arrived just before this pose (the step metric)
+                    const bool after_fix = std::binary_search(fix_at.begin(), fix_at.end(), i);
+                    std::fprintf(f, "%llu,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.6f,%.6f,%.6f,%.6f,%d,%.6f,%.6f,%.6f,%.6f\n",
+                                 static_cast<unsigned long long>(t), p[0], p[1], p[2], h.p[0], h.p[1], h.p[2], h.q[0],
+                                 h.q[1], h.q[2], h.q[3], after_fix ? 1 : 0, cq[0], cq[1], cq[2], cq[3]);
+                }
+                std::fclose(f);
             }
         }
         std::printf("replay: %zu of %zu verdicts as logged (all of them with the logging fuser's config and "

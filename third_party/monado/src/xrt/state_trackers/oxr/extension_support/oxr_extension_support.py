@@ -72,6 +72,7 @@ EXTENSIONS = (
     ['XR_EXT_composition_layer_inverted_alpha', 'XRT_FEATURE_OPENXR_INVERTED_ALPHA'],
     ['XR_EXT_debug_utils', 'XRT_FEATURE_OPENXR_DEBUG_UTILS'],
     ['XR_EXT_dpad_binding'],
+    ['XR_EXT_enumerate_swapchain_formats2', 'XRT_FEATURE_OPENXR_ENUMERATE_SWAPCHAIN_FORMATS2'],
     ['XR_EXT_eye_gaze_interaction', 'XRT_FEATURE_OPENXR_INTERACTION_EXT_EYE_GAZE'],
     ['XR_EXT_future', 'XRT_FEATURE_OPENXR_FUTURE_EXT'],
     ['XR_EXT_hand_interaction', 'XRT_FEATURE_OPENXR_INTERACTION_EXT_HAND'],
@@ -84,6 +85,7 @@ EXTENSIONS = (
     ['XR_EXT_plane_detection', 'XRT_FEATURE_OPENXR_PLANE_DETECTION'],
     ['XR_EXT_samsung_odyssey_controller', 'XRT_FEATURE_OPENXR_INTERACTION_WINMR'],
     ['XR_EXT_user_presence', 'XRT_FEATURE_OPENXR_USER_PRESENCE'],
+    ['XR_EXT_view_configuration_views_change', 'XRT_FEATURE_OPENXR_VIEW_CONFIGURATION_VIEWS_CHANGE'],
     # Vendor extensions, sorted alphabetically.
     ['XR_ANDROID_face_tracking', 'XRT_FEATURE_OPENXR_FACE_TRACKING_ANDROID'],
     ['XR_BD_body_tracking', 'XRT_FEATURE_OPENXR_BODY_TRACKING_BD'],
@@ -121,6 +123,7 @@ EXTENSIONS = (
     ['XR_HTCX_vive_tracker_interaction', 'ALWAYS_DISABLED'],
     ['XR_MNDX_ball_on_a_stick_controller', 'XRT_FEATURE_OPENXR_INTERACTION_MNDX'],
     ['XR_MNDX_blubur_s1', 'XRT_FEATURE_OPENXR_INTERACTION_MNDX'],
+    ['XR_MNDX_composition_layer_alpha_blend_system_ui', 'XRT_FEATURE_OPENXR_LAYER_MNDX_ALPHA_BLEND_SYSTEM_UI'],
     ['XR_MNDX_egl_enable', 'XR_USE_PLATFORM_EGL'],
     ['XR_MNDX_flipvr', 'XRT_FEATURE_OPENXR_INTERACTION_MNDX'],
     ['XR_MNDX_force_feedback_curl', 'XRT_FEATURE_OPENXR_FORCE_FEEDBACK_CURL'],

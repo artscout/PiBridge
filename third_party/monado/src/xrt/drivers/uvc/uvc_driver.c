@@ -11,8 +11,16 @@
  * @ingroup drv_uvc
  */
 
+#include "xrt/xrt_config_os.h"
+
+#if defined(XRT_OS_WINDOWS)
+// libusb.h stopped bringing in struct timeval via winsock.h in 1.0.30.
+#include <winsock2.h>
+#endif
+
 #include "util/u_debug.h"
 #include "util/u_frameserver.h"
+#include "util/u_time.h"
 
 #include "math/m_api.h"
 
@@ -20,6 +28,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <libusb.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -226,14 +235,27 @@ process_payload(struct uvc_fs *stream, unsigned char *payload, size_t len)
 			// time.
 			timepoint_ns custom_timestamp;
 			uint64_t custom_sequence_id = frame->source_sequence;
-			if (stream->get_frame_timestamp &&
-			    stream->get_frame_timestamp(stream->get_frame_timestamp_user_data, //
-			                                &custom_timestamp,                     //
-			                                &custom_sequence_id,                   //
-			                                time,                                  //
-			                                pts)) {                                //
-				frame->timestamp = custom_timestamp;
-				frame->source_sequence = custom_sequence_id;
+			if (stream->get_frame_timestamp) {
+				bool success = stream->get_frame_timestamp( //
+				    stream->get_frame_timestamp_user_data,  //
+				    &custom_timestamp,                      //
+				    &custom_sequence_id,                    //
+				    time,                                   //
+				    pts);
+				if (success) {
+					frame->timestamp = custom_timestamp;
+					frame->source_sequence = custom_sequence_id;
+				} else {
+					stream->skip_frame = true;
+					stream->frames_dropped_from_timestamp_callback += 1;
+
+					if ((stream->frames_dropped_from_timestamp_callback % 100) == 0) {
+						UVC_DEBUG(stream,
+						          "Dropped %" PRIu64
+						          " frames due to timestamp callback failure.",
+						          stream->frames_dropped_from_timestamp_callback);
+					}
+				}
 			}
 
 			if (stream->skip_frame_start != 0 && stream->cur_frame) {
@@ -349,7 +371,7 @@ iso_transfer_cb(struct libusb_transfer *transfer)
 		}
 
 		// sleep 500us between retries
-		os_nanosleep(OS_NS_PER_USEC * 500);
+		os_nanosleep(U_TIME_1US_IN_NS * 500);
 	}
 
 	if (ret < 0) {
@@ -686,6 +708,8 @@ uvc_fs_create(libusb_context *usb_ctx,
 	u_var_add_root(stream, "UVC Frameserver", true);
 	u_var_add_ro_text(stream, stream->base.product, "Card");
 	u_var_add_log_level(stream, &stream->log_level, "Log Level");
+	u_var_add_ro_u64(stream, &stream->frames_dropped_from_timestamp_callback,
+	                 "Frames dropped from timestamp callback");
 	u_var_add_sink_debug(stream, &stream->usd, "Output");
 
 	*out_stream = &stream->base;

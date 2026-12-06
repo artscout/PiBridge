@@ -10,6 +10,7 @@
 #include "xrt/xrt_session.h"
 #include "xrt/xrt_tracking.h"
 #include "math/m_api.h"
+#include "util/u_tracking_origin.h"
 #include "util/u_recenter.h"
 #include "b_space_overseer.h"
 
@@ -74,9 +75,10 @@ yawOf(const struct xrt_quat &q)
 
 TEST_CASE("app local spaces follow a driver recenter")
 {
+	// Upstream (d960dc2a2): origins carry an id and must be added before any device using them; the legacy setup
+	// adds them, u_tracking_origin_init gives the id.
 	struct xrt_tracking_origin origin = {};
-	std::strcpy(origin.name, "test");
-	origin.type = XRT_TRACKING_TYPE_OTHER;
+	u_tracking_origin_init(&origin, XRT_TRACKING_TYPE_OTHER, "test");
 	origin.initial_offset = XRT_POSE_IDENTITY;
 
 	FakeHead head = {};

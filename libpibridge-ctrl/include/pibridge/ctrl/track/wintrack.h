@@ -112,6 +112,31 @@ struct WinTrackCfg {
     std::uint32_t lost_weak = 15;
     std::uint32_t lost_acquired = 5;
     double lost_max_s = 0.5;
+    /// Acquisition confirmed by Pimax's three-frame test (pimax_test) instead of hyp_err's threshold (WT_PIMAX_TEST).
+    bool pimax_test = true;
+    /// ... and also hyp_err's threshold (WT_PIMAX_TEST=2).
+    bool pimax_test_and = false;
+    /// pimax_test's moving branch: every frame's accelerometer within this of the hypothesis' up (rad; 0 = off).
+    double pt_grav_rad = 0.6;
+    /// twin_watch: a tracked controller whose horizontal velocity changes (over twin_span frames each way, the last
+    /// twin_frames updates) disagree with what its window's orientation makes of the accelerometer is the yaw twin --
+    /// over the last twin_window moving checks (rms change at least twin_motion m/s) at least twin_frac of the cosines
+    /// under 0 and their mean under twin_cos: dropped to Initing, and the next acquisition must lie on the other side
+    /// (acq_r turned 180 deg about the vertical). A twin does not heal: on 09:34 (win6-...093416) the left one's
+    /// cosine stayed under 0 on 92 % of the checks for 80 s (caught at frame 276). A first rule (10 checks in a row
+    /// under -0.1) also fired on the live 11:38 session on 30-40-check bursts of true tracks that then turned
+    /// positive, and one such drop cost the right hand 4 s at the start. WT_TWIN_COS (0 = off), WT_TWIN_FRAC,
+    /// WT_TWIN_WINDOW, WT_TWIN_MOTION, WT_TWIN_SPAN, WT_TWIN_FRAMES.
+    double twin_cos = -0.08;
+    double twin_motion = 0.2;
+    double twin_frac = 0.85;
+    std::size_t twin_window = 75;
+    std::size_t twin_span = 3;
+    std::size_t twin_frames = 50;
+    /// Pimax parity (out[] filled by the IMU propagation while VisionLost): within the lost budget each LED frame
+    /// publishes the window's IMU prediction as a fix with Fix::predicted set (no LEDs), so the output follows the
+    /// controller out of view instead of freezing (WT_PUBLISH_LOST).
+    bool publish_lost = false;
     /// The far rule (m from the head). PiBridge: 1.25 instead of Pimax's 1 m: on the live dumps a Beat Saber swing or a
     /// hanging arm reached 0.95-1.0 m from our head origin and the rule threw a tracked controller into a cold
     /// acquisition (WT_FAR_M).
@@ -220,6 +245,22 @@ struct WinTrackCfg {
     /// 121 deg from the third second of the loss on win1 hand 1 from frame 22940. WT_CARRY_R=0 turns it off.
     bool carry_r = true;
     double carry_after_s = 2.0;
+    /// PiBridge (2026-12-06): the orientation of the last update carried by the gyro through the whole loss (frame by
+    /// frame, so past the 3 s IMU buffer), and a cold acquisition that disagrees with it by more than this (deg) is
+    /// refused: the LED ring's near-twin about the world vertical (a yaw of 120-180 deg) fits the blobs and passes the
+    /// three-frame IMU test, since gravity does not tell it apart. win6 (2026-12-06, Contractors) hand 1: two cold
+    /// acquisitions turned 107 and 145 deg against this carry (one crept back over 10 s with 7-22 LEDs), every right
+    /// one within 36 deg after gaps up to 224 s. 0 turns it off (WT_ACQ_CARRY).
+    double acq_carry_deg = 90.0;
+    /// The carry is dropped past this age (s), on an IMU gap, and when it has refused the acquisition for this long
+    /// (s): the true pose showed 0.6-0.8 s after the refusals on win6; on win5 a carry refusing a fit for good (the
+    /// other controller's, most likely) cost both hands 90 % of the session.
+    double acq_carry_max_s = 600.0;
+    double acq_carry_patience_s = 1.5;
+    /// The carry is taken only from a track this many frames long (5+ LED updates): a short track is as likely the
+    /// other controller or a turned fit (win5's left: 3 % tracked, its carry refused the only controller in view).
+    std::uint32_t acq_carry_min_frames = 50;
+    std::uint32_t acq_carry_patience = 50;
     /// PiBridge (2026-12-05, measured with carry_r): past this age of a loss the IMU-only position prediction is not
     /// credible (metres off), so a warm search fit of 5+ LEDs of this hand's own model within far_m of the head and
     /// not over 0.5 m above it passes the position gate like a strong fit (the orientation and other-controller gates
@@ -288,7 +329,7 @@ public:
         std::uint64_t inliers_sum = 0;
         std::uint64_t fallback_frames = 0;
         // acquisition hypotheses (as imutrack)
-        std::uint64_t hyp_started = 0, hyp_gyro_drops = 0, hyp_accepted = 0, hyp_motion_fail = 0, hyp_other_hand = 0;
+        std::uint64_t hyp_started = 0, hyp_gyro_drops = 0, hyp_accepted = 0, hyp_motion_fail = 0, hyp_other_hand = 0, hyp_carry_refused = 0, acq_carry_dropped = 0, twin_drops = 0;
         // blob labels (cfg.labels) and the 4-LED warm relocks (cfg.warm_min_leds)
         std::uint64_t label_tracks = 0, hyp_label = 0, pick_label = 0, relocks_four = 0, relock_four_refused = 0;
         std::uint64_t prior_overrides = 0; // warm relocks that replaced a gyro prior strong fits contradicted
@@ -340,6 +381,20 @@ private:
         // the gyro-carried orientation (world) and its time (cfg.carry_r): see lost_pred
         std::optional<cam::geom::Mat3> carry_r;
         std::uint64_t carry_t = 0;
+        // the last update's orientation (world) carried by the gyro through a loss of any length (cfg.acq_carry_deg)
+        std::optional<cam::geom::Mat3> acq_r;
+        /// The twin watch (twin_watch): the window's newest state after each update (world), and the controller's
+        /// gyro orientation then.
+        struct TwinObs {
+            std::uint64_t t = 0;
+            cam::geom::Vec3 p{0.0, 0.0, 0.0};
+            cam::geom::Mat3 r = cam::geom::IDENTITY;
+            cam::geom::Mat3 qg = cam::geom::IDENTITY;
+        };
+        std::deque<TwinObs> tw;
+        std::deque<double> tw_cos; // the last moving checks' cosines
+        std::uint64_t acq_t = 0, acq_since = 0, acq_refused_t = 0;
+        std::uint32_t acq_refused = 0;
     };
     /// The window's prediction to `t` over `st` (its IMU steps from the window's newest frame); past cfg.carry_after_s
     /// of loss the orientation is the one carried frame by frame instead (cfg.carry_r), since the IMU buffer no longer
@@ -359,6 +414,13 @@ private:
     bool twin_found_ = false;
 
     // acquisition hypotheses carried by the gyro (imutrack's ControllerDetect port)
+    /// PiBridge: a tracked controller turned 180 deg about the vertical (the ring's yaw twin) has the same gyro deltas
+    /// and the same gravity as the true pose; only its horizontal acceleration is reversed. Over the last second of
+    /// updates: the cosine between the horizontal velocity changes the window's positions make and the ones its
+    /// orientation makes of the accelerometer (nullopt: too little motion). Session 2026-12-06 09:34: the left hand
+    /// acquired as that twin and tracked so for 86 s.
+    std::optional<double> twin_cos(std::size_t slot, const Hand& hd, double& motion) const;
+    void twin_watch(std::size_t slot, Hand& hd, std::uint64_t frame_ns);
     struct HypFrame {
         std::uint64_t t = 0;
         cam::geom::Mat3 r = cam::geom::IDENTITY; // world_from_model
@@ -374,6 +436,13 @@ private:
     std::optional<std::pair<HypFrame, cam::geom::Vec3>> hyp_step(std::size_t slot, std::uint64_t frame_ns,
                                                                  const std::vector<HypFrame>& cands);
     double hyp_err(std::size_t slot, const Hyp& h, bool& still) const;
+    /// Pimax's three-frame IMU test of an acquisition hypothesis (ControllerDetect, acquisition.md): static (the
+    /// accelerometer about 1 g) -- every frame's gravity within 0.3 rad and the vision acceleration's specific force
+    /// within 5 m/s^2 of the accelerometer; moving (else, or static failed) -- the vision velocity at the middle frame
+    /// within 0.1 rad / 25 % of the IMU-propagated one, its specific force within 0.3 rad of the accelerometer, the
+    /// raw vision velocity within 0.3 rad. Our hyp_err's absolute 0.5 m/s let slowly moved hands acquire turned
+    /// about the vertical (twin and 50-60 deg yaw errors, session 2026-12-06 09:34).
+    bool pimax_test(std::size_t slot, const Hyp& h) const;
 
     const ImuIn* imu_at(std::size_t slot, std::uint64_t t) const;
     bool imu_live(std::size_t slot, std::uint64_t t) const;

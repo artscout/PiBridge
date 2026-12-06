@@ -755,6 +755,15 @@ Config Config::from_env() {
     if (const char* e = std::getenv("PIBRIDGE_CTRL_TRACK_ACC")) {
         c.track_acc = std::string_view(e) != "0";
     }
+    if (const char* e = std::getenv("PIBRIDGE_CTRL_PASSTHROUGH"); e != nullptr && *e != '\0') {
+        c.passthrough = std::string_view(e) != "0";
+    }
+    if (const char* e = std::getenv("PIBRIDGE_CTRL_PASS_ACC"); e != nullptr && *e != '\0') {
+        c.pass_acc = std::string_view(e) != "0";
+    }
+    if (const auto v = num("PIBRIDGE_CTRL_PASS_SMOOTH_MS"); v && *v >= 0.0) {
+        c.pass_smooth_s = *v * 1e-3;
+    }
     if (const auto v = num("PIBRIDGE_CTRL_SMOOTH_MS"); v && *v >= 0.0) {
         c.smooth_s = *v * 1e-3;
     }
@@ -1927,16 +1936,16 @@ std::pair<State, P> Fuser::get_with(std::uint64_t t, const P& head, std::optiona
 }
 
 std::pair<State, P> Fuser::get_inner(std::uint64_t t, const P& head, std::optional<V3> other) {
-    auto [s, p] = predict(t, head);
+    auto [s, p] = cfg.passthrough ? pass_get(t, head) : predict(t, head);
     if (s == State::None) {
         return {s, p};
     }
     const double age = last_ ? static_cast<double>(rs::sat_sub(t, last_->t)) * 1e-9 : 0.0;
-    if (s == State::Hold || age > 0.05) {
+    if (!cfg.passthrough && (s == State::Hold || age > 0.05)) {
         p.p = constrain(p.p, head, other);
     }
     last_query_t_ = std::max(last_query_t_, t);
-    if (blend_) {
+    if (blend_ && !cfg.passthrough) {
         if (!blend_->t0) {
             blend_->t0 = t;
         }
@@ -1964,6 +1973,122 @@ std::pair<State, P> Fuser::get_inner(std::uint64_t t, const P& head, std::option
                         f4(o[0]) + "," + f4(o[1]) + "," + f4(o[2]));
     }
     return {s, p};
+}
+
+std::pair<State, P> Fuser::pass_get(std::uint64_t t, const P& head) {
+    if (!last_) {
+        return {State::None, P::id()};
+    }
+    const Fix& f = *last_;
+    const double age = static_cast<double>(rs::sat_sub(t, f.t)) * 1e-9;
+    if (age > cfg.lost_s) {
+        return {State::None, P::id()};
+    }
+    if (age <= cfg.pass_hold_s) {
+        // Pimax: the window's state on to now by its velocity, the accelerometer and the gyro
+        pass_hold_ = std::nullopt;
+        P p = pass_carry(t);
+        pass_shown_ = PassShown{t, f.t, p};
+        if (pass_step_ && cfg.pass_smooth_s > 0.0) {
+            const double w = std::exp(-static_cast<double>(rs::sat_sub(t, pass_step_->t0)) * 1e-9 / cfg.pass_smooth_s);
+            if (w < 0.01) {
+                pass_step_ = std::nullopt;
+            } else {
+                p.p = add(p.p, scale(pass_step_->dp, w));
+                p.q = qnorm(qmul(qexp(scale(pass_step_->dr, w)), p.q));
+            }
+        }
+        return {State::Optical, p};
+    }
+    pass_step_ = std::nullopt;
+    pass_shown_ = std::nullopt;
+    Q q = f.w.q;
+    if (const auto dq = gyro_delta(f.t, t)) {
+        q = qnorm(qmul(f.w.q, *dq));
+    }
+    if (!pass_hold_ || pass_hold_->first != f.t) {
+        const V3 end = pass_carry(f.t + static_cast<std::uint64_t>(cfg.pass_hold_s * 1e9)).p;
+        pass_hold_ = std::pair{f.t, qrot(qconj(head.q), sub(end, head.p))};
+    }
+    return {State::Hold, P{q, add(head.p, qrot(head.q, pass_hold_->second))}};
+}
+
+P Fuser::pass_carry(std::uint64_t t) {
+    const Fix& f = *last_;
+    const double age = static_cast<double>(rs::sat_sub(t, f.t)) * 1e-9;
+    Q q = f.w.q;
+    if (const auto dq = gyro_delta(f.t, t)) {
+        q = qnorm(qmul(f.w.q, *dq));
+    }
+    const V3 v = ext_vel_ && ext_vel_->first == f.t ? ext_vel_->second : V3{0.0, 0.0, 0.0};
+    V3 p = add(f.w.p, scale(v, age));
+    if (cfg.pass_acc) {
+        if (const auto d = acc_disp(f.t, t)) {
+            p = add(p, *d);
+        }
+    }
+    return P{q, p};
+}
+
+void Fuser::pass_fix(std::uint64_t t, P w, const P& head, std::optional<V3> v, bool predicted, float rms_px,
+                     std::uint32_t leds) {
+    if (last_ && t <= last_->t) {
+        return;
+    }
+    // the pose shown last, from the previous fix: what the new one must not jump away from at once
+    const std::optional<PassShown> before = pass_shown_ && last_ && pass_shown_->fix_t == last_->t ? pass_shown_
+                                                                                                    : std::nullopt;
+    std::optional<PassStep> prev_step = pass_step_;
+    if (log_ != nullptr) {
+        const auto f5 = [](double x) { return rf::fixed(x, 5); };
+        const auto f6 = [](double x) { return rf::fixed(x, 6); };
+        log_line(t, "O," + std::to_string(t) + "," + f5(w.p[0]) + "," + f5(w.p[1]) + "," + f5(w.p[2]) + "," +
+                        f6(w.q[0]) + "," + f6(w.q[1]) + "," + f6(w.q[2]) + "," + f6(w.q[3]) + "," + f5(head.p[0]) +
+                        "," + f5(head.p[1]) + "," + f5(head.p[2]) + "," + f6(head.q[0]) + "," + f6(head.q[1]) + "," +
+                        f6(head.q[2]) + "," + f6(head.q[3]) + "," + rf::fixed(static_cast<double>(rms_px), 3) + "," +
+                        std::to_string(leds) + "," + (predicted ? "pred" : "pass"));
+    }
+    const bool gap = !last_ || static_cast<double>(t - last_->t) * 1e-9 > cfg.gap_s;
+    if (gap) {
+        seg_ += 1;
+    }
+    if (v) {
+        ext_vel_ = std::pair{t, *v};
+    } else {
+        ext_vel_ = std::nullopt;
+    }
+    last_leds_ = leds;
+    last_raw_ = w;
+    const Fix fix{t, w, leds, seg_};
+    last_ = fix;
+    hold_ = std::nullopt;
+    reentry_ = std::nullopt;
+    stats.fixes += 1;
+    pass_step_ = std::nullopt;
+    if (cfg.pass_smooth_s > 0.0 && before && before->t >= t) {
+        // the step at the last query time: shown (with what was left of the previous step) minus the new carry
+        P shown = before->p;
+        if (prev_step) {
+            const double w0 = std::exp(-static_cast<double>(rs::sat_sub(before->t, prev_step->t0)) * 1e-9 /
+                                       cfg.pass_smooth_s);
+            shown.p = add(shown.p, scale(prev_step->dp, w0));
+            shown.q = qnorm(qmul(qexp(scale(prev_step->dr, w0)), shown.q));
+        }
+        const P now = pass_carry(before->t);
+        const V3 dp = sub(shown.p, now.p);
+        const V3 dr = qlog(qnorm(qmul(shown.q, qconj(now.q))));
+        if (norm(dp) < 0.10 && norm(dr) < rf::to_radians(15.0)) {
+            pass_step_ = PassStep{before->t, dp, dr};
+        }
+    }
+    if (!predicted) {
+        // the online gyro calibration fits optical pairs only
+        fit_pair(fix);
+        hist_.push_back(fix);
+        while (hist_.size() > 16) {
+            hist_.pop_front();
+        }
+    }
 }
 
 const char* Fuser::optical_with(std::uint64_t t, P w, const P& head, float rms_px, std::uint32_t leds,

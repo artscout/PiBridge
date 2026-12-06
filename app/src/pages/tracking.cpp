@@ -3,6 +3,7 @@
 
 #include "core/vr_backend.h"
 
+#include <string>
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QFileDialog>
@@ -59,15 +60,21 @@ public:
         v->addWidget(reason_);
     }
     void setRecommended(bool on) { rec_->setVisible(on); }
-    // "" = applies; else the control is disabled and the reason shown
+    // "" = applies; else the control is disabled and the reason shown. A reason starting with kNote is a note only:
+    // shown, the control stays usable (a choice that has no effect right now but is kept for when it has).
     void setNotApplicable(const QString& why) {
+        const bool note = why.startsWith(QLatin1String(kNote));
+        const QString text = note ? why.mid(static_cast<qsizetype>(std::char_traits<char>::length(kNote))) : why;
+        const bool usable = why.isEmpty() || note;
         if (control_) {
-            control_->setEnabled(why.isEmpty());
+            control_->setEnabled(usable);
         }
-        label_->setEnabled(why.isEmpty());
-        reason_->setText(why);
-        reason_->setVisible(!why.isEmpty());
+        label_->setEnabled(usable);
+        reason_->setText(text);
+        reason_->setStyleSheet(note ? QStringLiteral("color: #9aa3ad;") : QStringLiteral("color: #f2b02e;"));
+        reason_->setVisible(!text.isEmpty());
     }
+    static constexpr const char* kNote = "note:";
 
 private:
     QLabel* label_;
@@ -435,8 +442,12 @@ TrackingPage::TrackingPage(StateSource& source, Conf& conf, IoSessionControl& co
                    return QStringLiteral("Optical tracking is off.");
                }
                if (io.slamEngine != SlamEngine::Pimax) {
-                   return QStringLiteral("With the Basalt head engine the controllers are PiBridge's (Pimax's LED engine "
-                                         "runs only with its head engine).");
+                   // a note, not a lock: the switch stays usable so "PiBridge" can be chosen while the head engine is
+                   // Basalt (2026-12-06: head Pimax + controllers Pimax, then head to Basalt, left the controller
+                   // switch greyed at "Pimax LED engine" with no way to put it back)
+                   return QString::fromLatin1(OptionRow::kNote) +
+                          QStringLiteral("With the Basalt head engine the controllers are PiBridge's whatever this says "
+                                         "(Pimax's LED engine runs only with its head engine).");
                }
                RecSetup cur = s;
                cur.io = io;

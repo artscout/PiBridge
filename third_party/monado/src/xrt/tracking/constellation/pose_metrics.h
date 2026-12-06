@@ -94,10 +94,10 @@ struct pose_metrics
 struct pose_metrics_visible_led_info
 {
 	struct t_constellation_tracker_led *led;
-	double led_radius_px;   //< Expected max size of the LED in pixels at that distance
-	struct xrt_vec2 pos_px; //< Projected position of the LED (pixels)
-	struct xrt_vec3 pos_m;  //< Projected physical position of the LED (metres)
-	double facing_dot;      //< Dot product between LED and camera
+	double led_radius_px_undistorted;   //< Expected max size of the LED in undistorted pixels at that distance
+	struct xrt_vec2 pos_px_undistorted; //< Projected position of the LED (undistorted pixels)
+	struct xrt_vec3 pos_m;              //< Projected physical position of the LED (metres)
+	double facing_dot;                  //< Dot product between LED and camera
 	struct t_blob *matched_blob;
 };
 
@@ -116,26 +116,29 @@ struct pose_metrics_blob_match_info
 	bool degenerate_solution;
 };
 
-void
+bool
 pose_metrics_match_pose_to_blobs(const struct xrt_pose *pose,
                                  struct t_blob *blobs,
                                  int num_blobs,
                                  struct t_constellation_tracker_led_model *led_model,
                                  t_constellation_device_id_t device_id,
+                                 t_constellation_device_id_t device_ids_by_distance[XRT_CONSTELLATION_MAX_DEVICES],
                                  struct camera_model *calib,
                                  struct pose_metrics_blob_match_info *match_info);
 
-void
+bool
 pose_metrics_evaluate_pose(struct pose_metrics *score,
                            const struct xrt_pose *pose,
                            struct t_blob *blobs,
                            int num_blobs,
                            struct t_constellation_tracker_led_model *leds_model,
                            t_constellation_device_id_t device_id,
+                           t_constellation_device_id_t device_ids_by_distance[XRT_CONSTELLATION_MAX_DEVICES],
                            struct camera_model *calib,
                            struct pose_rect *out_bounds);
 
-void
+XRT_CHECK_RESULT
+bool
 pose_metrics_evaluate_pose_with_prior(struct pose_metrics *score,
                                       const struct xrt_pose *pose,
                                       bool prior_must_match,
@@ -146,6 +149,7 @@ pose_metrics_evaluate_pose_with_prior(struct pose_metrics *score,
                                       int num_blobs,
                                       struct t_constellation_tracker_led_model *led_model,
                                       t_constellation_device_id_t device_id,
+                                      t_constellation_device_id_t device_ids_by_distance[XRT_CONSTELLATION_MAX_DEVICES],
                                       struct camera_model *calib,
                                       struct pose_rect *out_bounds);
 

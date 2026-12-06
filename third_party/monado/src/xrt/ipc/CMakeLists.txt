@@ -99,6 +99,8 @@ add_library(
 	client/ipc_client_body_tracker.h
 	client/ipc_client_hand_tracker.c
 	client/ipc_client_hand_tracker.h
+	client/ipc_client_io_cache.c
+	client/ipc_client_io_cache.h
 	client/ipc_client_hmd.c
 	client/ipc_client_instance.c
 	client/ipc_client_session.c
@@ -108,6 +110,8 @@ add_library(
 	client/ipc_client_system_devices.h
 	client/ipc_client_tracking_origin.c
 	client/ipc_client_tracking_origin.h
+	client/ipc_client_allocation_collection.c
+	client/ipc_client_allocation_collection.h
 	client/ipc_client_xdev.c
 	client/ipc_client_xdev.h
 	)
@@ -115,12 +119,6 @@ target_include_directories(
 	ipc_client PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR}
 	)
 if(WIN32)
-	if(XRT_SERVICE_EXECUTABLE)
-		target_compile_definitions(
-			ipc_client PUBLIC XRT_SERVICE_EXECUTABLE="${XRT_SERVICE_EXECUTABLE}.exe"
-			)
-	endif()
-
 	target_link_libraries(ipc_client PRIVATE winmm)
 endif()
 target_link_libraries(ipc_client PRIVATE aux_util ipc_shared base)
@@ -138,13 +136,18 @@ add_library(
 	${CMAKE_CURRENT_BINARY_DIR}/ipc_server_generated.c
 	${CMAKE_CURRENT_BINARY_DIR}/ipc_server_generated.h
 	server/ipc_server.h
+	server/ipc_server_handle_helpers.h
 	server/ipc_server_handler.c
+	server/ipc_server_handler_allocation_collection.c
 	server/ipc_server_handler_app_policy.c
 	server/ipc_server_handler_body_tracker.c
 	server/ipc_server_handler_hand_tracker.c
+	server/ipc_server_handler_io_cache.c
 	server/ipc_server_handler_swapchain.c
 	server/ipc_server_per_client_thread.c
 	server/ipc_server_process.c
+	server/ipc_server_thread_shutdown.c
+	server/ipc_server_thread_shutdown.h
 	server/ipc_server_objects.c
 	server/ipc_server_objects.h
 	)

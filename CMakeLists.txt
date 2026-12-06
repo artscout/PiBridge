@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.22)
-project(pibridge VERSION 2.1.1 LANGUAGES C CXX)
+project(pibridge VERSION 3.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -56,6 +56,49 @@ foreach(part libpibridge-hmd libpibridge-eyemath libpibridge-eye libpibridge-roo
         add_subdirectory(${part})
     endif()
 endforeach()
+
+# xrizer (third_party/xrizer, PIBRIDGE.md): the Monado backend's OpenVR client, a Rust crate built by cargo. Off
+# without cargo (the app then falls back to Monado's st-openvr). Its shaders need glslc; glslangValidator stands in
+# through a small wrapper when glslc is missing.
+find_program(PIBRIDGE_CARGO cargo HINTS "$ENV{HOME}/.cargo/bin")
+if(PIBRIDGE_CARGO)
+    set(_xrizer_default ON)
+else()
+    set(_xrizer_default OFF)
+endif()
+option(PIBRIDGE_BUILD_XRIZER "Build xrizer (OpenVR on OpenXR) for the Monado backend (needs cargo)" ${_xrizer_default})
+set(PIBRIDGE_XRIZER_VERSION "v0.6-8-ga6c27cc-pibridge")
+if(PIBRIDGE_BUILD_XRIZER)
+    if(NOT PIBRIDGE_CARGO)
+        message(FATAL_ERROR "PIBRIDGE_BUILD_XRIZER needs cargo (rustup.rs or the distribution's cargo)")
+    endif()
+    set(_xrizer_bin "${CMAKE_CURRENT_BINARY_DIR}/xrizer-tools")
+    find_program(PIBRIDGE_GLSLC glslc)
+    if(NOT PIBRIDGE_GLSLC)
+        find_program(PIBRIDGE_GLSLANG glslangValidator)
+        if(NOT PIBRIDGE_GLSLANG)
+            message(FATAL_ERROR "xrizer needs glslc (package glslc) or glslangValidator (glslang-tools)")
+        endif()
+        file(WRITE "${_xrizer_bin}/glslc" "#!/bin/sh\n# glslc IN -o OUT, as xrizer's shaders build calls it\nexec \"${PIBRIDGE_GLSLANG}\" -V \"$1\" -o \"$3\"\n")
+        file(CHMOD "${_xrizer_bin}/glslc" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE
+             WORLD_READ WORLD_EXECUTE)
+    endif()
+    get_filename_component(_cargo_dir "${PIBRIDGE_CARGO}" DIRECTORY)
+    set(_xrizer_target "${CMAKE_CURRENT_BINARY_DIR}/xrizer-target")
+    set(_xrizer_lib "${_xrizer_target}/release/libxrizer.so")
+    add_custom_target(xrizer ALL
+        COMMAND ${CMAKE_COMMAND} -E env "PATH=${_xrizer_bin}:${_cargo_dir}:$ENV{PATH}"
+                "CARGO_TARGET_DIR=${_xrizer_target}" "XRIZER_VERSION=${PIBRIDGE_XRIZER_VERSION}"
+                ${PIBRIDGE_CARGO} build --release --package xrizer --no-default-features --features monado,static-openxr
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/third_party/xrizer"
+        BYPRODUCTS "${_xrizer_lib}"
+        COMMENT "Building xrizer (cargo)"
+        USES_TERMINAL)
+    install(FILES "${_xrizer_lib}" DESTINATION ${CMAKE_INSTALL_DATADIR}/pibridge/xrizer/bin/linux64 RENAME vrclient.so
+            PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+    # an empty bin/version.txt keeps Steam from rewriting the runtime list (xrizer's xbuild writes it too)
+    install(CODE "file(WRITE \"\$ENV{DESTDIR}${CMAKE_INSTALL_FULL_DATADIR}/pibridge/xrizer/bin/version.txt\" \"\")")
+endif()
 
 # Only what runs is installed: the binaries, the device descriptions, the units, the desktop entry and icon, the
 # docs and the udev rule (to copy to /etc/udev/rules.d by hand, see docs/INSTALL.md). The libraries are static and

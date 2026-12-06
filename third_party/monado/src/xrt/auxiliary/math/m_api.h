@@ -240,7 +240,7 @@ math_vec3_f64_normalize(struct xrt_vec3_f64 *in);
  * @ingroup aux_math
  */
 void
-math_vec3_f64_convert_opencv(const struct xrt_vec3_f64 *in, struct xrt_vec3_f64 *out);
+math_vec3_f64_convert_from_opencv(const struct xrt_vec3_f64 *in, struct xrt_vec3_f64 *out);
 
 
 /*
@@ -248,6 +248,16 @@ math_vec3_f64_convert_opencv(const struct xrt_vec3_f64 *in, struct xrt_vec3_f64 
  * Quat functions.
  *
  */
+
+/*!
+ * Create a single quaternion from a double quaternion.
+ *
+ * @relates xrt_quat
+ * @see xrt_quat_f64
+ * @ingroup aux_math
+ */
+void
+math_quat_from_quat_f64(const struct xrt_quat_f64 *in, struct xrt_quat *out);
 
 /*!
  * Create a rotation from an angle in radians and a unit vector.
@@ -869,6 +879,26 @@ math_pose_convert_from_opencv(const struct xrt_pose *in, struct xrt_pose *out);
 
 /*
  *
+ * Space relation functions.
+ *
+ */
+
+
+/*!
+ * Convert a space relation from the OpenCV coordinate system to the OpenXR coordinate system and back. OpenCV camera
+ * space coordinates has +Y down and +Z away from the user.
+ *
+ * The input and output may be the same pointer.
+ *
+ * @relates xrt_space_relation
+ * @ingroup aux_math
+ */
+void
+math_space_relation_convert_from_opencv(const struct xrt_space_relation *in, struct xrt_space_relation *out);
+
+
+/*
+ *
  * Inline functions.
  *
  */
@@ -887,6 +917,19 @@ static inline double
 math_lerp(double from, double to, double amount)
 {
 	return (from * (1.0 - amount)) + (to * (amount));
+}
+
+static inline struct xrt_uv_triplet
+uv_triplet_lerp(struct xrt_uv_triplet from, struct xrt_uv_triplet to, float amount)
+{
+	struct xrt_uv_triplet out;
+	out.r.x = math_lerp(from.r.x, to.r.x, amount);
+	out.r.y = math_lerp(from.r.y, to.r.y, amount);
+	out.g.x = math_lerp(from.g.x, to.g.x, amount);
+	out.g.y = math_lerp(from.g.y, to.g.y, amount);
+	out.b.x = math_lerp(from.b.x, to.b.x, amount);
+	out.b.y = math_lerp(from.b.y, to.b.y, amount);
+	return out;
 }
 
 /*

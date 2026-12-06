@@ -82,7 +82,7 @@ typedef enum xrt_result
 	XRT_ERROR_SWAPCHAIN_FLAG_VALID_BUT_UNSUPPORTED = -6,
 
 	/*!
-	 * Could not allocate native image buffer(s).
+	 * Could not allocate memory or native image buffer.
 	 */
 	XRT_ERROR_ALLOCATION = -7,
 
@@ -287,4 +287,22 @@ typedef enum xrt_result
 	 * This does not, however, indicate a permanent inability to start the stream. Other modes may work.
 	 */
 	XRT_ERROR_STREAMING_START_FAILED = -47,
+
+	/*!
+	 * The tracking origin of the device has not been added to the space
+	 * overseer, it needs to be added before any device using it.
+	 */
+	XRT_ERROR_TRACKING_ORIGIN_NOT_ADDED = -48,
+
+	/*!
+	 * The requested property is not supported.
+	 */
+	XRT_ERROR_UNSUPPORTED_PROPERTY = -49,
+
+	/*!
+	 * The context passed in, such as a VkDevice, is not the one the
+	 * allocations were created with, see
+	 * @ref xrt_allocation_collection_get_vk_images.
+	 */
+	XRT_ERROR_INVALID_CONTEXT_FOR_TYPE = -50,
 } xrt_result_t;

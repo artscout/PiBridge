@@ -1,5 +1,5 @@
 // Copyright 2020-2021, Collabora, Ltd.
-// Copyright 2025, NVIDIA CORPORATION.
+// Copyright 2025-2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -75,7 +75,7 @@ get_systemd_socket(struct ipc_server_mainloop *ml, int *out_fd)
 }
 
 static int
-create_listen_socket(struct ipc_server_mainloop *ml, int *out_fd)
+create_listen_socket(struct ipc_server_mainloop *ml, const char *socket_filename, int *out_fd)
 {
 	// no fd provided
 	struct sockaddr_un addr = XRT_STRUCT_INIT;
@@ -91,17 +91,19 @@ create_listen_socket(struct ipc_server_mainloop *ml, int *out_fd)
 
 	char sock_file[PATH_MAX];
 
-	int size = u_file_get_path_in_runtime_dir(XRT_IPC_MSG_SOCK_FILENAME, sock_file, PATH_MAX);
+	int size = u_file_get_path_in_runtime_dir(socket_filename, sock_file, PATH_MAX);
 	if (size == -1) {
 		U_LOG_E("Could not get socket file name");
-		return -1;
+		ret = -1;
+		goto err_close;
 	}
 
 	// Make sure the path fits.
 	const int dst_size = (int)ARRAY_SIZE(addr.sun_path);
 	if (size >= dst_size) {
 		U_LOG_E("Total IPC path too long (%i > %i)", size, dst_size);
-		return -1;
+		ret = -1;
+		goto err_close;
 	}
 
 	// Struct zero init at declaration.
@@ -112,14 +114,14 @@ create_listen_socket(struct ipc_server_mainloop *ml, int *out_fd)
 	ret = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
 
 #ifdef XRT_HAVE_LIBBSD
-	// no other instance is running, or we would have never arrived here
+	// No other instance holding our pidfile is running, or we would have never arrived here.
 	if (ret < 0 && errno == EADDRINUSE) {
 		U_LOG_W("Removing stale socket file %s", sock_file);
 
 		ret = unlink(sock_file);
 		if (ret < 0) {
 			U_LOG_E("Failed to remove stale socket file %s: %s", sock_file, strerror(errno));
-			return ret;
+			goto err_close;
 		}
 		ret = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
 	}
@@ -129,30 +131,32 @@ create_listen_socket(struct ipc_server_mainloop *ml, int *out_fd)
 		U_LOG_E("Could not bind socket to path %s: %s. Is the service running already?", sock_file,
 		        strerror(errno));
 #ifdef XRT_HAVE_SYSTEMD
-		U_LOG_E("Or, is the systemd unit monado.socket or monado-dev.socket active?");
+		U_LOG_E("Or, is a systemd socket unit for this service already active?");
 #endif
 		if (errno == EADDRINUSE) {
-			U_LOG_E("If monado-service is not running, delete %s before starting a new instance",
+			U_LOG_E("If no service is listening on this socket, delete %s before starting a new instance",
 			        sock_file);
 		}
-		close(fd);
-		return ret;
+		goto err_close;
 	}
 	// Save for later
 	ml->socket_filename = strdup(sock_file);
 
 	ret = listen(fd, IPC_MAX_CLIENTS);
 	if (ret < 0) {
-		close(fd);
-		return ret;
+		goto err_close;
 	}
 	U_LOG_D("Created listening socket %s.", sock_file);
 	*out_fd = fd;
 	return 0;
+
+err_close:
+	close(fd);
+	return ret;
 }
 
 static int
-init_listen_socket(struct ipc_server_mainloop *ml)
+init_listen_socket(struct ipc_server_mainloop *ml, const char *socket_filename)
 {
 	int fd = -1;
 	int ret;
@@ -164,7 +168,7 @@ init_listen_socket(struct ipc_server_mainloop *ml)
 	}
 
 	if (fd == -1) {
-		ret = create_listen_socket(ml, &fd);
+		ret = create_listen_socket(ml, socket_filename, &fd);
 		if (ret < 0) {
 			return ret;
 		}
@@ -295,11 +299,11 @@ ipc_server_mainloop_poll(struct ipc_server *vs, struct ipc_server_mainloop *ml)
 }
 
 int
-ipc_server_mainloop_init(struct ipc_server_mainloop *ml, bool no_stdin)
+ipc_server_mainloop_init(struct ipc_server_mainloop *ml, const char *socket_filename, bool no_stdin)
 {
 	IPC_TRACE_MARKER();
 
-	int ret = init_listen_socket(ml);
+	int ret = init_listen_socket(ml, socket_filename);
 	if (ret < 0) {
 		ipc_server_mainloop_deinit(ml);
 		return ret;

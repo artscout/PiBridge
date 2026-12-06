@@ -40,6 +40,7 @@
 #include "util/u_sink.h"
 #include "util/u_time.h"
 #include "util/u_trace_marker.h"
+#include "util/u_tracking_origin.h"
 #include "util/u_var.h"
 #include "util/u_debug.h"
 
@@ -1135,36 +1136,6 @@ psvr2_end_feature(struct xrt_device *xdev, enum xrt_device_feature_type type)
 	return XRT_SUCCESS;
 }
 
-static struct xrt_binding_input_pair vive_pro_inputs_psvr2[] = {
-    {XRT_INPUT_VIVEPRO_SYSTEM_CLICK, XRT_INPUT_PSVR2_SYSTEM_CLICK},
-};
-
-static struct xrt_binding_input_pair blubur_s1_inputs_psvr2[] = {
-    {XRT_INPUT_BLUBUR_S1_MENU_CLICK, XRT_INPUT_PSVR2_SYSTEM_CLICK},
-};
-
-static struct xrt_binding_input_pair eye_gaze_inputs_psvr2[] = {
-    {XRT_INPUT_GENERIC_EYE_GAZE_POSE, XRT_INPUT_GENERIC_EYE_GAZE_POSE},
-};
-
-static struct xrt_binding_profile psvr2_binding_profiles[] = {
-    {
-        .name = XRT_DEVICE_EYE_GAZE_INTERACTION,
-        .inputs = eye_gaze_inputs_psvr2,
-        .input_count = ARRAY_SIZE(eye_gaze_inputs_psvr2),
-    },
-    {
-        .name = XRT_DEVICE_VIVE_PRO,
-        .inputs = vive_pro_inputs_psvr2,
-        .input_count = ARRAY_SIZE(vive_pro_inputs_psvr2),
-    },
-    {
-        .name = XRT_DEVICE_BLUBUR_S1,
-        .inputs = blubur_s1_inputs_psvr2,
-        .input_count = ARRAY_SIZE(blubur_s1_inputs_psvr2),
-    },
-};
-
 struct xrt_device *
 psvr2_hmd_create(struct xrt_prober_device *xpdev)
 {
@@ -1176,9 +1147,7 @@ psvr2_hmd_create(struct xrt_prober_device *xpdev)
 
 	struct psvr2_hmd *hmd = U_DEVICE_ALLOCATE(struct psvr2_hmd, flags, PSVR2_HMD_INPUT_COUNT, 1);
 
-	snprintf(hmd->base.tracking_origin->name, XRT_TRACKING_NAME_LEN, "PS VR2 Tracking");
-	hmd->base.tracking_origin->type = XRT_TRACKING_TYPE_EXTERNAL_SLAM;
-	hmd->base.tracking_origin->initial_offset = (struct xrt_pose)XRT_POSE_IDENTITY;
+	u_tracking_origin_init(hmd->base.tracking_origin, XRT_TRACKING_TYPE_EXTERNAL_SLAM, "PS VR2 Tracking");
 
 	if (os_mutex_init(&hmd->data_lock) != 0) {
 		PSVR2_ERROR(hmd, "Failed to init data mutex!");
@@ -1238,9 +1207,6 @@ psvr2_hmd_create(struct xrt_prober_device *xpdev)
 	hmd->base.inputs[PSVR2_HMD_INPUT_ANDROID_FACE_TRACKING].name = XRT_INPUT_ANDROID_FACE_TRACKING;
 
 	hmd->base.outputs[0].name = XRT_OUTPUT_NAME_PSVR2_HAPTIC;
-
-	hmd->base.binding_profiles = psvr2_binding_profiles;
-	hmd->base.binding_profile_count = ARRAY_SIZE(psvr2_binding_profiles);
 
 	hmd->base.supported.orientation_tracking = true;
 	hmd->base.supported.position_tracking = true;

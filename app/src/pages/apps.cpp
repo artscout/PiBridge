@@ -26,6 +26,9 @@
 #include <QVBoxLayout>
 #include <chrono>
 
+#include <cstdio>
+
+#include "../core/openxr_runtime.h"
 #include "../core/runner.h"
 #include "../core/state.h"
 #include "../ui/icons.h"
@@ -348,6 +351,7 @@ public:
     QPushButton* play() const { return play_; }
     QPushButton* edit() const { return edit_; }
     bool vr() const { return vr_; }
+    SteamVrApi api() const { return api_; }
     bool stopMode() const { return stop_; }
 
     void setApp(const QString& name, const QString& image, bool portrait, bool isIcon, bool vr) {
@@ -357,6 +361,16 @@ public:
         name_->setText(QFontMetrics(name_->font()).elidedText(name, Qt::ElideRight, kTileW - 24));
         name_->setToolTip(name);
         vrBadge_->setVisible(vr && kind_ == Steam);
+    }
+    // The VR API the Steam game ships (apps_steam.h): the badge says which way it reaches the runtime.
+    void setApi(SteamVrApi api) {
+        api_ = api;
+        const QString w = steamVrApiWord(api);
+        vrBadge_->setText(api == SteamVrApi::Both ? QStringLiteral("XR+VR") : w.isEmpty() ? QStringLiteral("VR") : w);
+        vrBadge_->setToolTip(w.isEmpty() ? QStringLiteral("Listed by SteamVR as a VR app; no OpenXR or OpenVR library "
+                                                          "was found in its folder.")
+                                         : QStringLiteral("Found in the game's folder: %1.").arg(w));
+        vrBadge_->adjustSize();
     }
 
     // chip over the cover, the line under the name (red for an error), and the button: PLAY, or STOP for a
@@ -399,6 +413,7 @@ private:
     QString id_;
     QString nameText_;
     bool vr_ = false;
+    SteamVrApi api_ = SteamVrApi::Unknown;
     bool stop_ = false;
     CoverArt* cover_;
     pibridge::ui::Chip* chip_;
@@ -608,6 +623,17 @@ AppsPage::AppsPage(StateSource& source, Runner& runner, Conf* conf, IoSessionCon
     ready_ = std::make_unique<SteamVrReady>(SteamVrReady::Clock{}, fake_ ? 0 : kReadySettleMs);
     launcher_ = std::make_unique<AppLauncher>(
         runner_, *procs_, *ready_, [this] { return source_.state().steamvrRunning; }, appsLogDir());
+    if (!fake_) {
+        // an OpenXR Steam game on Monado: the system's active runtime must be Monado's (a Steam game never gets our
+        // environment); the Dashboard's backend switch sets it too, this covers the file changed behind our back
+        launcher_->setOpenXrPointer([](const QString& runtimeJson) {
+            if (activeRuntimeOf(activeRuntimePath()) != OpenXrRuntime::Monado) {
+                if (auto r = setActiveRuntime(activeRuntimePath(), runtimeJson); !r) {
+                    std::fprintf(stderr, "pibridge: active OpenXR runtime: %s\n", qPrintable(r.error()));
+                }
+            }
+        });
+    }
     if (conf && tracking) {
         runtime_ = std::make_unique<TrackingRuntime>(*conf, *tracking, io);
         launcher_->setRuntime(runtime_.get());
@@ -629,7 +655,8 @@ AppsPage::AppsPage(StateSource& source, Runner& runner, Conf* conf, IoSessionCon
     vrOnly_ = new pibridge::ui::Toggle;
     vrOnly_->setChecked(true);
     const QString vrOnlyTip =
-        QStringLiteral("Show only the Steam games SteamVR lists as VR apps. Your own apps are always shown.");
+        QStringLiteral("Show only the VR games: the ones SteamVR lists, and every game with an OpenXR loader or the SteamVR "
+                       "API in its folder. Your own apps are always shown.");
     vrOnly_->setToolTip(vrOnlyTip);
     bar->addWidget(vrOnly_);
     auto* vrl = pibridge::ui::capsLabel(QStringLiteral("VR only"), 12);
@@ -646,6 +673,25 @@ AppsPage::AppsPage(StateSource& source, Runner& runner, Conf* conf, IoSessionCon
     readyWords_ = new QLabel;
     readyWords_->setObjectName(QStringLiteral("dim"));
     bar->addWidget(readyWords_);
+    steamFix_ = pibridge::ui::accentButton(QStringLiteral("Restart Steam"));
+    steamFix_->setToolTip(QStringLiteral("Steam runs without the variables its game container needs to reach Monado (%1, "
+                                         "%2): its games would start without a runtime. Closes Steam (steam -shutdown) "
+                                         "and starts it again with them.")
+                              .arg(QLatin1String(kSteamOpenXrImportVar), QLatin1String(kSteamFilesystemsVar)));
+    steamFix_->hide();
+    connect(steamFix_, &QPushButton::clicked, this, &AppsPage::restartSteam);
+    bar->addWidget(steamFix_);
+    steamRunner_ = fake_ ? std::unique_ptr<Runner>(std::make_unique<FakeRunner>()) : std::make_unique<ProcessRunner>();
+    steamRestartTimer_.setInterval(200);
+    connect(&steamRestartTimer_, &QTimer::timeout, this, [this] {
+        if (steamRestarter_ && steamRestarter_->step(steamRestartClock_.elapsed())) {
+            steamRestartTimer_.stop();
+            say(steamRestarter_->message(), steamRestarter_->state() == SteamRestarter::State::Failed);
+            steamRestarter_.reset();
+            steamFix_->setEnabled(true);
+            updateReadyLine();
+        }
+    });
     bar->addSpacing(8);
     auto* add = pibridge::ui::accentButton(QStringLiteral("Add app..."));
     add->setToolTip(QStringLiteral("Add a program of your own (a script, a Wine game, a VR tool)."));
@@ -855,12 +901,13 @@ void AppsPage::rebuild() {
             const QString id = t->id();
             if (t->kind() == AppTile::Steam) {
                 const bool vr = t->vr();
-                QAction* play = m.addAction(QStringLiteral("Play"), this, [this, id, vr] {
+                const SteamVrApi api = t->api();
+                QAction* play = m.addAction(QStringLiteral("Play"), this, [this, id, vr, api] {
                     if (!fake_) {
-                        launcher_->launchSteam(id, vr);
+                        launcher_->launchSteam(id, vr, api);
                     }
                 });
-                play->setEnabled(steamBlockedWhy(launcher_->target()).isEmpty());
+                play->setEnabled(launcher_->steamBlocked(api).isEmpty());
             } else {
                 if (t->stopMode()) {
                     m.addAction(QStringLiteral("Stop"), this, [this, id] { launcher_->stopOwn(id); });
@@ -884,22 +931,25 @@ void AppsPage::rebuild() {
     for (const SteamGame& g : steam_.games) {
         auto* t = new AppTile(AppTile::Steam, g.appId);
         t->setApp(g.name, g.cover, g.coverPortrait, false, g.vr);
+        t->setApi(g.api);
         const QString id = g.appId;
         const bool vr = g.vr;
-        connect(t->play(), &QPushButton::clicked, this, [this, id, vr] {
+        const SteamVrApi api = g.api;
+        connect(t->play(), &QPushButton::clicked, this, [this, id, vr, api] {
             if (fake_) {
                 say(QStringLiteral("Fake mode: nothing is started."));
                 return;
             }
-            if (launcher_->steamState(id, {}).run == AppRun::StartingSteamVr) {
+            const AppRun now = launcher_->steamState(id, {}).run;
+            if (now == AppRun::StartingSteamVr || now == AppRun::StartingTracking) {
                 launcher_->cancelSteam(id);
                 return;
             }
-            if (const QString why = steamBlockedWhy(launcher_->target()); !why.isEmpty()) {
+            if (const QString why = launcher_->steamBlocked(api); !why.isEmpty()) {
                 say(why, true);
                 return;
             }
-            if (!launcher_->launchSteam(id, vr)) {
+            if (!launcher_->launchSteam(id, vr, api)) {
                 say(QStringLiteral("Could not start Steam. Is it installed?"), true);
             }
         });
@@ -960,11 +1010,12 @@ void AppsPage::refreshTile(AppTile* t) {
     const bool ready = monado ? mr.ready() : ready_->current().ready();
     const QDateTime now = QDateTime::currentDateTime();
     if (t->kind() == AppTile::Steam && monado) {
-        // no OpenVR-to-OpenXR layer for Monado here: Play is off, with the reason (nothing is ever started)
-        const QString why = steamBlockedWhy(target_);
-        t->setState(ChipText{}, QStringLiteral("Needs SteamVR"), false, false, false);
-        t->play()->setToolTip(why);
-        return;
+        // a game with the SteamVR API needs the Monado build's OpenVR client; without one Play is off, with the reason
+        if (const QString why = launcher_->steamBlocked(t->api()); !why.isEmpty()) {
+            t->setState(ChipText{}, QStringLiteral("Needs SteamVR"), false, false, false);
+            t->play()->setToolTip(why);
+            return;
+        }
     }
     if (t->kind() == AppTile::Steam) {
         const AppRunState s = launcher_->steamState(t->id(), steamRunning_);
@@ -975,9 +1026,29 @@ void AppsPage::refreshTile(AppTile* t) {
             }
         }
         const bool err = s.run == AppRun::Error;
-        const QString line = err ? s.message : s.run == AppRun::Running ? QStringLiteral("Running") : lastPlayedWords(played, now);
+        const bool waiting = s.run == AppRun::StartingSteamVr || s.run == AppRun::StartingTracking;
+        QString line = err ? s.message : s.run == AppRun::Running ? QStringLiteral("Running") : lastPlayedWords(played, now);
+        if (s.run == AppRun::StartingTracking) {
+            line = mr.words.isEmpty() ? s.message : mr.words;
+        }
         // Steam starts SteamVR itself for a VR game, so READY here only says SteamVR is up already
         t->setState(appChip(s, ready), line, err, false, s.run != AppRun::Running && s.run != AppRun::Starting);
+        if (waiting) {
+            t->play()->setText(QStringLiteral("Cancel"));
+            t->play()->setToolTip(s.run == AppRun::StartingTracking
+                                      ? QStringLiteral("Stop waiting for Monado (tracking itself keeps running).")
+                                      : QStringLiteral("Stop waiting for SteamVR (SteamVR itself keeps running)."));
+        } else if (monado) {
+            const QString how = t->api() == SteamVrApi::OpenVr
+                                    ? QStringLiteral("through Monado's own OpenVR client")
+                                    : QStringLiteral("on Monado as the active OpenXR runtime");
+            t->play()->setToolTip(ready ? QStringLiteral("Starts the game through Steam now, %1. SteamVR never runs.").arg(how)
+                                        : QStringLiteral("Starts tracking when it is off, waits for Monado, then starts "
+                                                         "the game through Steam %1. SteamVR never runs.")
+                                              .arg(how));
+        } else {
+            t->play()->setToolTip(QString());
+        }
         return;
     }
     const AppRunState s = launcher_->ownState(t->id());
@@ -1018,16 +1089,14 @@ void AppsPage::applyFilter() {
     int steamShown = 0, ownShown = 0;
     for (AppTile* t : tiles_) {
         const bool match = q.isEmpty() || t->name().contains(q, Qt::CaseInsensitive);
-        // without SteamVR's list nothing is known about VR: every (non-tool) game is shown
-        const bool vrOk = t->kind() == AppTile::Own || !vrOnly || !steam_.vrKnown || t->vr();
+        // VR: SteamVR's list or a VR runtime in the game's folder (readSteamLibrary), known with or without the list
+        const bool vrOk = t->kind() == AppTile::Own || !vrOnly || t->vr();
         t->setVisible(match && vrOk);
         if (match && vrOk) {
             (t->kind() == AppTile::Steam ? steamShown : ownShown)++;
         }
     }
-    vrOnlyNote_->setText(vrOnly && steam_.found && !steam_.vrKnown
-                             ? QStringLiteral("(SteamVR has not listed its VR games yet: all games are shown)")
-                             : QString());
+    vrOnlyNote_->setText(QString());
     const int steamTotal = static_cast<int>(steam_.games.size());
     steamTitle_->setText(steamTotal == 0 ? QStringLiteral("Steam")
                                          : QStringLiteral("Steam  ·  %1 of %2").arg(steamShown).arg(steamTotal));
@@ -1073,11 +1142,20 @@ void AppsPage::updateReadyLine() {
         readyWords_->setText(m.ready() ? QStringLiteral("Apps run on Monado")
                              : m.step == MonadoStep::Off ? QStringLiteral("Play starts it")
                                                          : m.words);
-        readyChip_->setToolTip(QStringLiteral("\"Monado directly\" runs (Development page). Own apps get "
-                                              "XR_RUNTIME_JSON=%1; SteamVR is not used.")
+        readyChip_->setToolTip(QStringLiteral("Monado is the runtime. Own apps get XR_RUNTIME_JSON=%1; Steam games "
+                                              "start through Steam on it; SteamVR is not used.")
                                    .arg(m.runtimeJson.isEmpty() ? QStringLiteral("(none found)") : m.runtimeJson));
+        // Steam's games reach Monado only with the container variables in Steam's own environment
+        const std::optional<bool> ok = fake_ ? std::optional<bool>(true)
+                                             : steamContainerEnvOk(qEnvironmentVariable("XDG_RUNTIME_DIR"));
+        const bool fix = ok.has_value() && !*ok;
+        steamFix_->setVisible(fix);
+        if (fix && readyWords_->text().isEmpty()) {
+            readyWords_->setText(QStringLiteral("Steam runs without its container variables"));
+        }
         return;
     }
+    steamFix_->setVisible(false);
     const Readiness& r = ready_->current();
     ChipText chip;
     switch (r.step) {
@@ -1094,6 +1172,18 @@ void AppsPage::updateReadyLine() {
                                                                         : QStringLiteral("Play starts it"))
                                                          : r.words);
     readyChip_->setToolTip(r.detail.isEmpty() ? r.words : QStringLiteral("%1 (%2)").arg(r.words, r.detail));
+}
+
+void AppsPage::restartSteam() {
+    if (steamRestarter_) {
+        return;
+    }
+    steamFix_->setEnabled(false);
+    steamRestarter_ = std::make_unique<SteamRestarter>(*steamRunner_, [] { return steamClientRunning(); });
+    steamRestartClock_.start();
+    steamRestarter_->begin(steamRestartClock_.elapsed());
+    say(steamRestarter_->message());
+    steamRestartTimer_.start();
 }
 
 void AppsPage::say(const QString& text, bool error) {

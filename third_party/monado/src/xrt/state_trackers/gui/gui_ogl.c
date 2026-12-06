@@ -1,4 +1,5 @@
 // Copyright 2019-2023, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -64,6 +65,35 @@ gui_ogl_draw_image(uint32_t width, uint32_t height, uint32_t tex_id, float scale
 void
 gui_ogl_draw_background(uint32_t width, uint32_t height, uint32_t tex_id, bool rotate_180, bool flip_y)
 {
+	ImGuiIO *io = igGetIO_Nil();
+
+	gui_ogl_draw_background_rect( //
+	    width,                    // width
+	    height,                   // height
+	    tex_id,                   // tex_id
+	    rotate_180,               // rotate_180
+	    flip_y,                   // flip_y
+	    0.0f,                     // min_x
+	    0.0f,                     // min_y
+	    io->DisplaySize.x,        // max_x
+	    io->DisplaySize.y);       // max_y
+}
+
+void
+gui_ogl_draw_background_rect(uint32_t width,
+                             uint32_t height,
+                             uint32_t tex_id,
+                             bool rotate_180,
+                             bool flip_y,
+                             float min_x,
+                             float min_y,
+                             float max_x,
+                             float max_y)
+{
+	if (width == 0 || height == 0 || max_x <= min_x || max_y <= min_y) {
+		return;
+	}
+
 	ImVec2 uv0, uv1;
 	get_uvs(&uv0, &uv1, rotate_180, flip_y);
 
@@ -72,12 +102,10 @@ gui_ogl_draw_background(uint32_t width, uint32_t height, uint32_t tex_id, bool r
 	    ._TexID = tex_id,
 	};
 
-	ImGuiIO *io = igGetIO_Nil();
-
 	float in_w = (float)width;
 	float in_h = (float)height;
-	float out_w = io->DisplaySize.x;
-	float out_h = io->DisplaySize.y;
+	float out_w = max_x - min_x;
+	float out_h = max_y - min_y;
 
 	float scale_w = (float)out_w / in_w; // 128 / 1280 = 0.1
 	float scale_h = (float)out_h / in_h; // 128 / 800 =  0.16
@@ -87,8 +115,8 @@ gui_ogl_draw_background(uint32_t width, uint32_t height, uint32_t tex_id, bool r
 	float inside_w = in_w * scale;
 	float inside_h = in_h * scale;
 
-	float translate_x = (out_w - inside_w) / 2; // Should be 0 for 1280x800
-	float translate_y = (out_h - inside_h) / 2; // Should be (1280 - 800) / 2 = 240
+	float translate_x = min_x + (out_w - inside_w) / 2; // Should be 0 for 1280x800
+	float translate_y = min_y + (out_h - inside_h) / 2; // Should be (1280 - 800) / 2 = 240
 
 	ImVec2 p_min = {translate_x, translate_y};
 	ImVec2 p_max = {translate_x + inside_w, translate_y + inside_h};

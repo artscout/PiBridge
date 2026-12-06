@@ -1,5 +1,5 @@
 // Copyright 2023, Collabora, Ltd.
-// Copyright 2025, NVIDIA CORPORATION.
+// Copyright 2025-2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -77,13 +77,7 @@ space_destroy(struct xrt_space *xs)
 static void
 alloc_space_with_id(struct ipc_client_space_overseer *icspo, uint32_t id, struct xrt_space **out_space)
 {
-	struct ipc_client_space *icsp = U_TYPED_CALLOC(struct ipc_client_space);
-	icsp->base.reference.count = 1;
-	icsp->base.destroy = space_destroy;
-	icsp->ipc_c = icspo->ipc_c;
-	icsp->id = id;
-
-	*out_space = &icsp->base;
+	ipc_client_space_create(icspo->ipc_c, id, out_space);
 }
 
 
@@ -319,6 +313,20 @@ set_reference_space_offset(struct xrt_space_overseer *xso,
 }
 
 static xrt_result_t
+add_tracking_origin(struct xrt_space_overseer *xso, struct xrt_tracking_origin *xto)
+{
+	// Tracking origins are owned by the service, which adds them to its own
+	// space overseer, the client only has proxies of them.
+	return XRT_ERROR_NOT_IMPLEMENTED;
+}
+
+static xrt_result_t
+remove_tracking_origin(struct xrt_space_overseer *xso, struct xrt_tracking_origin *xto)
+{
+	return XRT_ERROR_NOT_IMPLEMENTED;
+}
+
+static xrt_result_t
 add_device(struct xrt_space_overseer *xso, struct xrt_device *xdev)
 {
 	return XRT_ERROR_NOT_IMPLEMENTED;
@@ -394,6 +402,8 @@ ipc_client_space_overseer_create(struct ipc_connection *ipc_c)
 	icspo->base.set_tracking_origin_offset = set_tracking_origin_offset;
 	icspo->base.get_reference_space_offset = get_reference_space_offset;
 	icspo->base.set_reference_space_offset = set_reference_space_offset;
+	icspo->base.add_tracking_origin = add_tracking_origin;
+	icspo->base.remove_tracking_origin = remove_tracking_origin;
 	icspo->base.add_device = add_device;
 	icspo->base.remove_device = remove_device;
 	icspo->base.attach_device = attach_device;
@@ -426,4 +436,16 @@ ipc_client_space_get_id(struct xrt_space *space)
 	assert(space != NULL);
 
 	return ipc_client_space(space)->id;
+}
+
+void
+ipc_client_space_create(struct ipc_connection *ipc_c, uint32_t id, struct xrt_space **out_space)
+{
+	struct ipc_client_space *icsp = U_TYPED_CALLOC(struct ipc_client_space);
+	icsp->base.reference.count = 1;
+	icsp->base.destroy = space_destroy;
+	icsp->ipc_c = ipc_c;
+	icsp->id = id;
+
+	*out_space = &icsp->base;
 }

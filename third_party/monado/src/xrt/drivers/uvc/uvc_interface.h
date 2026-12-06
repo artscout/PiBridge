@@ -56,7 +56,11 @@ static_assert(sizeof(struct uvc_probe_commit_control) == 0x1F, "bad struct size"
 
 #pragma pack(pop)
 
-//! Called to get the timestamp of a specific frame, if a callee has a more precise way of timestamping frames.
+/*!
+ * Called to get the timestamp of a specific frame, if a callee has a more precise way of timestamping frames.
+ *
+ * @returns true if success, false to drop the frame
+ */
 typedef bool (*get_frame_timestamp_t)(
     void *user_data,             //< The user data pointer provided when setting the callback
     timepoint_ns *out_timestamp, //< The output timestamp of the frame

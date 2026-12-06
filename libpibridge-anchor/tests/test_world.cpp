@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Twins of omarchyvr-anchor world.rs `lease_tests` and `feed_tests`, plus the ring layout and the offset file.
 #include "pibridge/anchor/rustx.h"
+#include "pibridge/anchor/stage.h"
 #include "pibridge/anchor/world.h"
+#include "pibridge/cam/rustfmt.h"
 #include "pibridge_test.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -14,6 +17,7 @@ using namespace pibridge;
 using anchor::Pose;
 using anchor::Role;
 namespace g = cam::geom;
+namespace rf = cam::rfmt;
 
 namespace {
 
@@ -246,6 +250,74 @@ TEST(backend_names_and_paths) {
     CHECK(offset_path() == "/elsewhere/o");
     ::unsetenv("PIMAX_ANCHOR_FILE");
     ::unsetenv("PIBRIDGE_BACKEND");
+}
+
+TEST(stage_file_text_paths_and_maths) {
+    using namespace pibridge::anchor;
+    ::setenv("XDG_RUNTIME_DIR", "/run/x", 1);
+    ::unsetenv("PIBRIDGE_STAGE_FILE");
+    ::unsetenv("PIBRIDGE_BACKEND");
+    CHECK(stage_path() == "/run/x/pibridge-stage");
+    ::setenv("PIBRIDGE_BACKEND", "monado", 1);
+    CHECK(stage_path() == "/run/x/pibridge/monado/stage");
+    ::setenv("PIBRIDGE_STAGE_FILE", "/elsewhere/s", 1);
+    CHECK(stage_path() == "/elsewhere/s");
+    ::unsetenv("PIBRIDGE_STAGE_FILE");
+    ::unsetenv("PIBRIDGE_BACKEND");
+
+    Stage st;
+    st.room = "home";
+    st.floor_y = -1.6425;
+    st.centre = {0.3125, -0.845};
+    st.yaw = rf::to_radians(37.5);
+    st.size = std::array<double, 2>{2.0, 2.5};
+    const std::string text = stage_text(st);
+    CHECK(text == "pibridge-stage 1\nroom home\nfloor -1.6425\ncentre 0.3125 -0.8450\nyaw 37.500\nsize 2.000 2.500\n");
+    const auto back = parse_stage(text);
+    CHECK(back.has_value());
+    if (back) {
+        CHECK(back->room == "home" && back->floor_y == -1.6425 && back->centre[0] == 0.3125 && back->centre[1] == -0.845);
+        CHECK(std::abs(back->yaw - st.yaw) < 1e-9);
+        CHECK(back->size && (*back->size)[0] == 2.0 && (*back->size)[1] == 2.5);
+    }
+    // no size, extra blank lines, a missing line, a wrong magic
+    const auto p2 = parse_stage("pibridge-stage 1\n\nfloor 0.5\ncentre 1 2\nyaw -90\n");
+    CHECK(p2 && !p2->size && p2->room.empty() && std::abs(p2->yaw + M_PI / 2) < 1e-12);
+    CHECK(!parse_stage("pibridge-stage 1\nfloor 0.5\ncentre 1 2\n"));
+    CHECK(!parse_stage("pimax-anchor-offset 1\npid 1\npose 0 0 0 0 0 0 1\n"));
+    CHECK(!parse_stage("pibridge-stage 1\nfloor nan\ncentre 1 2\nyaw 0\n"));
+
+    // stage_from_room: the centre on the floor goes to the origin, the forward (-Z turned by yaw) to -Z, a point 1 m
+    // to the right of the centre (in the setup frame) to +X
+    const g::Pose sfr = stage_from_room(st);
+    const g::Vec3 o = sfr.apply({st.centre[0], st.floor_y, st.centre[1]});
+    CHECK(std::abs(o[0]) < 1e-12 && std::abs(o[1]) < 1e-12 && std::abs(o[2]) < 1e-12);
+    const g::Vec3 fwd_room{-std::sin(st.yaw), 0.0, -std::cos(st.yaw)}; // setup::heading convention
+    const g::Vec3 f = sfr.apply({st.centre[0] + fwd_room[0], st.floor_y + 1.0, st.centre[1] + fwd_room[2]});
+    CHECK(std::abs(f[0]) < 1e-9 && std::abs(f[1] - 1.0) < 1e-12 && std::abs(f[2] + 1.0) < 1e-9);
+    const g::Vec3 right_room{std::cos(st.yaw), 0.0, -std::sin(st.yaw)};
+    const g::Vec3 r = sfr.apply({st.centre[0] + right_room[0], st.floor_y, st.centre[1] + right_room[2]});
+    CHECK(std::abs(r[0] - 1.0) < 1e-9 && std::abs(r[2]) < 1e-9);
+
+    // recentred: the head's x/z and heading become the centre and forward, the floor and the rest stay
+    const g::Pose head{g::rodrigues({0.0, rf::to_radians(-20.0), 0.0}), {2.0, 0.1, -3.0}};
+    const Stage rc = recentred(st, head);
+    CHECK(rc.room == "home" && rc.floor_y == st.floor_y && rc.size == st.size);
+    CHECK(rc.centre[0] == 2.0 && rc.centre[1] == -3.0);
+    CHECK(std::abs(rc.yaw - rf::to_radians(-20.0)) < 1e-9);
+    const g::Vec3 h2 = stage_from_room(rc).apply(head.t);
+    CHECK(std::abs(h2[0]) < 1e-12 && std::abs(h2[2]) < 1e-12 && std::abs(h2[1] - (0.1 - st.floor_y)) < 1e-12);
+
+    // the file: write, read, remove
+    const std::string d = tmpdir("stage");
+    const std::string path = d + "/stage";
+    CHECK(write_stage(path, st).has_value());
+    const auto rd = read_stage(path);
+    CHECK(rd && *rd == *parse_stage(text));
+    remove_stage(path);
+    CHECK(!read_stage(path));
+    remove_stage(path); // twice is fine
+    std::filesystem::remove_all(d);
 }
 
 PIBRIDGE_TEST_MAIN()

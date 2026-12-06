@@ -33,9 +33,11 @@
 
 #include "shared/ipc_protocol.h"
 #include "shared/ipc_shmem.h"
+#include "shared/ipc_utils.h"
 #include "server/ipc_server.h"
 #include "server/ipc_server_objects.h"
 #include "server/ipc_server_interface.h"
+#include "server/ipc_server_thread_shutdown.h"
 
 #include <stdlib.h>
 #include <stdbool.h>
@@ -104,6 +106,10 @@ find_xdev_index(struct ipc_server *s, struct xrt_device *xdev)
  *
  */
 
+/*!
+ * @todo These banners name the Monado service and its tools, which is wrong for other services built on the IPC
+ * server. The name of the service needs to be passed in.
+ */
 XRT_MAYBE_UNUSED static void
 print_linux_end_user_failed_information(enum u_logging_level log_level)
 {
@@ -163,80 +169,13 @@ print_linux_end_user_started_information(enum u_logging_level log_level)
 	U_LOG_IFL_I(log_level, "%s", sink.buffer);
 }
 
-#ifdef XRT_OS_WINDOWS
-/*!
- * Cancel the blocking read each client thread is sitting in.
- *
- * The epoll based client loop wakes up on its own timeout and so notices
- * `s->running` going false, but the Windows one blocks in ReadFile() with no
- * timeout and would only notice once the client happens to send something.
- * Cancelling the pending I/O makes that read fail so the thread can run its
- * shutdown and be joined.
- *
- * The client thread closes this handle in common_shutdown() while holding the
- * global state lock, so take it here as well, otherwise we could cancel I/O on
- * a handle that has just been closed and possibly reused.
- */
-static void
-cancel_all_client_io(struct ipc_server *s)
-{
-	os_mutex_lock(&s->global_state.lock);
-
-	for (uint32_t i = 0; i < IPC_MAX_CLIENTS; i++) {
-		struct ipc_thread *it = &s->threads[i];
-		if (it->state == IPC_THREAD_READY) {
-			continue;
-		}
-
-		xrt_ipc_handle_t ipc_handle = it->ics.imc.ipc_handle;
-		if (!xrt_ipc_handle_is_valid(ipc_handle)) {
-			continue;
-		}
-
-		CancelIoEx(ipc_handle, NULL);
-	}
-
-	os_mutex_unlock(&s->global_state.lock);
-}
-#endif // XRT_OS_WINDOWS
-
-/*!
- * Join any still-running per-client threads.
- *
- * On shutdown @ref main_loop returns as soon as `s->running` is cleared, but the
- * per-client threads may still be inside common_shutdown(), which destroys each
- * client's compositor and dereferences `s->xsysd` / `s->xso`. Waiting for them
- * here, before teardown_all() destroys those resources, avoids a race where a
- * client thread locks a mutex the teardown below has already freed (observed as
- * an `om->initialized` assertion in multi_compositor_destroy). `s->running` is
- * already false by this point, so the epoll based client loop exits on its next
- * timeout; the Windows one is woken by @ref cancel_all_client_io.
- */
-static void
-join_all_client_threads(struct ipc_server *s)
-{
-#ifdef XRT_OS_WINDOWS
-	cancel_all_client_io(s);
-#endif
-
-	for (uint32_t i = 0; i < IPC_MAX_CLIENTS; i++) {
-		struct ipc_thread *it = &s->threads[i];
-		if (it->state == IPC_THREAD_READY) {
-			continue;
-		}
-		os_thread_join(&it->thread);
-		os_thread_destroy(&it->thread);
-		it->state = IPC_THREAD_READY;
-	}
-}
-
 static void
 teardown_all(struct ipc_server *s)
 {
 	u_var_remove_root(s);
 
 	// Client threads reference the resources destroyed below; wait them out first.
-	join_all_client_threads(s);
+	ipc_server_stop_and_join_client_threads(s);
 
 	xrt_syscomp_destroy(&s->xsysc);
 
@@ -272,15 +211,8 @@ init_shm_and_instance_state(struct ipc_server *s, volatile struct ipc_client_sta
 	// Clients expect git version info and timestamp available upon connect.
 	snprintf(ism->u_git_tag, IPC_VERSION_NAME_LEN, "%s", u_git_tag);
 
-	/*
-	 * Used to synchronize all client's xrt_instance::startup_timestamp.
-	 * Add random variation of ±5 minutes around the global runtime startup timestamp
-	 * so clients are close to each other but not exactly the same.
-	 */
-	const int64_t variation_range_ns = (int64_t)(10 * 60) * U_TIME_1S_IN_NS; // 10 minutes total range
-	const int64_t half_range_ns = (int64_t)(5 * 60) * U_TIME_1S_IN_NS;       // 5 minutes
-	int64_t random_offset_ns = ((int64_t)rand() % variation_range_ns) - half_range_ns;
-	ism->startup_timestamp = s->start_of_time_timestamp_ns + random_offset_ns;
+	// Same for all clients, see ipc_server::start_of_time_timestamp_ns.
+	ism->startup_timestamp = s->start_of_time_timestamp_ns;
 
 	return XRT_SUCCESS;
 }
@@ -302,10 +234,10 @@ init_system_shm_state(struct ipc_server *s, volatile struct ipc_client_state *ic
 		}
 
 		// Populate the tracking origin.
-		uint32_t tracking_origin_id = 0;
-		xret = ipc_server_objects_get_xtrack_id_or_add(ics, xdev->tracking_origin, &tracking_origin_id);
+		uint32_t tracking_origin_ipc_id = 0;
+		xret = ipc_server_objects_get_xtrack_ipc_id_or_add(ics, xdev->tracking_origin, &tracking_origin_ipc_id);
 		if (xret != XRT_SUCCESS) {
-			IPC_ERROR(s, "Failed to get/add tracking origin ID for: '%s'", xdev->tracking_origin->name);
+			IPC_ERROR(s, "Failed to get/add tracking origin IPC ID for: '%s'", xdev->tracking_origin->name);
 			continue;
 		}
 
@@ -350,6 +282,8 @@ init_system_shm_state(struct ipc_server *s, volatile struct ipc_client_state *ic
 	SET_HT_ROLE(unobstructed)
 	SET_HT_ROLE(conforming)
 #undef SET_HT_ROLE
+
+	ism->supported = s->xsysd->supported;
 }
 
 static void
@@ -374,7 +308,7 @@ init_all(struct ipc_server *s,
          enum u_logging_level log_level,
          const struct ipc_server_callbacks *callbacks,
          void *callback_data,
-         bool exit_on_disconnect)
+         const struct ipc_server_main_info *ismi)
 {
 	xrt_result_t xret = XRT_SUCCESS;
 	int ret;
@@ -394,16 +328,20 @@ init_all(struct ipc_server *s,
 		return XRT_ERROR_SYNC_PRIMITIVE_CREATION_FAILED;
 	}
 
-	s->process = u_process_create_if_not_running();
+	/*!
+	 * @todo NULL is also returned when the pidfile can't be created, for example without a runtime dir, which is
+	 * then reported as an already running service.
+	 */
+	s->process = u_process_create_if_not_running(ismi->pid_filename);
 	if (!s->process) {
-		IPC_ERROR(s, "monado-service is already running! Use XRT_LOG=trace for more information.");
+		IPC_ERROR(s, "Another service instance is already running! Use XRT_LOG=trace for more information.");
 		xret = XRT_ERROR_IPC_SERVICE_ALREADY_RUNNING;
 	}
 	IPC_CHK_WITH_GOTO(s, xret, "u_process_create_if_not_running", error);
 
 	// Yes we should be running.
 	s->running = true;
-	s->exit_on_disconnect = exit_on_disconnect;
+	s->exit_on_disconnect = ismi->exit_on_disconnect;
 	s->exit_when_idle = debug_get_bool_option_exit_when_idle();
 	s->last_client_disconnect_ns = 0;
 	uint64_t delay_ms = debug_get_num_option_exit_when_idle_delay_ms();
@@ -413,17 +351,10 @@ init_all(struct ipc_server *s,
 	const int64_t offset = (int64_t)(42 * 60) * U_TIME_1S_IN_NS;
 	s->start_of_time_timestamp_ns = os_monotonic_get_ns() - offset;
 
-	/*
-	 * Initialize random number generator for startup timestamp variation.
-	 * This not used for any security critical purposes, just to ensure that
-	 * the startup timestamps are not exactly the same for all clients.
-	 */
-	srand((unsigned int)(os_monotonic_get_ns() / U_TIME_1MS_IN_NS));
-
 	xret = xrt_instance_create(NULL, &s->xinst);
 	IPC_CHK_WITH_GOTO(s, xret, "xrt_instance_create", error);
 
-	ret = ipc_server_mainloop_init(&s->ml, s->no_stdin);
+	ret = ipc_server_mainloop_init(&s->ml, ismi->socket_filename, s->no_stdin);
 	if (ret < 0) {
 		xret = XRT_ERROR_IPC_MAINLOOP_FAILED_TO_INIT;
 	}
@@ -454,6 +385,9 @@ shutdown_clients(struct ipc_server *s)
 	for (uint32_t i = 0; i < IPC_MAX_CLIENTS; i++) {
 		struct ipc_thread *it = &s->threads[i];
 		volatile struct ipc_client_state *ics = &it->ics;
+		if (it->state == IPC_THREAD_READY) {
+			continue;
+		}
 		if (ics->client_state.info.immediate_disconnect) {
 			// instantly disconnect clients with this flag
 			// some clients (e.g. libmonado) have no session or event polling to respond to an exit request
@@ -488,15 +422,9 @@ shutdown_clients(struct ipc_server *s)
 
 	if (connected_client_count != 0) {
 		U_LOG_W("%" PRIx32 " clients still connected after shutdown timeout!", connected_client_count);
-		for (uint32_t i = 0; i < IPC_MAX_CLIENTS; i++) {
-			struct ipc_thread *it = &s->threads[i];
-			if (it->state == IPC_THREAD_READY)
-				continue;
-			it->state = IPC_THREAD_STOPPING;
-			os_thread_join(&it->thread);
-			os_thread_destroy(&it->thread);
-		}
 	}
+
+	ipc_server_stop_and_join_client_threads(s);
 }
 
 static int
@@ -1203,6 +1131,16 @@ ipc_server_main_common(const struct ipc_server_main_info *ismi,
 	// Log very early who we are.
 	U_LOG_IFL_I(log_level, "%s '%s' starting up...", u_runtime_description, u_git_tag);
 
+#ifndef XRT_OS_ANDROID
+	if (ismi->socket_filename == NULL || ismi->pid_filename == NULL) {
+		U_LOG_IFL_E(log_level, "Both socket_filename and pid_filename must be set in ipc_server_main_info!");
+		callbacks->init_failed(XRT_ERROR_INVALID_ARGUMENT, data);
+		return -1;
+	}
+
+	U_LOG_IFL_I(log_level, "Using socket '%s' and pidfile '%s'", ismi->socket_filename, ismi->pid_filename);
+#endif
+
 	// Allocate the server itself.
 	struct ipc_server *s = U_TYPED_CALLOC(struct ipc_server);
 
@@ -1211,6 +1149,19 @@ ipc_server_main_common(const struct ipc_server_main_info *ismi,
 
 #ifdef XRT_OS_WINDOWS
 	timeBeginPeriod(1);
+
+	// Windows 11 ignores timeBeginPeriod if the process isn't visible or audible.
+	PROCESS_POWER_THROTTLING_STATE throttling = {
+	    .Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+	    .ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+	    .StateMask = 0,
+	};
+	if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling, sizeof(throttling))) {
+		DWORD err = GetLastError();
+		U_LOG_IFL_I(log_level,
+		            "SetProcessInformation(ProcessPowerThrottling) failed (expected before Windows 11): %lu %s",
+		            err, ipc_winerror(err));
+	}
 #endif
 
 	/*
@@ -1220,7 +1171,7 @@ ipc_server_main_common(const struct ipc_server_main_info *ismi,
 	 */
 	u_debug_gui_create(&ismi->udgci, &s->debug_gui);
 
-	xret = init_all(s, log_level, callbacks, data, ismi->exit_on_disconnect);
+	xret = init_all(s, log_level, callbacks, data, ismi);
 	U_LOG_CHK_ONLY_PRINT(log_level, xret, "init_all");
 	if (xret != XRT_SUCCESS) {
 		// Propagate the failure.

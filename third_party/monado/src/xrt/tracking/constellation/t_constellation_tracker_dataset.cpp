@@ -219,8 +219,12 @@ DataSerializer::write(const t_blob &value)
 	this->write(value.blob_id);
 	this->write(static_cast<uint8_t>(value.matched_device_id));
 	this->write(static_cast<uint8_t>(value.matched_device_led_id));
-	this->write(value.center.x);
-	this->write(value.center.y);
+	this->write(value.center_distorted.x);
+	this->write(value.center_distorted.y);
+	this->write(value.center_undistorted.x);
+	this->write(value.center_undistorted.y);
+	this->write(value.center_homogenized.x);
+	this->write(value.center_homogenized.y);
 	this->write(value.motion_vector.x);
 	this->write(value.motion_vector.y);
 	this->write(static_cast<uint32_t>(value.bounding_box.offset.w));
@@ -230,6 +234,7 @@ DataSerializer::write(const t_blob &value)
 	this->write(value.size.x);
 	this->write(value.size.y);
 	this->write(value.brightness);
+	this->write(value.greysum);
 }
 
 void
@@ -245,8 +250,12 @@ DataSerializer::read(t_blob &value)
 	this->read(matched_device_led_id);
 	value.matched_device_led_id = static_cast<t_constellation_device_id_t>(matched_device_led_id);
 
-	this->read(value.center.x);
-	this->read(value.center.y);
+	this->read(value.center_distorted.x);
+	this->read(value.center_distorted.y);
+	this->read(value.center_undistorted.x);
+	this->read(value.center_undistorted.y);
+	this->read(value.center_homogenized.x);
+	this->read(value.center_homogenized.y);
 	this->read(value.motion_vector.x);
 	this->read(value.motion_vector.y);
 
@@ -269,6 +278,7 @@ DataSerializer::read(t_blob &value)
 	this->read(value.size.x);
 	this->read(value.size.y);
 	this->read(value.brightness);
+	this->read(value.greysum);
 }
 
 // CameraSample
@@ -277,6 +287,7 @@ void
 DataSerializer::write(const CameraSample &value)
 {
 	this->write(static_cast<uint64_t>(value.id));
+	this->write(static_cast<uint64_t>(value.sequence_id));
 	this->write(static_cast<uint64_t>(value.timestamp_ns));
 
 	this->write(static_cast<uint32_t>(value.blob_count));
@@ -299,6 +310,7 @@ void
 DataSerializer::read(CameraSample &value)
 {
 	this->read(value.id);
+	this->read(value.sequence_id);
 
 	uint64_t timestamp_ns;
 	this->read(timestamp_ns);

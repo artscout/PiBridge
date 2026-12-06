@@ -14,6 +14,7 @@
 #include <csignal>
 
 #include "core/conf.h"
+#include "core/dev_options.h"
 #include "core/rec_check.h"
 #include "core/rec_session.h"
 #include "core/rec_setup.h"
@@ -222,6 +223,56 @@ TEST(setup_lookup_order) {
     CHECK(s.recordingsDir == env.home + QStringLiteral("/recs"));
     CHECK((s.extraEnv == QStringList{QStringLiteral("PIMAX_LOG=debug"), QStringLiteral("FOO=1")}));
     CHECK(s.camDevice.isEmpty() && s.camDeviceFromConf);
+}
+
+TEST(developer_switches_become_environment_words_ahead_of_rec_env) {
+    QTemporaryDir d;
+    RecEnv env = envFor(d);
+    env.stamp = QStringLiteral("20261206-120000");
+    // nothing on: no words; the default folder under the data home
+    Conf none(d.path() + QStringLiteral("/none.conf"));
+    const DevOptions o0 = loadDevOptions(none, defaultDevDir(env.dataHome));
+    CHECK(!o0.any() && o0.dir == env.dataHome + QStringLiteral("/pibridge/diagnostics") && o0.camZlib == 1);
+    CHECK(devEnv(o0, env.stamp).isEmpty());
+    // all on, rec_env written with commas (as by hand): split clean, after the Developer words
+    const QString cp = d.path() + QStringLiteral("/pibridge.conf");
+    writeAll(cp, "dev_dir=/g/rec/\ndev_ctrl_shadow=on\ndev_ctrl_dump=on\ndev_ctrl_imu_log=on\ndev_head_take=on\n"
+                 "dev_head_take_sec=99999\nrec_env=FOO=1, PIBRIDGE_HEAD_SHADOW=1,BAR=2 junk\n");
+    Conf conf(cp);
+    const DevOptions o = loadDevOptions(conf, QStringLiteral("/unused"));
+    CHECK(o.dir == QStringLiteral("/g/rec") && o.headTakeSec == 3600);
+    const RecSetup s = resolveRecSetup(conf, env);
+    CHECK((s.extraEnv == QStringList{QStringLiteral("PIBRIDGE_CTRL_SHADOW=1"),
+                                     QStringLiteral("PIBRIDGE_CTRL_DUMP=/g/rec/ctrl-20261206-120000.dump"),
+                                     QStringLiteral("PIMAX_CTRL_IMU_LOG=/g/rec/fuse-20261206-120000"),
+                                     QStringLiteral("PIMAX_CTRL_IMU_LOG_MIN=30"),
+                                     QStringLiteral("PIBRIDGE_HEAD_SHADOW=1"),
+                                     QStringLiteral("PIBRIDGE_HEAD_SHADOW_TAKE=/g/rec"),
+                                     QStringLiteral("PIBRIDGE_HEAD_SHADOW_TAKE_ZLIB=1"),
+                                     QStringLiteral("PIBRIDGE_HEAD_SHADOW_TAKE_SEC=3600"),
+                                     QStringLiteral("FOO=1"),
+                                     QStringLiteral("PIBRIDGE_HEAD_SHADOW=1"),
+                                     QStringLiteral("BAR=2")}));
+    // the camera recording reads the session's broker
+    CHECK((camRecordArgs(QStringLiteral("/g/c.pxcam"), QStringLiteral("/run/b.sock"), 1) ==
+           QStringList{QStringLiteral("record"), QStringLiteral("/g/c.pxcam"), QStringLiteral("--source"),
+                       QStringLiteral("broker:/run/b.sock"), QStringLiteral("--seconds"), QStringLiteral("3600"),
+                       QStringLiteral("--zlib"), QStringLiteral("1")}));
+    CHECK(!camRecordArgs(QStringLiteral("/g/c.pxcam"), QStringLiteral("/s"), 0).contains(QStringLiteral("--zlib")));
+    // a running recording, whoever started it: `pibridge-cam record FILE` under /proc
+    const QString proc = d.path() + QStringLiteral("/proc");
+    const auto cmdline = [&proc](const char* pid, const QByteArray& text) {
+        QDir().mkpath(proc + QLatin1Char('/') + QLatin1String(pid));
+        QFile f(proc + QLatin1Char('/') + QLatin1String(pid) + QStringLiteral("/cmdline"));
+        CHECK(f.open(QIODevice::WriteOnly));
+        f.write(text);
+    };
+    cmdline("10", QByteArray("pibridge-cam\0stats\0x\0", 21));
+    cmdline("self", QByteArray("pibridge-cam\0record\0/no\0", 24));
+    CHECK(!findCamRecording(proc).has_value());
+    cmdline("4242", QByteArray("/usr/bin/pibridge-cam\0record\0/g/c.pxcam\0--zlib\0" "1\0", 49));
+    const auto rec = findCamRecording(proc);
+    CHECK(rec && rec->pid == 4242 && rec->file == QStringLiteral("/g/c.pxcam"));
 }
 
 TEST(packaged_monado_and_fetched_godot_are_found) {
@@ -686,7 +737,7 @@ TEST(command_lines_and_environment) {
         p.winCtrlModels = true;
         CHECK(!ctrlShadowWanted(p)); // not without PIBRIDGE_CTRL_SHADOW=1
         p.extraEnv << QStringLiteral("PIBRIDGE_CTRL_SHADOW=1");
-        CHECK(ctrlShadowWanted(p) == (pimaxCtrlEngine(p) && headtrackWanted(p)));
+        CHECK(ctrlShadowWanted(p) == (pimaxCtrlEngine(p) && (headtrackWanted(p) || p.monadoHeadtrack)));
         CHECK(!ctrlShadowWanted(s) || pimaxCtrlEngine(s)); // never beside our own tracker (Basalt)
     }
     {

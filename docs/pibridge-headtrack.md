@@ -85,6 +85,27 @@ pibridge-ctrltrack's poses are relative to the calibration's body (IMU) frame; t
 IMU (`fuse_head`: the published head minus `head_in_imu`), as the Pimax path does. Before this, our controllers sat
 `head_in_imu` (~6 cm) off in Basalt and shadow mode.
 
+### Controller output as Pimax's (2026-12-06)
+
+Our controllers are shown as Pimax's driver shows its LED engine's output: what pibridge-ctrltrack's window tracker
+publishes, carried to the query time by its velocity and the controller gyro, with none of the fuser's own gates,
+smoothing, blends or arm model (`fuse.h` `Config::passthrough`). While a controller is lost, the tracker publishes its
+window's IMU prediction every LED frame within the lost budget (0.5 s at most; pose file `kind` bit 2, no LEDs;
+`WT_PUBLISH_LOST`), shown as tracked. 0.1 s after the tracker's last publication the position is held relative to the
+head (orientation by the gyro), reported as tracked for another `PIBRIDGE_CTRL_HOLD_TRACKED_MS` (500 ms) and then as
+IMU-only, until the fuser's `lost_s`. The fuser still fits the IMU calibration and writes the tracker's hint file.
+
+On session 2026-12-06 09:34 (Contractors, the backpack reached behind the shoulder), against Pimax's engine: the
+window's IMU prediction ended the blind episodes 10 cm (median, right hand, p90 26) from where Pimax had the hand, the
+fuser's carry and hold 55 cm. `PIBRIDGE_CTRL_PASSTHROUGH=0` (headtrack) and `WT_PUBLISH_LOST=0` (ctrltrack) bring the
+fuser back.
+
+Live 2026-12-06 11:38 the passthrough's carry (velocity only) and its unsmoothed steps made the shown pose jump at each
+new fix 8 mm / 0.8 deg (p50; p90 61 mm / 4.2 deg; the old fuser 0.6 mm / 0.1 deg): the aiming ray stuttered. Now the
+carry also integrates the accelerometer (`pass_acc`, PIBRIDGE_CTRL_PASS_ACC=0 off) and a new fix's step decays over
+50 ms (`pass_smooth_s`, PIBRIDGE_CTRL_PASS_SMOOTH_MS; relock steps over 10 cm / 15 deg show at once). Replayed on the
+first 175 s (replay == live 0.46 / 1.52 deg, 2.4 / 20.3 mm p50 / p90): 0.19 / 0.95 deg, 0.9 / 6.6 mm.
+
 ## Head shadow mode
 
 `--shadow-vit LIB [--shadow-slam-config FILE] [--shadow-cams 0,1]` (the app: `PIBRIDGE_HEAD_SHADOW=1` in the extra
@@ -281,6 +302,58 @@ On the Beat Saber IMU log of 2026-11-21 02:15 the worn head met the freeze's ent
 0.1-s windows and its hold band in 1 % (one 3.9-s stretch); the still entry (std < 0.0035 rad/s) in 0.9 %. Live test
 pending.
 
+### A runaway tracker, and restarts at a bad moment (2026-12-06)
+
+The "constant drift" of 2026-12-05 evening, from the session logs (`floor diag` rows of headtrack.log):
+
+- 13:03 (headset on the desk, 45 s quiet): the second still re-zero restarted Basalt; the fresh tracker had no
+  landmarks and integrated the IMU alone, 0.06 m/s^2, -0.84 -> -27 m in 30 s. The still hold should have masked it,
+  but the tracker veto of the still state (above, the same day) took the runaway for head motion: the hold released
+  and the output followed the tracker. Worn again, that tracker crept 1-2 cm/s for the rest of the session.
+- 13:14 (session start, headset picked up): Basalt set up in the hand took the motion for gravity, ran +5 m in 5 s
+  (0.4 m/s^2, smooth, so only the 4 m/s jump test caught it at ~2 m/s), the loss held 4.85 m up, the restart 3 s later
+  came mid-motion again; the room map then saw a tracker inconsistent with the room (87 matching frames, none agreeing
+  within 4 s; the mapping walk's loop closed 7.7 cm / 0.54 deg off in 30 s).
+
+Four guards (`slam::GuardParams`, `HeadParams::guard`; `PIBRIDGE_SLAM_GUARD=0` turns all of them off for an A/B):
+
+- the tracker veto of the still state holds only while the IMU has been desk-quiet for less than `still_trk_veto_s`
+  (3 s; a worn head is never desk-quiet that long) and for tracker speeds under `still_trk_runaway` (0.3 m/s; no lean
+  of a quiet head is faster). Past either, the headset lies on the desk and the tracker's motion is its own;
+- while still, a tracker moving away from the hold faster than `still_speed_m_s` (5 cm/s over the hold so far; a
+  creeping tracker does 3 mm/s) is reset at once (one per `reset_every_ns`, 1 s) instead of after the 1..16 s
+  back-off, which is for creeps: "re-zeroed: the tracker ran away (no landmarks)". The hold masks it;
+- a tracker pose more than `max_rise_m` (2 m; a headset set up on the floor and worn standing rises 1.7 m) above or
+  below its own origin (the head where it was set up) or
+  `max_range_m` (15 m) away is a runaway however smooth: "position runaway (vertical)" / "position runaway", lost
+  and held where it is; never re-acquired (the bound is absolute), so the reset comes;
+- a reset after a loss waits for a quiet IMU (`HeadTracker::init_quiet`: bias-corrected gyro under 0.3 rad/s and
+  accelerometer std under 0.2 m/s^2 over 0.3 s), at most `reset_wait_ns` (5 s) past its due time ("tracker reset due
+  (...): waits for a quiet IMU"); pibridge-headtrack holds the session's first frame set back by the same test, at
+  most 5 s ("first frame set to the engine after N held back"). Basalt sets its attitude up from the accelerometer and
+  starts at rest.
+
+Tests: `pibridge_cam_slam` (`runaway_while_still_is_reset_at_once_not_after_the_backoff`,
+`a_pose_far_from_its_origin_is_a_runaway_and_the_reset_waits_for_a_quiet_imu`), `pibridge_cam_headpose`
+(`a_moving_tracker_on_a_long_quiet_desk_keeps_the_still_state`, `init_quiet_tells_when_a_tracker_may_be_set_up`).
+Also from that evening: the room setup's interim offset after a mapping walk (y = 0, "SteamVR owns the floor")
+dropped the floor on the Monado backend for the 4 s until the final write; it keeps the vertical in place there.
+
+### The room on the Monado backend: two layers (2026-12-06)
+
+Until now the Monado backend's offset carried everything: `room_from_slam`, the floor shift (from the tracker origin's
+height, `origin-height`) and `setup_from_room`, so a drift correction had to be composed with what the start wrote
+(`app_from_room`) and a recenter moved the room under the setup. Now the two layers of the SteamVR scheme, modelled on
+Pimax Play on Windows (the engine relocalises into its saved map; `pi_server` writes a chaperone with the standing pose
+in the map frame): the offset is `room_from_slam` alone, y included (`World` applies its vertical on this backend as
+before), so the output written to the pose shm IS the room frame; the room setup's floor / centre / forward / play
+area live in the stage file the pose-shm driver applies as STAGE ([pibridge-roommap.md](pibridge-roommap.md) "The
+Monado backend's stage"). `Daemon::recenter_now` on this backend: with a stage in place it runs `pibridge-roommap stage
+recenter --backend monado` (the head's position and heading in the room frame become the centre and forward, the floor
+is kept, saved into the room setup) and leaves the live world alone -- a `World` recenter would put the head at the
+room's origin, which the stage then maps elsewhere; without a stage (no room placed yet) the live-world recenter is the
+whole recenter, as before. Nothing else in headtrack changed. Not run live yet.
+
 ### Drift correction from the room map (2026-12-05)
 
 Design and offline validation: `docs/research/head-yaw-correction.md` (Basalt's yaw drifts 0.6-1.7 deg/min with either
@@ -313,8 +386,14 @@ world to the right over 8 minutes with nothing to correct it. Two pieces replace
   five implausible consensuses in a row = a confirmed jump written with `snap 1`; a write only when the filtered target
   moved by over 0.1 deg or 5 mm from the last written one. `docs/pibridge-roommap.md` has the flags and the gates.
 
-The app still passes `auto --confirm 12`: the confirm now observes for up to 45 s after the 12 s and writes one gated,
-agreed correction (or none); `--track` must be added to the app's roommap command for the continuous estimator.
+The app passes `auto --confirm 12 --track --dry-run`: the confirm observes for up to 45 s after the 12 s and writes one
+gated, agreed correction (or none); the continuous estimator logs its decisions and writes nothing until
+`PIBRIDGE_ROOM_TRACK=1` is in the extra environment. **2026-12-06, the first session whose fits passed the gates** (room
+"home", 25-26 frames, 2000-3000 inliers per fit): 8 writes in 75 s, the yaw estimate wandered -0.3..-1.7 deg and back to
++2.5 deg within 3 minutes (the fix's own scatter with where the head stands, not a drift), the position estimate by
++-3 cm, and the applier turned every write into the world moving while the head moved (1.15 deg in one second at a
+0.58 m/s head motion): the user felt "the environment riding along with the head". Hence the dry run; the write
+deadbands (0.1 deg / 5 mm) sit far below the per-fit scatter and must be redone from dry-run data before writes return.
 
 **The first live test** (section F of the design), two sessions, nothing of it done yet:
 

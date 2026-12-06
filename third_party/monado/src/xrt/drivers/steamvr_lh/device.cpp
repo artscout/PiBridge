@@ -14,6 +14,8 @@
 #include "math/m_relation_history.h"
 #include "math/m_space.h"
 
+#include "os/os_time.h"
+
 #include "interfaces/context.hpp"
 
 #include "util/u_debug.h"
@@ -29,7 +31,6 @@
 #include "xrt/xrt_prober.h"
 
 #include "vive/vive_poses.h"
-#include "vive/vive_bindings.h"
 
 #include "vp2/vp2_config.h"
 
@@ -275,13 +276,40 @@ const std::unordered_map<std::string_view, InputClass> controller_classes{
         },
     },
 };
-int64_t
-chrono_timestamp_ns()
-{
-	auto now = std::chrono::steady_clock::now().time_since_epoch();
-	int64_t ts = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
-	return ts;
-}
+
+// Used for any HMD that isn't in hmd_classes.
+const InputClass generic_hmd_class{
+    XRT_DEVICE_GENERIC_HMD,
+    {
+        XRT_INPUT_GENERIC_HEAD_POSE,
+    },
+    {
+        {"/proximity", XRT_INPUT_GENERIC_HEAD_DETECT},
+    },
+};
+
+// Adding support for a new HMD is as simple as adding it here.
+// The key for the map is the variant determined from the model number given by the lighthouse driver, as the
+// lighthouse driver gives the same input profile to multiple HMDs (e.g. the Vive Pro and Vive Pro 2).
+const std::unordered_map<VIVE_VARIANT, InputClass> hmd_classes{
+    {
+        VIVE_VARIANT_PRO2,
+        InputClass{
+            XRT_DEVICE_VIVE_PRO2,
+            {
+                XRT_INPUT_GENERIC_HEAD_POSE,
+            },
+            {
+                {"/proximity", XRT_INPUT_GENERIC_HEAD_DETECT},
+                // Paths from the lighthouse vive_pro profile, on VP2 these are fed from the HID device.
+                {"/input/system/click", XRT_INPUT_VIVE_PRO_SYSTEM_CLICK},
+                {"/input/volume_up/click", XRT_INPUT_VIVE_PRO_VOLUP_CLICK},
+                {"/input/volume_down/click", XRT_INPUT_VIVE_PRO_VOLDN_CLICK},
+                {"/input/mute_mic/click", XRT_INPUT_VIVE_PRO_MUTE_MIC_CLICK},
+            },
+        },
+    },
+};
 
 // Template for calling a member function of Device from a free function
 template <typename DeviceType, auto Func, typename Ret, typename... Args>
@@ -331,15 +359,11 @@ HmdDevice::HmdDevice(const DeviceBuilder &builder) : Device(builder)
 
 	this->supported.compositor_info = true;
 
-	inputs_vec = {
-	    xrt_input{true, 0, XRT_INPUT_GENERIC_HEAD_POSE, {}},
-	    xrt_input{false, 0, XRT_INPUT_GENERIC_HEAD_DETECT, {}},
-	};
-	this->inputs_map["/proximity"] = &inputs_vec[1];
-	this->inputs = inputs_vec.data();
-	this->input_count = inputs_vec.size();
+	// Refined once lighthouse gives us the model number, see handle_property_write.
+	set_hmd_class(&generic_hmd_class);
 
 #define SETUP_MEMBER_FUNC(name) this->xrt_device::name = &device_bouncer<HmdDevice, &HmdDevice::name, xrt_result_t>
+	SETUP_MEMBER_FUNC(update_inputs);
 	SETUP_MEMBER_FUNC(get_view_poses);
 	SETUP_MEMBER_FUNC(compute_distortion);
 	SETUP_MEMBER_FUNC(set_brightness);
@@ -438,9 +462,9 @@ Device::Device(const DeviceBuilder &builder) : xrt_device({}), ctx(builder.ctx),
 // should be done after this function is called, otherwise the pointers in inputs_map/finger_inputs_map
 // would be invalidated.
 void
-ControllerDevice::set_input_class(const InputClass *input_class)
+Device::set_input_class(const InputClass *input_class)
 {
-	// this should only be called once
+	// this should only be called once, or after clearing the inputs (see HmdDevice::set_hmd_class)
 	assert(inputs_vec.empty());
 	this->input_class = input_class;
 
@@ -855,6 +879,12 @@ HmdDevice::get_brightness(float *out_brightness)
 		this->brightness = vp2_get_brightness(vp2.hid);
 	}
 
+#ifdef XRT_BUILD_DRIVER_PIMAX_P2
+	if (variant == VIVE_VARIANT_PIMAX_P2 && pimax.dev != nullptr) {
+		pimax_p2_get_brightness(pimax.dev, &this->brightness);
+	}
+#endif
+
 	*out_brightness = this->brightness;
 	return XRT_SUCCESS;
 }
@@ -877,6 +907,13 @@ HmdDevice::set_brightness(float brightness, bool relative)
 		return XRT_SUCCESS;
 	}
 
+#ifdef XRT_BUILD_DRIVER_PIMAX_P2
+	if (variant == VIVE_VARIANT_PIMAX_P2 && pimax.dev != nullptr) {
+		this->brightness = brightness;
+		return pimax_p2_set_brightness(pimax.dev, brightness, relative);
+	}
+#endif
+
 	constexpr auto min_brightness = 0.2f;
 	constexpr auto max_brightness = 1.5f;
 
@@ -896,14 +933,85 @@ HmdDevice::get_compositor_info(const struct xrt_device_compositor_mode *mode,
 	enum xrt_panel_refresh_type panel_refresh_type;
 	enum xrt_scanout_direction scanout_direction;
 
-	vive_variant_scanout_info(this->variant, mode->frame_interval_ns, &scanout_time_ns, &scanout_direction,
-	                          &panel_refresh_type);
+	vive_variant_scanout_info(   //
+	    this->variant,           //
+	    mode->frame_interval_ns, //
+	    &scanout_time_ns,        //
+	    &scanout_direction,      //
+	    &panel_refresh_type);    //
+
+	//! @todo Monado times based on first pixel out, not vsync, so this is wrong,
+	//        but it's equally as wrong as it was before (hardcoding 4ms for index was wrong),
+	//        so this is fine until we have a way of handling vsync vs. first pixel out.
+	time_duration_ns vsync_to_photon_ns = this->vsync_to_photon_ns.load();
 
 	(*out_info) = {
 	    .panel_refresh_type = panel_refresh_type,
 	    .scanout_direction = scanout_direction,
 	    .scanout_time_ns = scanout_time_ns,
+	    .has_first_pixel_out_to_photons = vsync_to_photon_ns > 0, // has been set
+	    .first_pixel_out_to_photons_ns = vsync_to_photon_ns,
 	};
+
+	return XRT_SUCCESS;
+}
+
+float
+HmdDevice::getIpdM()
+{
+	// On Vive Pro 2, we get this from the VP2 HID device.
+	if (this->vp2.hid) {
+		float lens_separation;
+		bool bret = vp2_get_status( //
+		    this->vp2.hid,          //
+		    nullptr,                //
+		    &lens_separation,       //
+		    nullptr,                //
+		    nullptr,                //
+		    nullptr,                //
+		    nullptr);               //
+		if (bret) {
+			return lens_separation;
+		}
+	}
+
+	return this->lh_ipd;
+}
+
+xrt_result_t
+HmdDevice::update_inputs()
+{
+	// On Vive Pro 2, the proximity sensor and buttons are read from the VP2 HID device rather than lighthouse.
+	if (this->vp2.hid) {
+		bool proximity, system, volume_up, volume_down, mute_mic;
+		bool bret = vp2_get_status( //
+		    this->vp2.hid,          //
+		    &proximity,             //
+		    nullptr,                //
+		    &system,                //
+		    &volume_up,             //
+		    &volume_down,           //
+		    &mute_mic);             //
+		if (bret) {
+			int64_t now = os_monotonic_get_ns();
+			auto set_bool = [&](std::string_view path, bool value) {
+				auto input = inputs_map.find(path);
+				if (input == inputs_map.end()) {
+					return;
+				}
+				input->second->active = true;
+				input->second->value.boolean = value;
+				input->second->timestamp = now;
+			};
+
+			// Paths match the input class in hmd_classes.
+			set_bool("/proximity", proximity);
+			set_bool("/input/system/click", system);
+			set_bool("/input/volume_up/click", volume_up);
+			set_bool("/input/volume_down/click", volume_down);
+			set_bool("/input/mute_mic/click", mute_mic);
+		}
+	}
 
 	return XRT_SUCCESS;
 }
@@ -954,7 +1062,7 @@ ControllerDevice::get_tracked_pose(xrt_input_name name, uint64_t at_timestamp_ns
 	int64_t latest = 0;
 	xrt_space_relation last = {};
 	if (m_relation_history_get_latest(relation_hist, &latest, &last) &&
-	    chrono_timestamp_ns() - latest > 500 * U_TIME_1MS_IN_NS) {
+	    os_monotonic_get_ns() - latest > 500 * U_TIME_1MS_IN_NS) {
 		rel = XRT_SPACE_RELATION_ZERO;
 	}
 	pibridge_apply_world_offset(&rel); // PiBridge: the manual recenter (the head gets it from the Pimax HMD)
@@ -1057,15 +1165,12 @@ HmdDevice::get_view_poses(const xrt_vec3 *default_eye_relation,
 {
 	struct xrt_vec3 eye_relation = *default_eye_relation;
 
-	eye_relation.x = ipd;
+	eye_relation.x = this->getIpdM();
 
 	float override_ipd_mm = debug_get_float_option_lh_override_ipd();
 	if (override_ipd_mm != -1.0f) {
 		// Convert from mm -> m
 		eye_relation.x = override_ipd_mm / 1000.0f;
-	} else if (this->variant == VIVE_VARIANT_PRO2) {
-		// Default to 63mm on Vive Pro 2, the IPD reading is completely borked and always sends 15mm
-		eye_relation.x = 0.063f;
 	}
 
 	xrt_result_t xret = u_device_get_view_poses( //
@@ -1087,6 +1192,12 @@ HmdDevice::get_view_poses(const xrt_vec3 *default_eye_relation,
 	out_poses[1].orientation = this->eye[1].orientation;
 	out_poses[1].position.z = this->eye[1].position.z;
 	out_poses[1].position.y = this->eye[1].position.y;
+
+#ifdef XRT_BUILD_DRIVER_PIMAX_P2
+	if (variant == VIVE_VARIANT_PIMAX_P2 && pimax.dev != nullptr) {
+		return pimax_p2_get_view_poses(pimax.dev, default_eye_relation, hmd, view_count, out_fovs, out_poses);
+	}
+#endif
 
 	return XRT_SUCCESS;
 }
@@ -1110,6 +1221,13 @@ HmdDevice::compute_distortion(uint32_t view, float u, float v, xrt_uv_triplet *o
 	if (this->variant == VIVE_VARIANT_PRO2) {
 		v = 1.0f - v;
 	}
+
+	// Pimax P2 distortion
+#ifdef XRT_BUILD_DRIVER_PIMAX_P2
+	if (this->variant == VIVE_VARIANT_PIMAX_P2 && this->pimax.dev != nullptr) {
+		return pimax_p2_compute_distortion_from_mesh(pimax.dev, view, u, v, out_result);
+	}
+#endif
 
 	vr::EVREye eye = (view == 0) ? vr::Eye_Left : vr::Eye_Right;
 	vr::DistortionCoordinates_t coords = this->hmd_parts->display->ComputeDistortion(eye, u, v);
@@ -1311,7 +1429,7 @@ Device::update_pose(const vr::DriverPose_t &newPose) const
 	math_quat_rotate_vec3(&chaperone.orientation, &relation.linear_velocity, &relation.linear_velocity);
 	math_quat_rotate_vec3(&chaperone.orientation, &relation.angular_velocity, &relation.angular_velocity);
 
-	const int64_t ts = chrono_timestamp_ns() + time_s_to_ns(newPose.poseTimeOffset);
+	const int64_t ts = os_monotonic_get_ns() + time_s_to_ns(newPose.poseTimeOffset);
 
 	m_relation_history_push(relation_hist, &relation, ts);
 }
@@ -1420,6 +1538,10 @@ Device::handle_generic_property_read(vr::PropertyRead_t &prop)
 vr::ETrackedPropertyError
 Device::handle_property_write(const vr::PropertyWrite_t &prop)
 {
+	if (prop.writeType != vr::EPropertyWriteType::PropertyWrite_Set) {
+		return handle_generic_property_write(prop);
+	}
+
 	switch (prop.prop) {
 	case vr::Prop_ManufacturerName_String: {
 		this->manufacturer = std::string(static_cast<char *>(prop.pvBuffer), prop.unBufferSize);
@@ -1445,6 +1567,26 @@ Device::handle_property_write(const vr::PropertyWrite_t &prop)
 	return handle_generic_property_write(prop);
 }
 
+void
+HmdDevice::set_hmd_class(const InputClass *hmd_class)
+{
+	if (this->input_class == hmd_class) {
+		return;
+	}
+
+	// Input components hold pointers into inputs_vec, so the inputs can't be rebuilt once any exist.
+	if (!this->handles.empty()) {
+		DEV_WARN("HMD input components already created, keeping current input class");
+		return;
+	}
+
+	inputs_vec.clear();
+	inputs_map.clear();
+
+	this->name = hmd_class->name;
+	set_input_class(hmd_class);
+}
+
 bool
 HmdDevice::init_vive_pro_2(struct xrt_prober *xp)
 {
@@ -1465,7 +1607,7 @@ HmdDevice::init_vive_pro_2(struct xrt_prober *xp)
 
 		if (dev->vendor_id == VP2_VID && dev->product_id == VP2_PID) {
 			DEV_INFO("Found Vive Pro 2 HID device");
-			struct os_hid_device *hid_dev = nullptr;
+			struct h_hid_device *hid_dev = nullptr;
 			ret = xrt_prober_open_hid_interface(xp, dev, 0, &hid_dev);
 			if (ret != 0) {
 				DEV_ERR("Failed to open Vive Pro 2 HID interface");
@@ -1483,6 +1625,13 @@ HmdDevice::init_vive_pro_2(struct xrt_prober *xp)
 	}
 
 	xrt_prober_unlock_list(xp, &devices);
+
+	if (this->vp2.hid == nullptr) {
+		if (ret == 0) {
+			DEV_ERR("Vive Pro 2 HID device (%04x:%04x) not found", VP2_VID, VP2_PID);
+		}
+		return false;
+	}
 
 	int width, height;
 	vp2_resolution_get_extents(vp2_get_resolution(this->vp2.hid), &width, &height);
@@ -1506,36 +1655,65 @@ HmdDevice::init_vive_pro_2(struct xrt_prober *xp)
 	htc_config_get_fov(&config->base, 1, &this->hmd_parts->base.distortion.fov[1]);
 
 	this->supported.brightness_control = true;
+	this->supported.presence = true;
 
 	return ret == 0;
 }
 
+#ifdef XRT_BUILD_DRIVER_PIMAX_P2
+bool
+HmdDevice::init_pimax(pimax_p2_device *pdev)
+{
+	if (pdev == nullptr) {
+		return false;
+	}
+
+	pimax.dev = pdev;
+
+	bool bret = pimax_p2_setup_hmd(pimax.dev, &hmd_parts->base);
+	if (bret) {
+		std::strncpy(this->str, pimax.dev->display_name, sizeof(this->str));
+	}
+	this->supported.brightness_control = true;
+	return bret;
+	DEV_ERR("Pimax P2 device found, but driver is not built (requires HIDAPI)");
+	return false;
+}
+#endif
+
 vr::ETrackedPropertyError
 HmdDevice::handle_property_write(const vr::PropertyWrite_t &prop)
 {
+	if (prop.writeType != vr::EPropertyWriteType::PropertyWrite_Set) {
+		return handle_generic_property_write(prop);
+	}
+
 	switch (prop.prop) {
 	case vr::Prop_ModelNumber_String: {
 		std::string model_number(static_cast<char *>(prop.pvBuffer), prop.unBufferSize);
 
 		this->variant = vive_determine_variant(model_number.c_str());
 
+		auto hmd_class = hmd_classes.find(this->variant);
+		set_hmd_class(hmd_class != hmd_classes.end() ? &hmd_class->second : &generic_hmd_class);
+
 		return Device::handle_property_write(prop);
 	}
 	case vr::Prop_DisplayFrequency_Float: {
 		assert(prop.unBufferSize == sizeof(float));
-		float freq = *static_cast<float *>(prop.pvBuffer);
-		int64_t interval_ns = (1.f / freq) * 1e9f;
+		double freq = *static_cast<float *>(prop.pvBuffer);
+		int64_t interval_ns = time_s_to_ns(1. / freq);
 		set_nominal_frame_interval(interval_ns);
 		break;
 	}
 	case vr::Prop_UserIpdMeters_Float: {
 		if (*static_cast<float *>(prop.pvBuffer) != 0) {
-			ipd = *static_cast<float *>(prop.pvBuffer);
+			lh_ipd = *static_cast<float *>(prop.pvBuffer);
 		}
 		break;
 	}
 	case vr::Prop_SecondsFromVsyncToPhotons_Float: {
-		vsync_to_photon_ns = *static_cast<float *>(prop.pvBuffer) * 1e9f;
+		this->vsync_to_photon_ns.store(time_s_to_ns(*static_cast<float *>(prop.pvBuffer)));
 		break;
 	}
 	case vr::Prop_DeviceProvidesBatteryStatus_Bool: {
@@ -1557,6 +1735,11 @@ HmdDevice::handle_property_write(const vr::PropertyWrite_t &prop)
 		break;
 	}
 	case vr::Prop_ContainsProximitySensor_Bool: {
+		// Ignored on VP2
+		if (this->variant == VIVE_VARIANT_PRO2) {
+			break;
+		}
+
 		this->supported.presence = *static_cast<bool *>(prop.pvBuffer);
 		break;
 	}
@@ -1582,6 +1765,10 @@ HmdDevice::handle_property_write(const vr::PropertyWrite_t &prop)
 vr::ETrackedPropertyError
 ControllerDevice::handle_property_write(const vr::PropertyWrite_t &prop)
 {
+	if (prop.writeType != vr::EPropertyWriteType::PropertyWrite_Set) {
+		return handle_generic_property_write(prop);
+	}
+
 	switch (prop.prop) {
 	case vr::Prop_InputProfilePath_String: {
 		std::string_view profile =
@@ -1744,8 +1931,6 @@ HandSlotDevice::HandSlotDevice(std::shared_ptr<Context> context, xrt_hand h) : x
 	this->input_count = inputs_vec.size();
 	this->outputs = &output;
 	this->output_count = 1;
-	this->binding_profiles = vive_binding_profiles_index;
-	this->binding_profile_count = vive_binding_profiles_index_count;
 	// the creator counts it in Context::hand_slots_alive (with `devices_mut` held)
 }
 

@@ -7,12 +7,15 @@
 //            An own app gets XR_RUNTIME_JSON=<that Monado build's openxr_monado-dev.json> (only in its own
 //            environment, whatever the system's active runtime is) and starts once the session runs (Monado stayed
 //            up, its IPC socket $XDG_RUNTIME_DIR/monado_comp_ipc exists) and the home scene has its session. SteamVR
-//            is never started in this mode. Steam games cannot run here: they need an OpenVR-to-OpenXR layer
-//            (xrizer / OpenComposite), which is not installed, so their Play is off with the reason.
+//            is never started in this mode. Steam games (OpenVR, Proton or native) run here when the Monado build
+//            has its OpenVR client (st-openvr, core/openvr_runtime.h): the session puts it first in
+//            openvrpaths.vrpath, so `steam steam://rungameid/<id>` starts the game on Monado, SteamVR never runs. A
+//            VR game waits for Monado as an own app does. Without st-openvr their Play is off with the reason.
 #pragma once
 
 #include <QString>
 
+#include "apps_steam.h"
 #include "inside_out.h"
 #include "rec_session.h"
 
@@ -75,9 +78,13 @@ public:
     virtual bool startTracking(QString* why) = 0;
     // SteamVR is started by PiBridge's tracking session (the inside-out mode), not through Steam (steam://rungameid).
     virtual bool steamVrThroughTracking() const { return false; }
+    // Monado: the session's Monado build has its OpenVR client (st-openvr), so Steam games can start on it.
+    virtual bool monadoOpenVr() const { return false; }
 };
 
-// Why Steam games cannot be played in this target ("" = they can).
-QString steamBlockedWhy(AppTarget t);
+// Why this Steam game cannot be played in this target ("" = it can). On Monado an OpenXR game starts on the active
+// runtime (the backend's Monado); a game with the SteamVR API needs the Monado build's OpenVR client
+// (`monadoOpenVr` = AppRuntime::monadoOpenVr()); a game whose API is not known is let through.
+QString steamBlockedWhy(AppTarget t, SteamVrApi api = SteamVrApi::Unknown, bool monadoOpenVr = false);
 
 } // namespace pibridge::app

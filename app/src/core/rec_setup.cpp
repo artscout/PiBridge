@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "rec_setup.h"
 
+#include "dev_options.h"
+
+#include <QDateTime>
+
 #include <QDir>
 #include <QFile>
 #include <QJsonDocument>
@@ -240,11 +244,12 @@ RecSetup resolveRecSetup(const Conf& conf, const RecEnv& env) {
     const QString steps = conf.value(reckey::kSteps, QString()).trimmed();
     s.stepsFile = steps.isEmpty() ? QString() : expand(steps, h);
     s.brokerSocket = env.runtimeDir + QStringLiteral("/omarchyvr-cam-broker.sock");
-    for (const QString& w : conf.value(reckey::kEnv, QString()).split(QLatin1Char(' '), Qt::SkipEmptyParts)) {
-        if (w.indexOf(QLatin1Char('=')) > 0) {
-            s.extraEnv << w;
-        }
-    }
+    // the Developer page's switches (core/dev_options.h) first, the hand-written rec_env after them: it overrides
+    s.dev = loadDevOptions(conf, defaultDevDir(env.dataHome));
+    s.extraEnv << devEnv(s.dev, env.stamp.isEmpty()
+                                    ? QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"))
+                                    : env.stamp);
+    s.extraEnv << splitEnvWords(conf.value(reckey::kEnv, QString()));
     s.headsetPresent = pimaxHeadsetPresent(env.usbRoot);
     s.crystalOg = usbDevicePresent(env.usbRoot, QStringLiteral("34a4"), QStringLiteral("0012"));
     s.lighthouseModule = usbDevicePresent(env.usbRoot, QStringLiteral("28de"), QStringLiteral("2300"));
@@ -305,6 +310,8 @@ RecSetup resolveRecSetup(const Conf& conf, const RecEnv& env) {
     s.monadoCrystalOg = s.backend == VrBackend::Monado && s.crystalOg;
     s.monadoLighthouse = s.backend == VrBackend::Monado &&
                          (s.crystalOg ? s.crystalOgLighthouse : s.io.mode == TrackingMode::Lighthouse);
+    s.monadoHeadtrack = s.backend == VrBackend::Monado && !s.crystalOg && !s.monadoLighthouse && s.io.headtrack &&
+                        s.io.slam && !s.headtrack.path.isEmpty();
     s.lhStageFile = vrBackendRuntimeDir(VrBackend::Monado) + QStringLiteral("/lh-stage");
     s.lhStageSaved = vrBackendRoomsDir(VrBackend::Monado, h) + QLatin1Char('/') +
                      roomName(conf) + QStringLiteral("/lh-stage");
@@ -313,6 +320,7 @@ RecSetup resolveRecSetup(const Conf& conf, const RecEnv& env) {
         bool ok = false;
         const double ipd = conf.value(reckey::kIpdMm, QString()).trimmed().toDouble(&ok);
         s.ipdMm = ok && ipd >= 50.0 && ipd <= 80.0 ? ipd : reckey::kIpdDefaultMm;
+        s.eyeHeight = eyeHeightOf(conf);
     }
     s.eyeTracking = conf.eyeTracking();
     s.eyeCalib = env.configDir + QStringLiteral("/eye-calibration.toml");
@@ -538,6 +546,11 @@ RecReadiness recReadiness(const RecSetup& s, const RecSystem& sys, RecUse use) {
                            ? QStringLiteral("The camera device in rec_cam_device= (pibridge.conf) does not exist.")
                            : QStringLiteral("The headset's tracking cameras were not found (no PimaxSensor video "
                                             "device). Set rec_cam_device= in pibridge.conf if it has another name."));
+    }
+    if (use == RecUse::Monado && s.backend == VrBackend::Monado && !s.crystalOg && !s.monadoLighthouse &&
+        s.io.headtrack && s.io.slam && s.headtrack.path.isEmpty()) {
+        r.blocking << QStringLiteral("pibridge-headtrack was not found (rec_pibridge_headtrack=): the Monado backend "
+                                     "tracks the head with it.");
     }
     if (s.connector.isEmpty() && use == RecUse::Monado) {
         r.blocking << QStringLiteral("The headset's display connector was not found (no Pimax screen under "

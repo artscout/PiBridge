@@ -276,6 +276,69 @@ TEST(record_and_recenter_from_the_dashboard) {
     CHECK(f.files.contains("/run/u/pibridge/recenter-request"));
 }
 
+TEST(developer_page_records_the_cameras_and_saves_the_switches) {
+    // the process scan's word: pibridge-cam record FILE, nothing else
+    using namespace std::string_literals;
+    CHECK(camRecordFile("/usr/bin/pibridge-cam\0record\0/g/c.pxcam\0--zlib\0001\0"s) == std::optional<std::string>("/g/c.pxcam"));
+    CHECK(!camRecordFile("pibridge-cam\0stats\0x\0"s));
+    CHECK(!camRecordFile("vim\0record\0x\0"s));
+    Fake f;
+    std::optional<CamRec> running;
+    bool broker = true;
+    long killed = 0;
+    std::string made;
+    Paths p = paths();
+    p.cam = "/bin/pibridge-cam";
+    p.devDir = "/data/pibridge/diagnostics";
+    Sinks k = f.sinks();
+    k.camRecording = [&] { return running; };
+    k.exists = [&](const fs::path& x) { return broker && x == fs::path("/run/u/omarchyvr-cam-broker.sock"); };
+    k.fileSize = [](const fs::path&) { return std::optional<std::uintmax_t>(3ULL << 20); };
+    k.makeDir = [&](const fs::path& x) {
+        made = x.string();
+        return true;
+    };
+    k.terminate = [&](long pid) {
+        killed = pid;
+        return true;
+    };
+    k.stamp = [] { return std::string("20261206-120000"); };
+    f.files["/cfg/pibridge.conf"] = "dev_dir=/g/rec/\n";
+    Settings s(Backend::Monado, p, k);
+    s.refresh();
+    auto items = s.items(Page::Developer);
+    const Item* r = find(items, "camrec");
+    CHECK(r != nullptr && r->enabled && r->label == "Record the cameras" && r->value == "All four cameras into /g/rec");
+    s.act("camrec");
+    CHECK(made == "/g/rec");
+    CHECK(f.argv == std::vector<std::string>({"/bin/pibridge-cam", "record", "/g/rec/cams-20261206-120000.pxcam",
+                                              "--source", "broker:/run/u/omarchyvr-cam-broker.sock", "--seconds",
+                                              "3600", "--zlib", "1"}));
+    // started by anyone (the app): the process is the state, a click stops it
+    running = CamRec{4242, "/g/rec/cams-x.pxcam"};
+    s.refresh();
+    items = s.items(Page::Developer);
+    r = find(items, "camrec");
+    CHECK(r->label == "Stop camera recording" && r->value == "Recording cams-x.pxcam, 3 MB");
+    s.act("camrec");
+    CHECK(killed == 4242);
+    // no broker: off, says why
+    running.reset();
+    broker = false;
+    s.refresh();
+    items = s.items(Page::Developer);
+    r = find(items, "camrec");
+    CHECK(!r->enabled && r->value.find("broker") != std::string::npos);
+    // a switch: saved for the next start, marked changed
+    CHECK(s.act("dev:0:0").find("saved") != std::string::npos);
+    CHECK(f.files["/cfg/pibridge.conf"].find("dev_ctrl_shadow=on") != std::string::npos);
+    s.refresh();
+    items = s.items(Page::Developer);
+    const Item* sh = find(items, "dev:0");
+    CHECK(sh != nullptr && sh->chosen == 0 && sh->pending);
+    CHECK(s.act("dev:9:0").empty() && s.act("dev:0:5").empty());
+}
+
 TEST(room_setup_command_line) {
     Fake f;
     f.files["/cfg/pibridge.conf"] = "tracking_mode=inside-out\nio_room=Living Room\nroom_eye_height_m=1.62\n";

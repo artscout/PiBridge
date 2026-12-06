@@ -72,7 +72,10 @@ std::optional<double> parseHeightM(const QString& text, double lo, double hi) {
         t = t.trimmed();
     }
     bool ok = false;
-    const double v = t.toDouble(&ok);
+    double v = t.toDouble(&ok);
+    if (ok && v > 50.0) {
+        v /= 100.0; // written in centimetres (room_eye_height_m=168, seen in a user's pibridge.conf 2026-12-05)
+    }
     if (!ok || !(v >= lo && v <= hi)) {
         return std::nullopt;
     }

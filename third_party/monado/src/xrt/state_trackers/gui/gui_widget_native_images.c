@@ -1,4 +1,5 @@
 // Copyright 2019-2024, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -15,6 +16,7 @@
 #include "util/u_native_images_debug.h"
 
 #include "gui_ogl.h"
+#include "gui_draw.h"
 #include "gui_imgui.h"
 #include "gui_widget_native_images.h"
 
@@ -72,52 +74,6 @@ recreate_locked(struct gui_widget_native_images *gwni, struct u_native_images_de
 	gwni->flip_y = unid->flip_y;
 }
 
-/*
- *
- * Misc helpers and interface functions.
- *
- */
-
-static void
-window_draw_misc(struct gui_widget_native_images *gwni)
-{
-	igSliderFloat("", &gwni->scale, 20.0, 300.f, "Scale %f%%", ImGuiSliderFlags_None);
-
-	static ImVec2 button_dims = {0, 0};
-
-	igSameLine(0.0f, 4.0f);
-	bool minus = igButton("-", button_dims);
-
-	igSameLine(0.0f, 4.0f);
-	bool plus = igButton("+", button_dims);
-
-	static const double scales[] = {
-	    25.0, 50.0, 100.0, 200.0, 300.0,
-	};
-
-	if (plus) {
-		for (uint32_t i = 0; i < ARRAY_SIZE(scales); i++) {
-			if (gwni->scale >= scales[i]) {
-				continue;
-			}
-			gwni->scale = scales[i];
-			break;
-		}
-	} else if (minus) {
-		// Initial length always greater then 0 so safe.
-		for (uint32_t i = ARRAY_SIZE(scales); i-- > 0;) {
-			if (gwni->scale <= scales[i]) {
-				continue;
-			}
-			gwni->scale = scales[i];
-			break;
-		}
-	}
-
-	igSameLine(0, 30);
-
-	igCheckbox("Rotate 180 degrees", &gwni->rotate_180);
-}
 
 /*
  *
@@ -165,7 +121,7 @@ gui_widget_native_images_render(struct gui_widget_native_images *gwni, struct gu
 
 	igPushID_Ptr(gwni);
 
-	window_draw_misc(gwni);
+	gui_draw_image_controls(&gwni->scale, &gwni->rotate_180);
 
 	uint32_t tex_id = gwni->textures[gwni->active_index];
 

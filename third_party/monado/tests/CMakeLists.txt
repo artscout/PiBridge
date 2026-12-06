@@ -8,8 +8,10 @@ set(tests
     tests_deque
     tests_generic_callbacks
     tests_gpu_wedge
+    tests_glue_blob_sink
     tests_glue_device
     tests_glue_frameserver
+    tests_glue_imu_sink
     tests_glue_traits
     tests_history_buf
     tests_id_ringbuffer
@@ -17,15 +19,20 @@ set(tests
     tests_lowpass_float
     tests_lowpass_integer
     tests_pacing
-    tests_quatexpmap
+    tests_pose
     tests_quat_change_of_basis
     tests_quat_swing_twist
+    tests_quatexpmap
     tests_rational
     tests_relation_chain
+    tests_relation_history
+    tests_sink_bridge
+    tests_space_overseer
+    tests_tracking_origin
+    tests_tracking_origin_id
+    tests_vec3_angle
     tests_vector
     tests_worker
-    tests_pose
-    tests_vec3_angle
     tests_space_recenter
 	)
 if(XRT_HAVE_D3D11)
@@ -44,7 +51,7 @@ if(XRT_HAVE_VULKAN)
 		)
 endif()
 if(XRT_FEATURE_OPENXR)
-	list(APPEND tests tests_input_transform)
+	list(APPEND tests tests_input_transform tests_binding_registry)
 endif()
 if(XRT_HAVE_OPENGL
    AND XRT_HAVE_OPENGL_GLX
@@ -56,6 +63,12 @@ if(XRT_HAVE_OPENGL
 endif()
 if(XRT_BUILD_DRIVER_HANDTRACKING)
 	list(APPEND tests tests_levenbergmarquardt)
+endif()
+if(TARGET ipc_server)
+	list(APPEND tests tests_ipc_thread_shutdown)
+endif()
+if(XRT_MODULE_CONSTELLATION_TRACKING)
+	list(APPEND tests tests_constellation_quaternion_manifold)
 endif()
 
 foreach(testname ${tests})
@@ -70,7 +83,9 @@ endforeach()
 
 target_link_libraries(tests_cxx_wrappers PRIVATE xrt-interfaces)
 target_link_libraries(tests_glue_device PRIVATE xrt-interfaces aux_glue)
+target_link_libraries(tests_glue_blob_sink PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_glue_frameserver PRIVATE xrt-interfaces aux_glue)
+target_link_libraries(tests_glue_imu_sink PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_glue_traits PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_history_buf PRIVATE aux_math)
 target_link_libraries(tests_lowpass_float PRIVATE aux_math)
@@ -78,6 +93,11 @@ target_link_libraries(tests_lowpass_integer PRIVATE aux_math)
 target_link_libraries(tests_quatexpmap PRIVATE xrt-external-tinyceres aux_math)
 target_link_libraries(tests_rational PRIVATE aux_math)
 target_link_libraries(tests_relation_chain PRIVATE aux_math)
+target_link_libraries(tests_relation_history PRIVATE aux_math)
+target_link_libraries(tests_sink_bridge PRIVATE base_sinks)
+target_link_libraries(tests_space_overseer PRIVATE xrt-interfaces base)
+target_link_libraries(tests_tracking_origin PRIVATE xrt-interfaces)
+target_link_libraries(tests_tracking_origin_id PRIVATE xrt-interfaces)
 target_link_libraries(tests_pose PRIVATE aux_math)
 target_link_libraries(tests_quat_change_of_basis PRIVATE aux_math)
 target_link_libraries(tests_quat_swing_twist PRIVATE aux_math)
@@ -93,6 +113,19 @@ if(XRT_BUILD_DRIVER_HANDTRACKING)
 			t_ht_mercury_kine_lm_includes
 			t_ht_mercury
 			t_ht_mercury_kine_lm
+		)
+endif()
+
+if(XRT_MODULE_CONSTELLATION_TRACKING)
+	target_link_libraries(
+		tests_constellation_quaternion_manifold
+		PRIVATE
+			xrt-interfaces
+			xrt-external-bigceres
+			tracking-includes
+			aux_math
+			aux_tracking
+			Eigen3::Eigen
 		)
 endif()
 
@@ -131,6 +164,9 @@ if(XRT_FEATURE_OPENXR)
 	target_link_libraries(
 		tests_input_transform PRIVATE st_oxr xrt-interfaces xrt-external-openxr
 		)
+	target_link_libraries(
+		tests_binding_registry PRIVATE st_oxr xrt-interfaces xrt-external-openxr
+		)
 endif()
 if(_have_opengl_test)
 	target_link_libraries(
@@ -159,4 +195,13 @@ if(XRT_BUILD_DRIVER_PIMAX)
 	target_link_libraries(tests_pimax_poseshm PRIVATE aux_util aux_math aux_os)
 	add_test(NAME tests_pimax_poseshm COMMAND tests_pimax_poseshm)
 	set_target_properties(tests_pimax_poseshm PROPERTIES FOLDER monado_tests)
+endif()
+
+if(TARGET ipc_server)
+	target_sources(
+		tests_ipc_thread_shutdown
+		PRIVATE ../src/xrt/ipc/server/ipc_server_thread_shutdown.c
+		)
+	target_link_libraries(tests_ipc_thread_shutdown PRIVATE ipc_shared aux_os base)
+	set_tests_properties(tests_ipc_thread_shutdown PROPERTIES TIMEOUT 10)
 endif()

@@ -417,6 +417,12 @@ a new map, and with it a new origin, each session; the room map (above) relocali
 and moves the world back onto the room, so the stage (and a boundary saved in it) is the same each time once the room
 is recognised.
 
+On the Monado backend with PiBridge's trackers (since 2026-12-06) the room is two layers, as on SteamVR and as Pimax
+Play keeps it on Windows: the room map's `room_from_slam` is the whole offset (pibridge-headtrack's output is the room
+frame), and the setup's floor / centre / forward / play area are the stage file `$XDG_RUNTIME_DIR/pibridge/monado/stage`,
+which Monado's pose-shm driver applies as STAGE ([pibridge-roommap.md](pibridge-roommap.md) "The Monado backend's
+stage"). A recenter rewrites the stage (`pibridge-roommap stage recenter`), never the offset.
+
 ## Tests and self test
 
 `libpibridge-room/tests` (ctest `pibridge_room_*`): geometry (ZoneTweak's `geom2_test.go` and `store_test.go` cases:

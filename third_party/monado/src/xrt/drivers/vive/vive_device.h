@@ -1,4 +1,5 @@
 // Copyright 2019-2023, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -33,9 +34,9 @@ extern "C" {
 struct vive_device
 {
 	struct xrt_device base;
-	struct os_hid_device *mainboard_dev;
-	struct os_hid_device *sensors_dev;
-	struct os_hid_device *watchman_dev;
+	struct h_hid_device *mainboard_dev;
+	struct h_hid_device *sensors_dev;
+	struct h_hid_device *watchman_dev;
 
 	struct lighthouse_watchman watchman;
 
@@ -65,6 +66,11 @@ struct vive_device
 	struct
 	{
 		struct u_var_button switch_tracker_btn;
+		struct u_var_pose_reset offset;
+		struct u_var_vec3_f32_reset acc_scale;
+		struct u_var_vec3_f32_reset acc_bias;
+		struct u_var_vec3_f32_reset gyro_scale;
+		struct u_var_vec3_f32_reset gyro_bias;
 		char hand_status[128];
 		char slam_status[128];
 	} gui;
@@ -153,9 +159,9 @@ void
 vive_set_trackers_status(struct vive_device *d, struct vive_tracking_status status);
 
 struct vive_device *
-vive_device_create(struct os_hid_device *mainboard_dev,
-                   struct os_hid_device *sensors_dev,
-                   struct os_hid_device *watchman_dev,
+vive_device_create(struct h_hid_device *mainboard_dev,
+                   struct h_hid_device *sensors_dev,
+                   struct h_hid_device *watchman_dev,
                    enum VIVE_VARIANT variant,
                    struct vive_tracking_status tstatus,
                    struct vive_source *vs);

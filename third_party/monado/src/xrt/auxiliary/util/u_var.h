@@ -1,5 +1,5 @@
 // Copyright 2019-2024, Collabora, Ltd.
-// Copyright 2024-2025, NVIDIA CORPORATION.
+// Copyright 2024-2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -238,6 +238,36 @@ struct u_var_curves
 };
 
 /*!
+ * Editable vec3 with a reset value.
+ *
+ * Holds a pointer to the owner's field so existing code reading the field does
+ * not change, plus an embedded reset value restored when the reset button is
+ * pressed.
+ *
+ * @ingroup aux_util
+ */
+struct u_var_vec3_f32_reset
+{
+	struct xrt_vec3 *vec;  //!< The field that is edited.
+	struct xrt_vec3 reset; //!< Value the reset button restores.
+};
+
+/*!
+ * Editable pose with a reset value.
+ *
+ * Holds a pointer to the owner's field so existing code reading the field does
+ * not change, plus an embedded reset value restored when the reset button is
+ * pressed.
+ *
+ * @ingroup aux_util
+ */
+struct u_var_pose_reset
+{
+	struct xrt_pose *pose; //!< The field that is edited.
+	struct xrt_pose reset; //!< Value the reset button restores.
+};
+
+/*!
  * What kind of variable is this tracking.
  *
  * @ingroup aux_util
@@ -262,7 +292,9 @@ enum u_var_kind
 	U_VAR_KIND_TIMING,
 	U_VAR_KIND_VEC3_I32,
 	U_VAR_KIND_VEC3_F32,
+	U_VAR_KIND_VEC3_F32_RESET,
 	U_VAR_KIND_POSE,
+	U_VAR_KIND_POSE_RESET,
 	U_VAR_KIND_SINK_DEBUG,
 	U_VAR_KIND_NATIVE_IMAGES_DEBUG,
 	U_VAR_KIND_LOG_LEVEL,
@@ -428,7 +460,9 @@ u_var_force_on(void);
 	ADD_FUNC(f32_timing, struct u_var_timing, TIMING)                                                              \
 	ADD_FUNC(vec3_i32, struct xrt_vec3_i32, VEC3_I32)                                                              \
 	ADD_FUNC(vec3_f32, struct xrt_vec3, VEC3_F32)                                                                  \
+	ADD_FUNC(vec3_f32_reset, struct u_var_vec3_f32_reset, VEC3_F32_RESET)                                          \
 	ADD_FUNC(pose, struct xrt_pose, POSE)                                                                          \
+	ADD_FUNC(pose_reset, struct u_var_pose_reset, POSE_RESET)                                                      \
 	ADD_FUNC(sink_debug, struct u_sink_debug, SINK_DEBUG)                                                          \
 	ADD_FUNC(native_images_debug, struct u_native_images_debug, NATIVE_IMAGES_DEBUG)                               \
 	ADD_FUNC(log_level, enum u_logging_level, LOG_LEVEL)                                                           \
@@ -469,6 +503,34 @@ u_var_force_on(void);
 U_VAR_ADD_FUNCS()
 
 #undef ADD_FUNC
+
+/*!
+ * Initialise a @ref u_var_vec3_f32_reset targeting @p vec and capturing its
+ * current value as the reset value. Callers may overwrite @ref
+ * u_var_vec3_f32_reset::reset afterwards if a different reset value is desired.
+ *
+ * @ingroup aux_util
+ */
+static inline void
+u_var_vec3_f32_reset_init(struct u_var_vec3_f32_reset *r, struct xrt_vec3 *vec)
+{
+	r->vec = vec;
+	r->reset = *vec;
+}
+
+/*!
+ * Initialise a @ref u_var_pose_reset targeting @p pose and capturing its
+ * current value as the reset value. Callers may overwrite @ref
+ * u_var_pose_reset::reset afterwards if a different reset value is desired.
+ *
+ * @ingroup aux_util
+ */
+static inline void
+u_var_pose_reset_init(struct u_var_pose_reset *r, struct xrt_pose *pose)
+{
+	r->pose = pose;
+	r->reset = *pose;
+}
 
 
 #ifdef __cplusplus

@@ -50,7 +50,9 @@ void Estimator::loss(double t_s) {
 void Estimator::offset_of(const Target& d, double& yaw_deg, Vec3& t) const {
     yaw_deg = wrap_deg(o_yaw_deg_ + d.yaw_deg);
     t = g::add(o_t_, rot_y(o_yaw_deg_, d.t));
-    t[1] = 0.0; // the chaperone carries the floor
+    if (p_.floor_from_chaperone) {
+        t[1] = 0.0; // the chaperone carries the floor
+    }
 }
 
 Decision Estimator::fit(const Fit& f) {

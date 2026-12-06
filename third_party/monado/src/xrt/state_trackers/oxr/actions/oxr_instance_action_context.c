@@ -8,7 +8,8 @@
  */
 
 #include "oxr_instance_action_context.h"
-#include "oxr_interaction_profile_array.h"
+#include "oxr_binding_registry.h"
+#include "oxr_suggested_profile_array.h"
 
 #include "util/u_misc.h"
 
@@ -32,8 +33,10 @@ context_init(struct oxr_logger *log, struct oxr_instance_action_context *context
 static void
 context_fini(struct oxr_instance_action_context *context)
 {
+	oxr_binding_registry_unref(context->binding_registry);
+	context->binding_registry = NULL;
 	oxr_pair_hashset_fini(&context->action_sets);
-	oxr_interaction_profile_array_clear(&context->suggested_profiles);
+	oxr_suggested_profile_array_clear(&context->suggested_profiles);
 }
 
 static void
@@ -45,7 +48,9 @@ context_destroy_cb(struct oxr_refcounted *orc)
 }
 
 XrResult
-oxr_instance_action_context_create(struct oxr_logger *log, struct oxr_instance_action_context **out_context)
+oxr_instance_action_context_create(struct oxr_logger *log,
+                                   struct oxr_binding_registry *registry,
+                                   struct oxr_instance_action_context **out_context)
 {
 	struct oxr_instance_action_context *context = U_TYPED_CALLOC(struct oxr_instance_action_context);
 	if (context == NULL) {
@@ -60,6 +65,9 @@ oxr_instance_action_context_create(struct oxr_logger *log, struct oxr_instance_a
 		free(context);
 		return ret;
 	}
+
+	context->binding_registry = registry;
+	oxr_binding_registry_ref(context->binding_registry);
 
 	*out_context = context;
 	return XR_SUCCESS;

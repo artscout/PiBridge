@@ -6,7 +6,7 @@
   inputs = {
     # Whenever an upstream change is merged, update this and
     # remove the packages from the ...ToUpstream lists below
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     flake-parts.url = "github:hercules-ci/flake-parts";
     # Allow the use of certain git dependencies
     nixpkgs-xr.url = "github:nix-community/nixpkgs-xr";

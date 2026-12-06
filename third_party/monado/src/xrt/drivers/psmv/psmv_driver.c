@@ -12,7 +12,7 @@
 #include "xrt/xrt_tracking.h"
 
 #include "os/os_threading.h"
-#include "os/os_hid.h"
+#include "hid/h_hid.h"
 #include "os/os_time.h"
 
 #include "math/m_api.h"
@@ -455,7 +455,7 @@ struct psmv_device
 {
 	struct xrt_device base;
 
-	struct os_hid_device *hid;
+	struct h_hid_device *hid;
 
 	struct xrt_tracked_psmv *ball;
 
@@ -623,7 +623,7 @@ psmv_send_led_control_locked(
 	msg.blue = blue;
 	msg.rumble = rumble;
 
-	return os_hid_write(psmv->hid, (uint8_t *)&msg, sizeof(msg));
+	return h_hid_write(psmv->hid, (uint8_t *)&msg, sizeof(msg));
 }
 
 static void
@@ -706,7 +706,7 @@ psmv_read_one_packet(struct psmv_device *psmv, uint8_t *buffer, size_t size)
 
 		os_thread_helper_unlock(&psmv->oth);
 
-		int ret = os_hid_read(psmv->hid, buffer, size, 1000);
+		int ret = h_hid_read(psmv->hid, buffer, size, 1000);
 
 		if (ret == 0) {
 			PSMV_DEBUG(psmv, "Timeout");
@@ -740,7 +740,7 @@ psmv_run_thread(void *ptr)
 
 	struct psmv_parsed_input input = {0};
 
-	while (os_hid_read(psmv->hid, data.buffer, sizeof(data), 0) > 0) {
+	while (h_hid_read(psmv->hid, data.buffer, sizeof(data), 0) > 0) {
 		// Empty queue first
 	}
 
@@ -846,7 +846,7 @@ psmv_device_destroy(struct xrt_device *xdev)
 	if (psmv->hid != NULL) {
 		psmv_send_led_control_locked(psmv, 0x00, 0x00, 0x00, 0x00);
 
-		os_hid_destroy(psmv->hid);
+		h_hid_destroy(psmv->hid);
 		psmv->hid = NULL;
 	}
 
@@ -1005,63 +1005,6 @@ psmv_get_battery_status(struct xrt_device *xdev, bool *out_present, bool *out_ch
 
 /*
  *
- * Bindings
- *
- */
-
-static struct xrt_binding_input_pair simple_inputs[] = {
-    {XRT_INPUT_SIMPLE_SELECT_CLICK, XRT_INPUT_PSMV_TRIGGER_VALUE},
-    {XRT_INPUT_SIMPLE_MENU_CLICK, XRT_INPUT_PSMV_MOVE_CLICK},
-    {XRT_INPUT_SIMPLE_GRIP_POSE, XRT_INPUT_PSMV_GRIP_POSE},
-    {XRT_INPUT_SIMPLE_AIM_POSE, XRT_INPUT_PSMV_AIM_POSE},
-};
-
-static struct xrt_binding_output_pair simple_outputs[] = {
-    {XRT_OUTPUT_NAME_SIMPLE_VIBRATION, XRT_OUTPUT_NAME_PSMV_RUMBLE_VIBRATION},
-};
-
-static struct xrt_binding_input_pair touch_inputs[] = {
-    {XRT_INPUT_TOUCH_X_CLICK, XRT_INPUT_PSMV_CROSS_CLICK},
-    {XRT_INPUT_TOUCH_X_TOUCH, XRT_INPUT_PSMV_CROSS_CLICK},
-    {XRT_INPUT_TOUCH_Y_CLICK, XRT_INPUT_PSMV_SQUARE_CLICK},
-    {XRT_INPUT_TOUCH_Y_TOUCH, XRT_INPUT_PSMV_SQUARE_CLICK},
-    {XRT_INPUT_TOUCH_MENU_CLICK, XRT_INPUT_PSMV_PS_CLICK},
-    {XRT_INPUT_TOUCH_A_CLICK, XRT_INPUT_PSMV_CIRCLE_CLICK},
-    {XRT_INPUT_TOUCH_A_TOUCH, XRT_INPUT_PSMV_CIRCLE_CLICK},
-    {XRT_INPUT_TOUCH_B_CLICK, XRT_INPUT_PSMV_TRIANGLE_CLICK},
-    {XRT_INPUT_TOUCH_B_TOUCH, XRT_INPUT_PSMV_TRIANGLE_CLICK},
-    {XRT_INPUT_TOUCH_SYSTEM_CLICK, XRT_INPUT_PSMV_PS_CLICK},
-    {XRT_INPUT_TOUCH_SQUEEZE_VALUE, XRT_INPUT_PSMV_START_CLICK},
-    {XRT_INPUT_TOUCH_TRIGGER_TOUCH, XRT_INPUT_PSMV_TRIGGER_VALUE},
-    {XRT_INPUT_TOUCH_TRIGGER_VALUE, XRT_INPUT_PSMV_TRIGGER_VALUE},
-    {XRT_INPUT_TOUCH_GRIP_POSE, XRT_INPUT_PSMV_GRIP_POSE},
-    {XRT_INPUT_TOUCH_AIM_POSE, XRT_INPUT_PSMV_AIM_POSE},
-};
-
-static struct xrt_binding_output_pair touch_outputs[] = {
-    {XRT_OUTPUT_NAME_TOUCH_HAPTIC, XRT_OUTPUT_NAME_PSMV_RUMBLE_VIBRATION},
-};
-
-static struct xrt_binding_profile binding_profiles[] = {
-    {
-        .name = XRT_DEVICE_TOUCH_CONTROLLER,
-        .inputs = touch_inputs,
-        .input_count = ARRAY_SIZE(touch_inputs),
-        .outputs = touch_outputs,
-        .output_count = ARRAY_SIZE(touch_outputs),
-    },
-    {
-        .name = XRT_DEVICE_SIMPLE_CONTROLLER,
-        .inputs = simple_inputs,
-        .input_count = ARRAY_SIZE(simple_inputs),
-        .outputs = simple_outputs,
-        .output_count = ARRAY_SIZE(simple_outputs),
-    },
-};
-
-
-/*
- *
  * Prober functions.
  *
  */
@@ -1106,7 +1049,7 @@ psmv_found(struct xrt_prober *xp,
 struct xrt_device *
 psmv_device_create(struct xrt_prober *xp, struct xrt_prober_device *xpdev, struct xrt_tracked_psmv *tracker)
 {
-	struct os_hid_device *hid = NULL;
+	struct h_hid_device *hid = NULL;
 	int ret = 0;
 
 	ret = xrt_prober_open_hid_interface(xp, xpdev, 0, &hid);
@@ -1122,8 +1065,6 @@ psmv_device_create(struct xrt_prober *xp, struct xrt_prober_device *xpdev, struc
 	psmv->base.set_output = psmv_device_set_output;
 	psmv->base.get_battery_status = psmv_get_battery_status;
 	psmv->base.name = XRT_DEVICE_PSMV;
-	psmv->base.binding_profiles = binding_profiles;
-	psmv->base.binding_profile_count = ARRAY_SIZE(binding_profiles);
 	psmv->fusion.rot.w = 1.0f;
 	psmv->fusion.fusion = imu_fusion_create();
 	psmv->log_level = debug_get_log_option_psmv_log();
@@ -1399,9 +1340,9 @@ psmv_get_calibration_zcm1(struct psmv_device *psmv)
 
 		part.id = 0x10;
 
-		ret = os_hid_get_feature(psmv->hid, 0x10, src, sizeof(part));
+		ret = h_hid_get_feature(psmv->hid, 0x10, src, sizeof(part));
 		if (ret < 0) {
-			PSMV_ERROR(psmv, "os_hid_get_feature returned %i", ret);
+			PSMV_ERROR(psmv, "h_hid_get_feature returned %i", ret);
 			return ret;
 		}
 
@@ -1616,9 +1557,9 @@ psmv_get_calibration_zcm2(struct psmv_device *psmv)
 
 		part.id = 0x10;
 
-		ret = os_hid_get_feature(psmv->hid, 0x10, src, sizeof(part));
+		ret = h_hid_get_feature(psmv->hid, 0x10, src, sizeof(part));
 		if (ret < 0) {
-			PSMV_ERROR(psmv, "os_hid_get_feature returned %i", ret);
+			PSMV_ERROR(psmv, "h_hid_get_feature returned %i", ret);
 			return ret;
 		}
 

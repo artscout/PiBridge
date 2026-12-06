@@ -428,8 +428,6 @@ if(XRT_BUILD_DRIVER_RIFT)
 		drv_rift STATIC
 		rift/rift_interface.h
 		rift/rift_internal.h
-		rift/rift_bindings.c
-		rift/rift_bindings.h
 		rift/rift_driver.c
 		rift/rift_usb.c
 		rift/rift_usb.h
@@ -736,7 +734,14 @@ if(XRT_BUILD_DRIVER_SIMULAVR)
 endif()
 
 if(XRT_BUILD_DRIVER_STEAMVR_LIGHTHOUSE OR XRT_BUILD_DRIVER_SURVIVE)
-	add_library(drv_vp2 STATIC vp2/vp2_hid.c vp2/vp2_hid.h vp2/vp2_config.cpp vp2/vp2_config.h)
+	add_library(
+		drv_vp2 STATIC
+		vp2/vp2_hid.c
+		vp2/vp2_hid.h
+		vp2/vp2_config.cpp
+		vp2/vp2_config.h
+		vp2/vp2_protocol.h
+		)
 	target_link_libraries(
 		drv_vp2
 		PRIVATE
@@ -777,6 +782,12 @@ if(XRT_BUILD_DRIVER_STEAMVR_LIGHTHOUSE)
 			${CMAKE_DL_LIBS}
 		)
 	list(APPEND ENABLED_HEADSET_DRIVERS steamvr_lh)
+endif()
+
+if(XRT_BUILD_DRIVER_PIMAX_P2)
+	add_subdirectory(pimax_p2)
+	target_link_libraries(drv_steamvr_lh PRIVATE drv_pimax_p2)
+	list(APPEND ENABLED_HEADSET_DRIVERS pimax_p2)
 endif()
 
 if(XRT_BUILD_DRIVER_SOLARXR)

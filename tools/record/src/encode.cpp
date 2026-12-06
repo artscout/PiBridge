@@ -216,7 +216,11 @@ std::vector<std::string> audioInputs(const Settings& s) {
         src.push_back(kMicSrc);
     }
     for (const char* d : src) {
-        a.insert(a.end(), {"-thread_queue_size", "1024", "-f", "pulse", "-i", d});
+        // No -thread_queue_size before the input: since FFmpeg 8 the option belongs to the muxer (output) only and
+        // FFmpeg 9.1 refuses it on an input ("cannot be applied to input url @DEFAULT_MONITOR@": every recording
+        // failed after the 2026-12-06 update); the threaded CLI (7.0+) demuxes each input on its own thread, so the
+        // 1024-packet queue the Rust tool asked for is not needed.
+        a.insert(a.end(), {"-f", "pulse", "-i", d});
     }
     return a;
 }

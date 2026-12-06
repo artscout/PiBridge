@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "rec_session.h"
 
+#include "vr_backend.h"
+
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -202,7 +204,7 @@ RecProcSpec ctrltrackSpec(const RecSetup& s, const QString& logDir) {
 }
 
 bool ctrlShadowWanted(const RecSetup& s) {
-    return pimaxCtrlEngine(s) && headtrackWanted(s) && !s.ctrl.path.isEmpty() &&
+    return pimaxCtrlEngine(s) && (headtrackWanted(s) || s.monadoHeadtrack) && !s.ctrl.path.isEmpty() &&
            (s.extraEnv.contains(QStringLiteral("PIBRIDGE_CTRL_SHADOW=1")) ||
             s.extraEnv.contains(QStringLiteral("PIBRIDGE_CTRL_OURS=1"))); // ours shown, Pimax's head
 }
@@ -240,7 +242,10 @@ RecProcSpec headtrackSpec(const RecSetup& s, const QString& logDir) {
                      QStringLiteral("--camera"), QStringLiteral("broker:") + s.brokerSocket,
                      QStringLiteral("--fps"), QString::number(s.refreshHz), QStringLiteral("--calib"), s.calib.path};
     // the output layer's and the fusers' switches (PIMAX_*: HeadParams::from_env, fuse::Config::from_env), as Monado got
-    QStringList env = monadoEnv(s, QString());
+    // (on the Monado backend with PiBridge's tracking: the generic settings, monado-service gets the pose-shm ones)
+    const IoSessionEnv ioEnv = buildIoEnv(s.io, s, s.refreshHz,
+                                          s.sessionSlamConfig.isEmpty() ? s.slamConfig.path : s.sessionSlamConfig, QString());
+    QStringList env = ioEnv.headtrack.isEmpty() ? ioEnv.monado : ioEnv.headtrack;
     if (pimax) {
         // Pimax's engine: all four cameras, its pose at IMU rate (one per camera frame otherwise)
         args << QStringLiteral("--vit") << s.vitBridge.path << QStringLiteral("--cams") << QStringLiteral("0,1,2,3");
@@ -267,7 +272,8 @@ RecProcSpec headtrackSpec(const RecSetup& s, const QString& logDir) {
             args << QStringLiteral("--slam-config") << cfg;
         }
     }
-    env << QStringLiteral("PIBRIDGE_BACKEND=steamvr"); // pibridge-headtrack is the SteamVR backend's tracker
+    // whose rooms, anchor and pose consumer: the SteamVR backend's (CustomHeadsetOpenVR) or the Monado backend's
+    env << QStringLiteral("PIBRIDGE_BACKEND=") + vrBackendName(s.backend);
     return {QStringLiteral("headtrack"), s.headtrack.path, args, env, logDir + QStringLiteral("/headtrack.log")};
 }
 
@@ -711,13 +717,18 @@ bool RecSession::tick(qint64 nowMs) {
                     !startProc(ctrltrackSpec(setup_, logDir()), nowMs)) {
                     break;
                 }
-                // controller shadow mode: our tracker beside Pimax's LED engine, for pibridge-headtrack's comparison log
-                if (mode_ == Mode::LiveSteamVr && ctrlShadowWanted(setup_) &&
+                // controller shadow mode: our tracker beside Pimax's LED engine, for pibridge-headtrack's comparison
+                // log -- with SteamVR and with the Monado backend's PiBridge tracking alike (until 2026-12-06 only
+                // with SteamVR: a Monado session's shadow fusers waited for a tracker that never started)
+                if ((mode_ == Mode::LiveSteamVr || (mode_ == Mode::Live && setup_.monadoHeadtrack)) &&
+                    ctrlShadowWanted(setup_) &&
                     !startProc(ctrltrackShadowSpec(setup_, logDir()), nowMs)) {
                     break;
                 }
-                // pibridge-headtrack: the head tracking without Monado, before SteamVR
-                if (mode_ == Mode::LiveSteamVr && headtrackWanted(setup_) &&
+                // pibridge-headtrack: the head tracking without Monado's own, before SteamVR or the Monado that shows
+                // its poses (the Monado backend with PiBridge's tracking)
+                if (((mode_ == Mode::LiveSteamVr && headtrackWanted(setup_)) ||
+                     (mode_ == Mode::Live && setup_.monadoHeadtrack)) &&
                     !startProc(headtrackSpec(setup_, logDir()), nowMs)) {
                     break;
                 }
@@ -733,7 +744,9 @@ bool RecSession::tick(qint64 nowMs) {
                 message_ = mode_ == Mode::LiveSteamVr ? (headtrackWanted(setup_)
                                                              ? QStringLiteral("Starting SteamVR with pibridge-headtrack...")
                                                              : QStringLiteral("Starting SteamVR with the Monado driver..."))
-                           : mode_ == Mode::Live      ? QStringLiteral("Starting Monado...")
+                           : mode_ == Mode::Live      ? (setup_.monadoHeadtrack
+                                                             ? QStringLiteral("Starting pibridge-headtrack and Monado...")
+                                                             : QStringLiteral("Starting Monado..."))
                                                       : QStringLiteral("Starting Monado. The headset shows no picture; that is fine.");
             } else if (nowMs - phaseStartMs_ >= kRecSocketWaitMs) {
                 fail(nowMs, QStringLiteral("The camera broker did not open its socket in 10 s (see broker.log). Is "
@@ -763,6 +776,7 @@ bool RecSession::tick(qint64 nowMs) {
                 record_.recordStartMs = nowMs;
                 log(setup_.monadoLighthouse  ? QStringLiteral("Monado is up: the Lighthouse session runs")
                     : setup_.monadoCrystalOg ? QStringLiteral("Monado is up: the Crystal tracks itself")
+                    : setup_.monadoHeadtrack ? QStringLiteral("Monado is up: PiBridge's tracking (pibridge-headtrack) poses it")
                                              : QStringLiteral("Monado is up: the inside-out session runs"));
                 message_ = setup_.monadoLighthouse
                                ? QStringLiteral("Tracking runs (Monado, Lighthouse). Start an app on the Apps page; "
@@ -770,6 +784,9 @@ bool RecSession::tick(qint64 nowMs) {
                            : setup_.monadoCrystalOg
                                ? QStringLiteral("Tracking runs (Monado, the Crystal's own inside-out). Start an app on "
                                                 "the Apps page; Stop ends Monado.")
+                           : setup_.monadoHeadtrack
+                               ? QStringLiteral("Tracking runs (Monado, PiBridge's head and controller tracking). Start an "
+                                                "app on the Apps page; Stop ends Monado, the trackers and the camera broker.")
                                : QStringLiteral("Tracking runs. Start an app on the Apps page; Stop ends Monado, the "
                                                 "controller tracker and the camera broker.");
             }

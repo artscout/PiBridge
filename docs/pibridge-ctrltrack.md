@@ -549,3 +549,23 @@ synthetic IMU (`--fuse`).
     gate) and the turned acquisition's prior; the near gate's garbage fits (rms 10-23 px held for 8 s) are the next
     thing worth a rule.
 
+- **The yaw twin watch (2026-12-06; `twin_watch`, WT_TWIN_COS=0 off):** a controller turned 180 deg about the vertical
+  has the same gyro deltas and the same gravity as the true pose, so neither the acquisition's gyro chain nor the
+  three-frame test refuses it while the hand moves slowly; only its horizontal acceleration is reversed. Each update
+  compares the horizontal velocity changes of the window's positions (over 3 frames each way, the last 50 updates)
+  with those its orientation makes of the accelerometer; a cosine under -0.1 on 10 moving checks in a row drops the
+  hand to Initing with `acq_r` turned 180 deg (the next acquisition must lie on the other side). Session 09:34
+  (`win6-20261206-093416.dump`): the left hand acquired as the twin and tracked so for 86 s; now caught at frame 211
+  (once more at 274), then right: tracked L 78.5 -> 87.3 %, R unchanged, no drops of true tracks. win1: one drop, at
+  frame 23046 (a 42 deg wrong near-camera fit); win2, win3: none.
+- **Acquisition confirmed as Pimax's (2026-12-06; `pimax_test`, WT_PIMAX_TEST=0 = hyp_err's 0.5 m/s threshold):** the
+  three-frame IMU test of ControllerDetect (re-dll acquisition.md): static (accelerometer within 1 m/s^2 of g) -- each
+  frame's gravity within 0.3 rad, vision specific force within 5 m/s^2; moving -- the middle frame's vision velocity
+  within 0.1 rad / 25 % of the IMU-propagated one, specific force within 0.3 rad, raw vision velocity within 0.3 rad.
+  Plus PiBridge's `pt_grav_rad` 0.6: in motion too the accelerometer within 0.6 rad of the hypothesis' up (live 11:36 a
+  right-hand hypothesis 61 deg off passed the moving test and was shown 40 deg wrong for 20 s). Against Pimax: 09:34
+  left (the yaw twin) >30 deg 3.4 -> 0.0 % of fixes, 11:36 unchanged (2.5 deg p50), 11:38 first 3 min tracked
+  92.9/85.7 -> 97.7/90.5 %, no twin-watch drops left on any of the three; 11:38 right's first fix 0.0 -> 3.6 s (no
+  consistent hypothesis before). Also measured: the PiBridge label hypotheses (kind 4) are the only updates seeded
+  20-60 deg off the gyro, but the window's fix after them is unchanged (the IMU factors win), so they are not the cause
+  of wrong orientations; gating them broke the twin's recovery before this test.

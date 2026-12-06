@@ -1,4 +1,5 @@
 // Copyright 2020, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -12,10 +13,10 @@
 #include "util/u_misc.h"
 #include "util/u_logging.h"
 
-#include "math/m_api.h"
 #include "math/m_vec2.h"
 
 #include "gui_common.h"
+#include "gui_draw.h"
 #include "gui_imgui.h"
 
 #include "remote/r_interface.h"
@@ -62,49 +63,6 @@ const ImVec2 zero_dims = {0, 0};
  */
 
 #ifdef XRT_BUILD_DRIVER_REMOTE
-static void
-handle_draggable_vec3_f32(const char *name, struct xrt_vec3 *v, const struct xrt_vec3 *reset)
-{
-	float min = -256.0f;
-	float max = 256.0f;
-	char tmp[256];
-
-	snprintf(tmp, sizeof(tmp), "%s.reset", name);
-
-	if (igArrowButton(tmp, ImGuiDir_Left)) {
-		*v = *reset;
-	}
-
-	igSameLine(0, 3);
-	igDragFloat3(name, (float *)v, 0.005f, min, max, "%+f", 1.0f);
-}
-
-static void
-handle_draggable_quat(const char *name, struct xrt_quat *q, const struct xrt_quat *reset)
-{
-	float min = -1.0f;
-	float max = 1.0f;
-
-	char tmp[256];
-
-	snprintf(tmp, sizeof(tmp), "%s.reset", name);
-
-	if (igArrowButton(tmp, ImGuiDir_Left)) {
-		*q = *reset;
-	}
-
-	igSameLine(0, 3);
-	igDragFloat4(name, (float *)q, 0.005f, min, max, "%+f", 1.0f);
-
-	// Avoid invalid
-	if (q->x == 0.0f && q->y == 0.0f && q->z == 0.0f && q->w == 0.0f) {
-		q->w = 1.0f;
-	}
-
-	// And make sure it's a unit rotation.
-	math_quat_normalize(q);
-}
-
 static bool
 handle_downable_button(const char *name)
 {
@@ -310,18 +268,12 @@ render_cheat_menu(struct gui_remote *gr, struct gui_program *p)
 	}
 }
 
-#define POSE(prefix)                                                                                                   \
-	do {                                                                                                           \
-		handle_draggable_vec3_f32(#prefix ".pose.position", &d->prefix.position, &r->prefix.position);         \
-		handle_draggable_quat(#prefix ".pose.orientation", &d->prefix.orientation, &r->prefix.orientation);    \
-	} while (false)
-
 #define LIN_ANG(prefix)                                                                                                \
 	do {                                                                                                           \
-		handle_draggable_vec3_f32(#prefix ".linear_velocity", &d->prefix.linear_velocity,                      \
-		                          &r->prefix.linear_velocity);                                                 \
-		handle_draggable_vec3_f32(#prefix ".angular_velocity", &d->prefix.angular_velocity,                    \
-		                          &r->prefix.angular_velocity);                                                \
+		gui_draw_vec3_f32_reset(#prefix ".linear_velocity", &d->prefix.linear_velocity,                        \
+		                        &r->prefix.linear_velocity);                                                   \
+		gui_draw_vec3_f32_reset(#prefix ".angular_velocity", &d->prefix.angular_velocity,                      \
+		                        &r->prefix.angular_velocity);                                                  \
 	} while (false)
 
 #define BUTTONS(prefix)                                                                                                \
@@ -347,18 +299,18 @@ on_connected(struct gui_remote *gr, struct gui_program *p)
 	struct r_remote_data *d = &gr->data;
 
 	igPushID_Ptr(&d->head); // Make all IDs unique.
-	POSE(head.center);
+	gui_draw_pose_reset("head.center.pose", &d->head.center, &r->head.center);
 	igPopID(); // Pop unique IDs
 
 	igPushID_Ptr(&d->left); // Make all IDs unique.
-	POSE(left.pose);
+	gui_draw_pose_reset("left.pose.pose", &d->left.pose, &r->left.pose);
 	LIN_ANG(left);
 	BUTTONS(left);
 	HAND(left);
 	igPopID(); // Pop unique IDs
 
 	igPushID_Ptr(&d->right); // Make all IDs unique.
-	POSE(right.pose);
+	gui_draw_pose_reset("right.pose.pose", &d->right.pose, &r->right.pose);
 	LIN_ANG(right);
 	BUTTONS(right);
 	HAND(right);

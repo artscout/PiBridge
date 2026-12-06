@@ -261,6 +261,19 @@ struct xrt_quat
 // clang-format on
 
 /*!
+ * A quaternion with double floats.
+ *
+ * @ingroup xrt_iface math
+ */
+struct xrt_quat_f64
+{
+	double x;
+	double y;
+	double z;
+	double w;
+};
+
+/*!
  * A 1 element vector with single floats.
  *
  * @ingroup xrt_iface math
@@ -333,6 +346,15 @@ struct xrt_vec3_f64
  */
 // clang-format off
 #define XRT_VEC3_ZERO {0.f, 0.f, 0.f}
+// clang-format on
+/*!
+ * All-one value for @ref xrt_vec3
+ *
+ * @ingroup xrt_iface math
+ * @relates xrt_vec3
+ */
+// clang-format off
+#define XRT_VEC3_ONE {1.f, 1.f, 1.f}
 // clang-format on
 /*!
  * Value for @ref xrt_vec3 with 1 in the @p x coordinate.
@@ -746,6 +768,63 @@ struct xrt_relation_chain
 
 /*
  *
+ * Swapchain related enums.
+ *
+ */
+
+/*!
+ * Special flags for creating swapchain images.
+ */
+enum xrt_swapchain_create_flags
+{
+	//! Our compositor just ignores this bit.
+	XRT_SWAPCHAIN_CREATE_PROTECTED_CONTENT = (1u << 0u),
+	//! Signals that the allocator should only allocate one image.
+	XRT_SWAPCHAIN_CREATE_STATIC_IMAGE = (1u << 1u),
+	/*!
+	 * Signals to the compositor to use the equivalent sRGB format of the UNORM swapchain.
+	 *
+	 * The swapchain must have @ref XRT_SWAPCHAIN_USAGE_MUTABLE_FORMAT and must have
+	 * both formats in the format list.
+	 */
+	XRT_SWAPCHAIN_CREATE_SAMPLE_AS_SRGB = (1u << 2u),
+	/*!
+	 * Signals that the allocator should prefer maximum performance when choosing the tiling
+	 * layout of the image.
+	 *
+	 * This flag must be mirrored when importing the image, either explicitly by specifying
+	 * the flag or implicitly by providing the drm format modifier to the receiving API.
+	 */
+	XRT_SWAPCHAIN_CREATE_TILING_MAX_PERFORMANCE = (1u << 3u),
+};
+
+/*!
+ * Usage of the swapchain images.
+ */
+enum xrt_swapchain_usage_bits
+{
+	XRT_SWAPCHAIN_USAGE_COLOR = 0x00000001,
+	XRT_SWAPCHAIN_USAGE_DEPTH_STENCIL = 0x00000002,
+	XRT_SWAPCHAIN_USAGE_UNORDERED_ACCESS = 0x00000004,
+	XRT_SWAPCHAIN_USAGE_TRANSFER_SRC = 0x00000008,
+	XRT_SWAPCHAIN_USAGE_TRANSFER_DST = 0x00000010,
+	XRT_SWAPCHAIN_USAGE_SAMPLED = 0x00000020,
+	XRT_SWAPCHAIN_USAGE_MUTABLE_FORMAT = 0x00000040,
+	XRT_SWAPCHAIN_USAGE_INPUT_ATTACHMENT = 0x00000080,
+};
+
+/*!
+ * The direction of a transition.
+ */
+enum xrt_barrier_direction
+{
+	XRT_BARRIER_TO_APP = 1,
+	XRT_BARRIER_TO_COMP = 2,
+};
+
+
+/*
+ *
  * Input related enums and structs.
  *
  */
@@ -762,6 +841,7 @@ enum xrt_device_name
 
 	// Vive stuff.
 	XRT_DEVICE_VIVE_PRO,
+	XRT_DEVICE_VIVE_PRO2,
 	XRT_DEVICE_VIVE_WAND,
 	XRT_DEVICE_VIVE_TRACKER, // Generic, only used for bindings.
 	XRT_DEVICE_VIVE_TRACKER_GEN1,
@@ -950,6 +1030,8 @@ enum xrt_input_type
 enum xrt_input_name
 {
 	// clang-format off
+	//! Not a real input. Sentinel for "no input", distinct from any XRT_INPUT_NAME value.
+	XRT_INPUT_NAME_INVALID                                      = 0,
 	//! Standard pose used for rendering
 	XRT_INPUT_GENERIC_HEAD_POSE                                 = XRT_INPUT_NAME(0x0000, POSE),
 	XRT_INPUT_GENERIC_HEAD_DETECT                               = XRT_INPUT_NAME(0x0001, BOOLEAN),
@@ -1051,10 +1133,10 @@ enum xrt_input_name
 	XRT_INPUT_VIVE_GRIP_POSE                                    = XRT_INPUT_NAME(0x0078, POSE),
 	XRT_INPUT_VIVE_AIM_POSE                                     = XRT_INPUT_NAME(0x0079, POSE),
 
-	XRT_INPUT_VIVEPRO_SYSTEM_CLICK                              = XRT_INPUT_NAME(0x0080, BOOLEAN),
-	XRT_INPUT_VIVEPRO_VOLUP_CLICK                               = XRT_INPUT_NAME(0x0081, BOOLEAN),
-	XRT_INPUT_VIVEPRO_VOLDN_CLICK                               = XRT_INPUT_NAME(0x0082, BOOLEAN),
-	XRT_INPUT_VIVEPRO_MUTE_MIC_CLICK                            = XRT_INPUT_NAME(0x0083, BOOLEAN),
+	XRT_INPUT_VIVE_PRO_SYSTEM_CLICK                             = XRT_INPUT_NAME(0x0080, BOOLEAN),
+	XRT_INPUT_VIVE_PRO_VOLUP_CLICK                              = XRT_INPUT_NAME(0x0081, BOOLEAN),
+	XRT_INPUT_VIVE_PRO_VOLDN_CLICK                              = XRT_INPUT_NAME(0x0082, BOOLEAN),
+	XRT_INPUT_VIVE_PRO_MUTE_MIC_CLICK                           = XRT_INPUT_NAME(0x0083, BOOLEAN),
 
 	XRT_INPUT_WMR_MENU_CLICK                                    = XRT_INPUT_NAME(0x0090, BOOLEAN),
 	XRT_INPUT_WMR_SQUEEZE_CLICK                                 = XRT_INPUT_NAME(0x0091, BOOLEAN),
@@ -1632,6 +1714,9 @@ enum xrt_output_type
 enum xrt_output_name
 {
 	// clang-format off
+	//! Not a real output. Sentinel for "no output", distinct from any XRT_OUTPUT_NAME value.
+	XRT_OUTPUT_NAME_INVALID                                     = 0,
+	// Named outputs. Each value is XRT_OUTPUT_NAME(id, type), so none of these are 0.
 	XRT_OUTPUT_NAME_SIMPLE_VIBRATION                            = XRT_OUTPUT_NAME(0x0010, VIBRATION),
 	XRT_OUTPUT_NAME_PSMV_RUMBLE_VIBRATION                       = XRT_OUTPUT_NAME(0x0020, VIBRATION),
 	XRT_OUTPUT_NAME_INDEX_HAPTIC                                = XRT_OUTPUT_NAME(0x0030, VIBRATION),

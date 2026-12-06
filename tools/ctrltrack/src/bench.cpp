@@ -745,7 +745,8 @@ int run_dump(const std::string& path, const tr::Rig& rig, const tr::TrackCfg& cf
         std::fprintf(stderr, "wintrack: labels tracked %llu hyp %llu picked %llu | relocks from 4 LEDs %llu refused %llu\n",
                      (unsigned long long)c.label_tracks, (unsigned long long)c.hyp_label, (unsigned long long)c.pick_label,
                      (unsigned long long)c.relocks_four, (unsigned long long)c.relock_four_refused);
-        std::fprintf(stderr, "wintrack: prior overrides %llu\n", (unsigned long long)c.prior_overrides);
+        std::fprintf(stderr, "wintrack: prior overrides %llu, yaw twins dropped %llu\n", (unsigned long long)c.prior_overrides,
+                     (unsigned long long)c.twin_drops);
     }
     if (const auto p = std::getenv("BENCH_DUMP_FIXES")) {
         std::FILE* f = std::fopen(p, "w");

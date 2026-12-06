@@ -20,6 +20,7 @@
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_results.h"
 #include "xrt/xrt_compiler.h"
+#include "xrt/xrt_tracking.h"
 
 #include "math/m_relation_history.h"
 #include "math/m_clock_tracking.h"
@@ -112,7 +113,7 @@ rift_sensor_thread_tick(struct rift_hmd *hmd)
 		}
 	}
 
-	result = os_hid_read(hmd->hmd_dev, buf, sizeof(buf), IMU_SAMPLE_RATE);
+	result = h_hid_read(hmd->hmd_dev, buf, sizeof(buf), IMU_SAMPLE_RATE);
 	timepoint_ns recv_time_ns = os_monotonic_get_ns() - RIFT_USB_LATENCY_BIAS;
 
 	if (result < 0) {
@@ -169,38 +170,33 @@ rift_sensor_thread_tick(struct rift_hmd *hmd)
 			break;
 		}
 
-		// wrap-around intentional and A-OK, given these are unsigned
-		uint32_t remote_sample_delta_us = report.sample_timestamp - hmd->last_remote_sample_time_us;
-		hmd->last_remote_sample_time_us = report.sample_timestamp;
-		hmd->last_remote_sample_time_ns += (timepoint_ns)remote_sample_delta_us * OS_NS_PER_USEC;
+		m_clock_bit_extender_update(&hmd->clock_extender, report.sample_timestamp, U_TIME_1US_IN_NS);
 
-		m_clock_windowed_skew_tracker_push(   //
-		    hmd->clock_tracker,               //
-		    recv_time_ns,                     //
-		    hmd->last_remote_sample_time_ns); //
+		m_clock_windowed_skew_tracker_push( //
+		    hmd->clock_tracker,             //
+		    recv_time_ns,                   //
+		    hmd->clock_extender.clock);     //
 
 		int64_t local_timestamp_ns;
 		// if we haven't synchronized our clocks, just do nothing
-		if (!m_clock_windowed_skew_tracker_to_local(hmd->clock_tracker, hmd->last_remote_sample_time_ns,
+		if (!m_clock_windowed_skew_tracker_to_local(hmd->clock_tracker, hmd->clock_extender.clock,
 		                                            &local_timestamp_ns)) {
 			break;
 		}
 
-		timepoint_ns last_remote_exposure_time_ns = hmd->last_remote_exposure_time_ns;
+		timepoint_ns remote_exposure_time_ns =
+		    m_clock_bit_extender_peek(&hmd->clock_extender, report.tracking_timestamp, U_TIME_1US_IN_NS);
 
 		// Update the exposure time
-		uint32_t remote_exposure_delta_us = report.tracking_timestamp - hmd->last_remote_exposure_time_us;
-		hmd->last_remote_exposure_time_us = report.tracking_timestamp;
-		hmd->last_remote_exposure_time_ns += (timepoint_ns)remote_exposure_delta_us * OS_NS_PER_USEC;
-
 		uint16_t tracking_count_delta = report.tracking_count - hmd->last_tracking_count;
 		hmd->last_tracking_count = report.tracking_count;
 		hmd->exposure_counter += tracking_count_delta;
 
-		if (remote_exposure_delta_us > 0) {
+		if (tracking_count_delta != 0) {
 			os_thread_helper_lock(&hmd->sensor_thread);
+			timepoint_ns local_exposure_time_ns;
 			bool have_local_exposure_time = m_clock_windowed_skew_tracker_to_local(
-			    hmd->clock_tracker, hmd->last_remote_exposure_time_ns, &hmd->last_local_exposure_time_ns);
+			    hmd->clock_tracker, remote_exposure_time_ns, &local_exposure_time_ns);
 
 			// Record the exposure so that frames which arrive after the next exposure has already been
 			// reported can still find the exposure they were taken during. Skipped until the clocks are
@@ -209,7 +205,7 @@ rift_sensor_thread_tick(struct rift_hmd *hmd)
 				hmd->exposure_history[hmd->exposure_history_pushed % RIFT_EXPOSURE_HISTORY_SIZE] =
 				    (struct rift_exposure_event){
 				        .sequence_id = hmd->exposure_counter,
-				        .timestamp_ns = hmd->last_local_exposure_time_ns,
+				        .timestamp_ns = local_exposure_time_ns,
 				        .recv_timestamp_ns = recv_time_ns,
 				    };
 				hmd->exposure_history_pushed++;
@@ -222,11 +218,10 @@ rift_sensor_thread_tick(struct rift_hmd *hmd)
 				    .camera_exposure_start =
 				        {
 				            .sequence_id = hmd->exposure_counter,
-				            .timestamp_ns = hmd->last_local_exposure_time_ns,
-				            .frame_period_ns = (time_duration_ns)(hmd->last_remote_exposure_time_ns -
-				                                                  last_remote_exposure_time_ns),
+				            .timestamp_ns = local_exposure_time_ns,
+				            .frame_period_ns = hmd->tracking.frame_interval * U_TIME_1US_IN_NS,
 				            .exposure_time_ns =
-				                (time_duration_ns)(hmd->tracking.exposure_length * OS_NS_PER_USEC),
+				                (time_duration_ns)(hmd->tracking.exposure_length * U_TIME_1US_IN_NS),
 				        },
 				};
 
@@ -273,21 +268,6 @@ rift_sensor_thread_tick(struct rift_hmd *hmd)
 			{
 				// update the IMU for that sample
 				m_imu_3dof_update(&hmd->fusion, sample_local_timestamp_ns, &accel, &gyro);
-
-				// Ensure these are monotonic. Sometimes due to the super fast IMU and clock jitter
-				// we might estimate samples out of order a bit.
-				if (sample_local_timestamp_ns > hmd->last_ff_timestamp_ns) {
-					m_ff_vec3_f32_push(hmd->gyro_ff, &gyro, sample_local_timestamp_ns);
-					m_ff_vec3_f32_push(hmd->accel_ff, &accel, sample_local_timestamp_ns);
-
-					if (!hmd->fusion.grav.is_accel) {
-						double grav_length = m_vec3_len(accel);
-						m_ff_f64_push(hmd->gravity_correction, &grav_length,
-						              sample_local_timestamp_ns);
-					}
-
-					hmd->last_ff_timestamp_ns = sample_local_timestamp_ns;
-				}
 			}
 			os_thread_helper_unlock(&hmd->sensor_thread);
 
@@ -455,7 +435,8 @@ rift_read_led_model(struct rift_hmd *hmd)
 	}
 
 	hmd->led_model.match_parameters = (struct t_constellation_tracker_led_model_match_parameters){
-	    .min_leds_for_correspondence_search_without_prior = 5,
+	    // Require a real good one if we don't have a prior, avoid ambiguities
+	    .min_leds_for_correspondence_search_without_prior = 9,
 	    .min_leds_for_correspondence_search_with_prior = 5,
 	};
 
@@ -584,33 +565,13 @@ get_raw_pose(struct rift_hmd *hmd, timepoint_ns when_ns, struct xrt_relation_cha
 {
 	struct xrt_space_relation relation = XRT_SPACE_RELATION_ZERO;
 	if (hmd->use_constellation_poses) {
-		struct xrt_space_relation constellation_relation = XRT_SPACE_RELATION_ZERO;
-		timepoint_ns constellation_when_ns;
-		if (m_relation_history_get_latest(hmd->raw_constellation_relation_hist, &constellation_when_ns,
-		                                  &constellation_relation)) {
-			os_thread_helper_lock(&hmd->sensor_thread);
-
-			// @todo Some kind of accelerometer integration
-			// double gravity_correction_len;
-			// struct xrt_vec3 gravity_correction = {0, -MATH_GRAVITY_M_S2, 0};
-			// if (m_ff_f64_filter(hmd->gravity_correction, 0, when_ns, &gravity_correction_len) > 0) {
-			// 	gravity_correction.y = -gravity_correction_len;
-			// }
-
-			if (!t_apply_dead_reckoning(hmd->gyro_ff,            //
-			                            NULL,                    // hmd->accel_ff,           //
-			                            NULL,                    // &gravity_correction,     //
-			                            when_ns,                 //
-			                            &constellation_relation, //
-			                            constellation_when_ns,   //
-			                            &relation)) {
-				relation = constellation_relation;
-			}
-
-			os_thread_helper_unlock(&hmd->sensor_thread);
+		if (t_constellation_tracker_get_tracked_pose(hmd->constellation_tracker, hmd->constellation_device_id,
+		                                             when_ns, &relation) < 0) {
+			relation = XRT_C11_COMPOUND(struct xrt_space_relation) XRT_SPACE_RELATION_ZERO;
 		}
 	}
 
+	// Fallback to 3dof
 	if (relation.relation_flags == 0) {
 		m_relation_history_get(hmd->relation_hist, when_ns, &relation);
 	}
@@ -776,8 +737,13 @@ rift_fill_in_distortion_inputs(struct rift_hmd *hmd)
 	    .eye_relief_m = distortion->eye_relief,
 	    .k = data->k,
 	    .k_count = CATMULL_COEFFICIENTS,
-	    .chromatic_abberation = {data->chromatic_abberation[0], data->chromatic_abberation[1],
-	                             data->chromatic_abberation[2], data->chromatic_abberation[3]},
+	    .chromatic_abberation =
+	        {
+	            data->chromatic_abberation[0],
+	            data->chromatic_abberation[1],
+	            data->chromatic_abberation[2],
+	            data->chromatic_abberation[3],
+	        },
 	    .max_r = data->max_r,
 	    .meters_per_tan_angle = data->meters_per_tan_angle_at_center,
 	};
@@ -898,40 +864,106 @@ rift_hmd_compute_distortion(struct xrt_device *xdev, uint32_t view, float u, flo
 	return XRT_SUCCESS;
 }
 
+/*!
+ * How the panel exposes the image, from the display report.
+ *
+ * The DK2 firmware derives the read only mode from @ref RIFT_DISPLAY_USE_ROLLING, including the direction, and
+ * forces @ref RIFT_DISPLAY_REVERSE_ROLLING on, so the mode is used as is. The CV1 instead keeps reporting global
+ * after being switched to rolling, so then the flags are all there is to go on.
+ *
+ * Note the DK2's "global" mode is really a rolling band at full persistence.
+ */
 static void
-rift_hmd_constellation_tracking_source_get_tracked_pose(struct t_constellation_tracker_tracking_source *tracking_source,
-                                                        timepoint_ns when_ns,
-                                                        struct xrt_space_relation *out_relation)
+rift_display_get_scanout(const struct rift_display_report *display,
+                         enum xrt_panel_refresh_type *out_refresh_type,
+                         enum xrt_scanout_direction *out_scanout_direction)
 {
-	struct rift_hmd *hmd = container_of(tracking_source, struct rift_hmd, constellation_tracking_source);
+	//! @note The headset's spud file may state this is non-global shutter on some units, but we don't read those
+	//        and they're only accessible from meta's servers. Use headset's logic.
 
-	struct xrt_relation_chain xrc = {0};
-	get_raw_pose(hmd, when_ns, &xrc);
-	m_relation_chain_resolve(&xrc, out_relation);
+	switch ((enum rift_display_mode)(display->flags & RIFT_DISPLAY_MODE_MASK)) {
+	case RIFT_DISPLAY_MODE_GLOBAL:
+		if ((display->flags & RIFT_DISPLAY_USE_ROLLING) == 0) {
+			// The screen isn't rotated, so the active area is still sent top to bottom.
+			*out_refresh_type = XRT_PANEL_REFRESH_TYPE_GLOBAL;
+			*out_scanout_direction = XRT_SCANOUT_DIRECTION_TOP_TO_BOTTOM;
+			return;
+		}
+		*out_refresh_type = XRT_PANEL_REFRESH_TYPE_ROLLING;
+		*out_scanout_direction = (display->flags & RIFT_DISPLAY_REVERSE_ROLLING) != 0
+		                             ? XRT_SCANOUT_DIRECTION_BOTTOM_TO_TOP
+		                             : XRT_SCANOUT_DIRECTION_TOP_TO_BOTTOM;
+		return;
+	case RIFT_DISPLAY_MODE_ROLLING_TOP_BOTTOM:
+		*out_refresh_type = XRT_PANEL_REFRESH_TYPE_ROLLING;
+		*out_scanout_direction = XRT_SCANOUT_DIRECTION_TOP_TO_BOTTOM;
+		return;
+	case RIFT_DISPLAY_MODE_ROLLING_LEFT_RIGHT:
+		*out_refresh_type = XRT_PANEL_REFRESH_TYPE_ROLLING;
+		*out_scanout_direction = XRT_SCANOUT_DIRECTION_LEFT_TO_RIGHT;
+		return;
+	case RIFT_DISPLAY_MODE_ROLLING_RIGHT_LEFT:
+		*out_refresh_type = XRT_PANEL_REFRESH_TYPE_ROLLING;
+		*out_scanout_direction = XRT_SCANOUT_DIRECTION_RIGHT_TO_LEFT;
+		return;
+	}
+
+	// Unknown mode, warned about at startup, assume global so no scanout compensation is applied.
+	*out_refresh_type = XRT_PANEL_REFRESH_TYPE_GLOBAL;
+	*out_scanout_direction = XRT_SCANOUT_DIRECTION_NONE;
+}
+
+static xrt_result_t
+rift_hmd_get_compositor_info(struct xrt_device *xdev,
+                             const struct xrt_device_compositor_mode *mode,
+                             struct xrt_device_compositor_info *out_info)
+{
+	struct rift_hmd *hmd = rift_hmd(xdev);
+
+	time_duration_ns frame_ns = mode->frame_interval_ns;
+
+	// Rows per frame including blanking, and how long the panel is lit each frame.
+	time_duration_ns total_rows = RIFT_CV1_FALLBACK_TOTAL_ROWS;
+	time_duration_ns persistence_ns = RIFT_CV1_FALLBACK_PERSISTENCE_NS;
+	if (hmd->display.total_rows != 0) {
+		total_rows = hmd->display.total_rows;
+		persistence_ns = frame_ns * hmd->display.persistence / total_rows;
+	}
+
+	time_duration_ns active_ns = frame_ns * hmd->display_info.resolution_y / total_rows;
+
+	enum xrt_panel_refresh_type refresh_type;
+	enum xrt_scanout_direction scanout_direction;
+	rift_display_get_scanout(&hmd->display, &refresh_type, &scanout_direction);
+
+	/*
+	 * Measured from the first active row (VK_EXT_display_control's "first pixel out"), report the middle of the
+	 * first row's lit period. A rolling panel lights each row as it is written. A global panel writes rows dark
+	 * while the active area is scanned out, then lights all of them at once when it ends, staying lit for the
+	 * persistence, which covers the vertical blank.
+	 */
+	time_duration_ns first_pixel_out_to_photons_ns = persistence_ns / 2;
+	if (refresh_type == XRT_PANEL_REFRESH_TYPE_GLOBAL) {
+		first_pixel_out_to_photons_ns += active_ns;
+	}
+
+	*out_info = (struct xrt_device_compositor_info){
+	    .panel_refresh_type = refresh_type,
+	    .scanout_direction = scanout_direction,
+	    .scanout_time_ns = active_ns,
+	    .has_first_pixel_out_to_photons = true,
+	    .first_pixel_out_to_photons_ns = first_pixel_out_to_photons_ns,
+	};
+
+	return XRT_SUCCESS;
 }
 
 static void
 rift_hmd_constellation_device_push_constellation_tracker_sample(struct t_constellation_tracker_device *connection,
                                                                 struct t_constellation_tracker_sample *sample)
 {
-	struct rift_hmd *hmd = container_of(connection, struct rift_hmd, constellation_device);
-
-	struct xrt_space_relation relation = XRT_SPACE_RELATION_ZERO;
-	relation.pose = sample->pose;
-	relation.relation_flags = XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
-	                          XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT |
-	                          XRT_SPACE_RELATION_POSITION_VALID_BIT;
-
-	struct xrt_space_relation relation_3dof = XRT_SPACE_RELATION_ZERO;
-	m_relation_history_get(hmd->relation_hist, sample->timestamp_ns, &relation_3dof);
-
-	if (relation_3dof.relation_flags & XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT) {
-		relation.angular_velocity = relation_3dof.angular_velocity;
-		relation.relation_flags |= XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT;
-	}
-
-	m_relation_history_push_with_motion_estimation(hmd->raw_constellation_relation_hist, &relation,
-	                                               sample->timestamp_ns);
+	(void)connection;
+	(void)sample;
 }
 
 static void
@@ -969,23 +1001,18 @@ rift_frame_node_destroy(struct xrt_frame_node *node)
 	}
 
 	m_relation_history_destroy(&hmd->relation_hist);
-	m_relation_history_destroy(&hmd->raw_constellation_relation_hist);
-
-	m_ff_vec3_f32_free(&hmd->gyro_ff);
-	m_ff_vec3_f32_free(&hmd->accel_ff);
-	m_ff_f64_free(&hmd->gravity_correction);
 
 	// Only free if we are definitely the ones that allocated it
 	if (hmd->lens_distortions && debug_get_bool_option_rift_use_firmware_distortion())
 		free((void *)hmd->lens_distortions);
 
-	os_hid_destroy(hmd->hmd_dev);
+	h_hid_destroy(hmd->hmd_dev);
 	if (hmd->radio_dev != NULL) {
 		if (hmd->radio_state.thread.initialized) {
 			os_thread_helper_destroy(&hmd->radio_state.thread);
 		}
 
-		os_hid_destroy(hmd->radio_dev);
+		h_hid_destroy(hmd->radio_dev);
 	}
 
 	if (hmd->device_count >= 0) {
@@ -1027,8 +1054,8 @@ variant_name(enum rift_variant variant)
  */
 
 int
-rift_devices_create(struct os_hid_device *hmd_dev,
-                    struct os_hid_device *radio_dev,
+rift_devices_create(struct h_hid_device *hmd_dev,
+                    struct h_hid_device *radio_dev,
                     enum rift_variant variant,
                     const char *serial_number,
                     struct xrt_frame_context *xfctx,
@@ -1056,11 +1083,6 @@ rift_devices_create(struct os_hid_device *hmd_dev,
 	hmd->hmd_dev = hmd_dev;
 	hmd->radio_dev = radio_dev;
 
-	// 4 seconds of IMU samples at 1000hz, should be more than enough
-	m_ff_vec3_f32_alloc(&hmd->gyro_ff, 4096);
-	m_ff_vec3_f32_alloc(&hmd->accel_ff, 4096);
-	m_ff_f64_alloc(&hmd->gravity_correction, 4096);
-
 	xrt_result_t xret = b_timing_source_create(xfctx, &hmd->timing_event_sink, &hmd->timing_event_source);
 	U_LOG_CHK_ONLY_PRINT(hmd->log_level, xret, "b_timing_source_create");
 
@@ -1072,9 +1094,11 @@ rift_devices_create(struct os_hid_device *hmd_dev,
 
 	if (variant == RIFT_VARIANT_CV1) {
 		// On CV1, we need to send a command to enable headset features
-		rift_enable_components(hmd, &(struct rift_enable_components_report){.flags = RIFT_COMPONENT_DISPLAY |
-		                                                                             RIFT_COMPONENT_AUDIO |
-		                                                                             RIFT_COMPONENT_LEDS});
+		rift_enable_components( //
+		    hmd,                //
+		    &(struct rift_enable_components_report){
+		        .flags = RIFT_COMPONENT_DISPLAY | RIFT_COMPONENT_AUDIO | RIFT_COMPONENT_LEDS,
+		    });
 
 		// Read the radio address, this also enables the radio
 		result = rift_get_radio_address(hmd, hmd->radio_address);
@@ -1094,6 +1118,22 @@ rift_devices_create(struct os_hid_device *hmd_dev,
 	}
 	HMD_DEBUG(hmd, "Got display info from hmd, res: %dx%d", hmd->display_info.resolution_x,
 	          hmd->display_info.resolution_y);
+
+	result = rift_get_display_report(hmd, &hmd->display);
+	if (result < 0 || hmd->display.total_rows < hmd->display_info.resolution_y ||
+	    hmd->display.persistence > hmd->display.total_rows) {
+		HMD_WARN(hmd, "Failed to get a valid display report (reason %d), using the default panel timing",
+		         result);
+		U_ZERO(&hmd->display);
+	} else {
+		HMD_DEBUG(hmd, "Got display report from hmd, persistence: %u/%u rows, flags: %X",
+		          hmd->display.persistence, hmd->display.total_rows, hmd->display.flags);
+
+		uint32_t display_mode = hmd->display.flags & RIFT_DISPLAY_MODE_MASK;
+		if (display_mode > RIFT_DISPLAY_MODE_ROLLING_RIGHT_LEFT) {
+			HMD_WARN(hmd, "Unknown display mode %u, assuming a global panel", display_mode);
+		}
+	}
 
 	result = rift_get_config(hmd, &hmd->config);
 	if (result < 0) {
@@ -1245,7 +1285,6 @@ rift_devices_create(struct os_hid_device *hmd_dev,
 		HMD_INFO(hmd, "Disabled back strap LEDs via custom pattern.");
 	}
 
-	hmd->constellation_tracking_source.get_tracked_pose = rift_hmd_constellation_tracking_source_get_tracked_pose;
 	hmd->constellation_device.push_constellation_tracker_sample =
 	    rift_hmd_constellation_device_push_constellation_tracker_sample;
 
@@ -1276,7 +1315,6 @@ rift_devices_create(struct os_hid_device *hmd_dev,
 	u_truncate_snprintf(hmd->base.serial, XRT_DEVICE_NAME_LEN, "%s", serial_number);
 
 	m_relation_history_create(&hmd->relation_hist);
-	m_relation_history_create(&hmd->raw_constellation_relation_hist);
 
 	// Setup input.
 	hmd->base.name = XRT_DEVICE_GENERIC_HMD;
@@ -1286,8 +1324,15 @@ rift_devices_create(struct os_hid_device *hmd_dev,
 		hmd->base.inputs[1].name = XRT_INPUT_GENERIC_HEAD_DETECT;
 	}
 	hmd->base.supported.orientation_tracking = true;
-	hmd->base.supported.position_tracking = false; // set to true once we are trying to get the sensor 6dof to work
+	// @todo Disable this when the user doesn't have sensors connected.
+	hmd->base.supported.position_tracking = true;
 	hmd->base.supported.presence = variant == RIFT_VARIANT_CV1;
+
+	// DK2 won't work in this code because it's a sideways phone panel. Just use no info for DK2 for now.
+	if (variant == RIFT_VARIANT_CV1) {
+		hmd->base.get_compositor_info = rift_hmd_get_compositor_info;
+		hmd->base.supported.compositor_info = true;
+	}
 
 	// Set up display details
 	switch (hmd->variant) {
@@ -1423,9 +1468,7 @@ rift_devices_create(struct os_hid_device *hmd_dev,
 	u_var_add_log_level(hmd, &hmd->log_level, "log_level");
 	u_var_add_ro_i32(hmd, (int32_t *)&hmd->variant, "variant");
 	u_var_add_f32(hmd, &hmd->default_icd, "default_icd");
-	u_var_add_ro_i64_ns(hmd, &hmd->last_remote_sample_time_ns, "last_remote_sample_time_ns");
 	u_var_add_ro_i64_ns(hmd, &hmd->last_sample_local_timestamp_ns, "last_sample_local_timestamp_ns");
-	u_var_add_ro_i64_ns(hmd, &hmd->last_remote_exposure_time_ns, "last_remote_exposure_time_ns");
 	u_var_add_f32(hmd, &hmd->icd_override_m, "icd_override_m");
 	u_var_add_bool(hmd, &hmd->presence, "presence");
 
@@ -1494,11 +1537,10 @@ rift_hmd_frame_timestamp_callback(void *user_data,             //
 	 * has half an interval of margin each way, and one interval is added back to the timestamp it hands out. The
 	 * exposure that lands on is the one the search cannot reliably see, extrapolated across a single interval of a
 	 * clock that the HMD holds to well under a microsecond of that per frame.
-	 *
-	 * Frames with nothing in the window are left alone rather than guessed at.
 	 */
-	const time_duration_ns interval_ns = (time_duration_ns)hmd->tracking.frame_interval * OS_NS_PER_USEC;
+	const time_duration_ns interval_ns = (time_duration_ns)hmd->tracking.frame_interval * U_TIME_1US_IN_NS;
 	const time_duration_ns window_ns = interval_ns / 2;
+	const time_duration_ns mid_exposure_offset_ns = (hmd->tracking.exposure_length * U_TIME_1US_IN_NS) / 2;
 
 	struct rift_exposure_event match = {0};
 	bool have_match = false;
@@ -1523,13 +1565,12 @@ rift_hmd_frame_timestamp_callback(void *user_data,             //
 
 	if (!have_match) {
 		// Either the clocks have not synchronized yet, so there is nothing to match against, or the frame
-		// landed between two exposures. Leaving the frame with the receive time the UVC driver already gave it
-		// is far better than attributing it to an exposure it may not belong to.
+		// landed between two exposures. We need sequence IDs to be accurate, so just drop the frame outright.
 		HMD_TRACE(hmd, "Frame with PTS %u matched no exposure", pts);
 		return false;
 	}
 
-	*out_timestamp = match.timestamp_ns + interval_ns;
+	*out_timestamp = match.timestamp_ns + interval_ns + mid_exposure_offset_ns;
 	*out_sequence_id = match.sequence_id + 1;
 
 	HMD_TRACE(hmd,
@@ -1541,12 +1582,48 @@ rift_hmd_frame_timestamp_callback(void *user_data,             //
 	return true;
 }
 
+/*!
+ * IMU noise model of the CV1 headset.
+ */
+static const struct xrt_imu_noise_calibration RIFT_CV1_IMU_CALIBRATION = {
+    .nominal_sample_interval_ns = U_TIME_1MS_IN_NS,
+    .gyro =
+        {
+            // 0.01 rad/s per sample
+            .noise_density = 3.1622777e-4,
+            // An isotropic 2.5e-5/3 of the squared rate per sample, so the same on and across axes
+            .scale_factor_noise_density = 9.1287093e-5,
+            .cross_axis_noise_density = 9.1287093e-5,
+            // 0.97 * 2000 deg/s
+            .axis_saturation = 33.8593875,
+            //! @todo This is a placeholder
+            .saturated_noise_density = 0.15114995,
+            .bias_random_walk = 1e-4,
+            .bias_initial_sigma = 1.9513374e-4,
+        },
+    .accel =
+        {
+            // 0.05 m/s^2 per sample
+            .noise_density = 1.5811388e-3,
+            .scale_factor_noise_density = 9.1287093e-5,
+            .cross_axis_noise_density = 9.1287093e-5,
+            // 0.97 * 4 G
+            .axis_saturation = 38.0628,
+            //! @todo This is a placeholder
+            .saturated_noise_density = 2.1232020,
+            .bias_random_walk = 1e-3,
+            .bias_initial_sigma = 1.1485572e-3,
+        },
+    .accel_scale_random_walk = 1e-5,
+    .accel_scale_initial_sigma = 0.05,
+};
+
 int
 rift_add_to_constellation_tracker(struct rift_hmd *hmd, struct t_constellation_tracker *tracker)
 {
 	struct t_constellation_tracker_device_params params = {
 	    .led_model = hmd->led_model,
-	    .tracking_source = &hmd->constellation_tracking_source,
+	    .imu_calibration = RIFT_CV1_IMU_CALIBRATION,
 	};
 
 	hmd->constellation_tracker = tracker;

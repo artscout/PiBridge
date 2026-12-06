@@ -14,10 +14,12 @@
 #include "util/u_misc.h"
 #include "util/u_trace_marker.h"
 #include "util/u_system_devices.h"
+#include "util/u_system_helpers.h"
 
 #include "b_system.h"
 #include "b_body_tracker.h"
 #include "b_hand_tracker.h"
+#include "b_io_cache.h"
 
 #include "target_builder_helpers.h"
 
@@ -60,6 +62,14 @@ sdl_system_devices_create_hand_tracker(struct xrt_system_devices *xsysd,
                                        struct xrt_hand_tracker **out_xht)
 {
 	return b_hand_tracker_create(xsysd, info, out_xht);
+}
+
+static xrt_result_t
+sdl_system_devices_create_io_cache(struct xrt_system_devices *xsysd,
+                                   struct xrt_space_overseer *xso,
+                                   struct xrt_io_cache **out_xic)
+{
+	return b_io_cache_create(xsysd, xso, out_xic);
 }
 
 static void
@@ -157,6 +167,7 @@ sdl_system_devices_init(struct sdl_program *sp)
 	                                            sdl_system_devices_destroy);
 	sp->xsysd_base.create_body_tracker = sdl_system_devices_create_body_tracker;
 	sp->xsysd_base.create_hand_tracker = sdl_system_devices_create_hand_tracker;
+	sp->xsysd_base.create_io_cache = sdl_system_devices_create_io_cache;
 
 #ifdef USE_SIMULATED
 	const struct xrt_pose center = XRT_POSE_IDENTITY;
@@ -169,6 +180,8 @@ sdl_system_devices_init(struct sdl_program *sp)
 	sp->xsysd_base.static_xdevs[0] = head;
 	sp->xsysd_base.static_xdev_count = 1;
 	sp->xsysd_base.static_roles.head = head;
+
+	u_system_devices_supported_from_static_roles(&sp->xsysd_base, &sp->xsysd_base.supported);
 
 	struct xrt_pose T_stage_local = XRT_POSE_IDENTITY;
 	T_stage_local.position.y = 1.6;

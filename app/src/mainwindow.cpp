@@ -29,6 +29,7 @@
 #include "pages/display.h"
 #include "pages/logs.h"
 #include "pages/performance.h"
+#include "pages/developer.h"
 #include "pages/recording.h"
 #include "pages/room.h"
 #include "pages/tracking.h"
@@ -139,6 +140,7 @@ MainWindow::MainWindow(StateSource& source, Runner& runner, Actions::ToolFinder 
     navButton(QStringLiteral("Recording"), pibridge::ui::Icon::Logs, Recording);
     nv->addWidget(navSep());
     navButton(QStringLiteral("Logs"), pibridge::ui::Icon::Logs, Logs);
+    navButton(QStringLiteral("Developer"), pibridge::ui::Icon::Logs, Developer);
     navButton(QStringLiteral("About"), pibridge::ui::Icon::About, About);
     nv->addStretch(1);
     main->addWidget(nav);
@@ -217,6 +219,7 @@ MainWindow::MainWindow(StateSource& source, Runner& runner, Actions::ToolFinder 
         }
     });
     stack_->addWidget(vrHome);                                          // index = VrHome
+    stack_->addWidget(new DeveloperPage(conf_, *direct_));              // index = Developer
     if (!source_.fake()) {
         // shows this window in the headset (the SteamVR-panel embed; VR home was dropped, user 2026-10-20)
         vrPanel_ = new VrPanelLink(this, this);

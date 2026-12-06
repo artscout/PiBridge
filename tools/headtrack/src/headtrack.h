@@ -169,6 +169,12 @@ private:
     // Forward prediction cap of the controller pose, seconds (PIMAX_CTRL_PREDICT_MS, default 25 ms = pimax_ctrl.c).
     // 0 reports it at the sample time and lets SteamVR do all the prediction, as the head does (A/B for the "bending").
     double ctrl_predict_s_ = 0.025;
+    // How long after the tracker's last publication (a fix, or its IMU prediction while lost) a held controller is
+    // still reported with its position tracked (state 7): games (Unreal: the backpack behind the shoulder in
+    // Contractors Showdown) take "position not tracked" as a lost hand; Pimax's engine reports a lost controller
+    // through its 0.5 s lost budget, and a pose stays fresh 0.3 s here. PIBRIDGE_CTRL_HOLD_TRACKED_MS, 0 = state 5 as
+    // soon as the hold starts.
+    double ctrl_hold_tracked_s_ = 0.5;
     std::int64_t angle_polled_ns_ = 0;
     void on_log(std::string_view line);
     void camera_loop();
@@ -188,6 +194,10 @@ private:
     std::unique_ptr<ctrl::track::shm::PoseReader> ctrl_reader_;
     std::uint64_t ctrl_seen_[2] = {0, 0};
     std::int64_t ctrl_open_at_ = 0, ht_poll_at_ = 0;
+    // PiBridge (2026-12-06): the output layer's view of the IMU for the camera thread: quiet enough to set Basalt up
+    // (HeadTracker::init_quiet; the first frame set waits for it), and whether a reset waits for it (said once).
+    std::atomic<bool> init_quiet_{false};
+    bool reset_wait_said_ = false;
     hmd::pose_shm::Device basalt_head(std::int64_t now_ns, std::uint32_t& tracking);
     void optical_fixes(std::int64_t now_ns);
     /// The pose file optical_fixes reads: pibridge-ctrltrack's default one, or the shadow tracker's.

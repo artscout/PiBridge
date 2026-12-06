@@ -1,4 +1,5 @@
 // Copyright 2019-2021, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -35,6 +36,7 @@
 #endif
 
 #include "gui_ogl.h"
+#include "gui_draw.h"
 #include "gui_imgui.h"
 #include "gui_common.h"
 #include "gui_window_record.h"
@@ -199,51 +201,6 @@ draw_gst(struct gui_record_window *rw)
  */
 
 static void
-window_draw_misc(struct gui_record_window *rw)
-{
-	igSliderFloat("", &rw->texture.scale, 20.0, 300.f, "Scale %f%%", ImGuiSliderFlags_None);
-
-	static ImVec2 button_dims = {0, 0};
-
-	igSameLine(0.0f, 4.0f);
-	bool minus = igButton("-", button_dims);
-
-	igSameLine(0.0f, 4.0f);
-	bool plus = igButton("+", button_dims);
-
-	static const double scales[] = {
-	    25.0, 50.0, 100.0, 200.0, 300.0,
-	};
-
-	if (plus) {
-		for (uint32_t i = 0; i < ARRAY_SIZE(scales); i++) {
-			if (rw->texture.scale >= scales[i]) {
-				continue;
-			}
-			rw->texture.scale = scales[i];
-			break;
-		}
-	} else if (minus) {
-		// Initial length always greater then 0 so safe.
-		for (uint32_t i = ARRAY_SIZE(scales); i-- > 0;) {
-			if (rw->texture.scale <= scales[i]) {
-				continue;
-			}
-			rw->texture.scale = scales[i];
-			break;
-		}
-	}
-
-	igSameLine(0, 30);
-
-	igCheckbox("Rotate 180 degrees", &rw->texture.rotate_180);
-
-	igSameLine(0, 30);
-
-	igText("Sequence %u", (uint32_t)rw->texture.ogl->seq);
-}
-
-static void
 window_frame(struct xrt_frame_sink *xfs, struct xrt_frame *xf)
 {
 	struct gui_record_window *rw = container_of(xfs, struct gui_record_window, sink);
@@ -332,7 +289,9 @@ gui_window_record_render(struct gui_record_window *rw, struct gui_program *p)
 
 	gui_ogl_sink_update(rw->texture.ogl);
 
-	window_draw_misc(rw);
+	gui_draw_image_controls(&rw->texture.scale, &rw->texture.rotate_180);
+	igSameLine(0, 30);
+	igText("Sequence %u", (uint32_t)rw->texture.ogl->seq);
 
 	struct gui_ogl_texture *tex = rw->texture.ogl;
 

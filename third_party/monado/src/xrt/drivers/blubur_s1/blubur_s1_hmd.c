@@ -54,7 +54,7 @@ blubur_s1_hmd_destroy(struct xrt_device *xdev)
 	}
 
 	if (hmd->dev != NULL) {
-		os_hid_destroy(hmd->dev);
+		h_hid_destroy(hmd->dev);
 		hmd->dev = NULL;
 	}
 
@@ -389,7 +389,7 @@ blubur_s1_hmd_tick(struct blubur_s1_hmd *hmd)
 	int result;
 
 	uint8_t data[64];
-	result = os_hid_read(hmd->dev, data, sizeof data, 1000);
+	result = h_hid_read(hmd->dev, data, sizeof data, 1000);
 	if (result == 0) {
 		// timeout
 		S1_TRACE(hmd, "Read timeout");
@@ -504,21 +504,8 @@ blubur_s1_hmd_thread(void *ptr)
 	return NULL;
 }
 
-static struct xrt_binding_input_pair vive_pro_inputs_blubur_s1_hmd[] = {
-    {XRT_INPUT_VIVEPRO_SYSTEM_CLICK, XRT_INPUT_BLUBUR_S1_MENU_CLICK},
-};
-
-// Exported to drivers.
-static struct xrt_binding_profile blubur_s1_hmd_binding_profiles[] = {
-    {
-        .name = XRT_DEVICE_VIVE_PRO,
-        .inputs = vive_pro_inputs_blubur_s1_hmd,
-        .input_count = ARRAY_SIZE(vive_pro_inputs_blubur_s1_hmd),
-    },
-};
-
 struct blubur_s1_hmd *
-blubur_s1_hmd_create(struct os_hid_device *dev, const char *serial)
+blubur_s1_hmd_create(struct h_hid_device *dev, const char *serial)
 {
 	int ret;
 
@@ -599,9 +586,6 @@ blubur_s1_hmd_create(struct os_hid_device *dev, const char *serial)
 	hmd->base.inputs[0].name = XRT_INPUT_GENERIC_HEAD_POSE;
 	hmd->base.inputs[1].name = XRT_INPUT_GENERIC_HEAD_DETECT;
 	hmd->base.inputs[2].name = XRT_INPUT_BLUBUR_S1_MENU_CLICK;
-
-	hmd->base.binding_profiles = blubur_s1_hmd_binding_profiles;
-	hmd->base.binding_profile_count = ARRAY_SIZE(blubur_s1_hmd_binding_profiles);
 
 	hmd->base.update_inputs = blubur_s1_hmd_update_inputs;
 	hmd->base.get_tracked_pose = blubur_s1_hmd_get_tracked_pose;

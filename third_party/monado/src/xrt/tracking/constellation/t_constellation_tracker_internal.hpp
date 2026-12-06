@@ -22,24 +22,33 @@
 #include "util/u_frame.h"
 #include "util/u_frame_scribble.h"
 
+#include "glue/g_blob_sink.hpp"
+#include "glue/g_frame_node.hpp"
+#include "glue/g_imu_sink.hpp"
+
 #include "tracking/t_constellation.h"
 
 #include "math/m_api.h"
-
-#include <vector>
-#include <memory>
-#include <mutex>
-#include <shared_mutex>
-#include <optional>
-#include <stdexcept>
-#include <array>
-#include <fstream>
 
 #include "correspondence_search.h"
 #include "led_search_model.h"
 #include "pose_metrics.h"
 #include "t_constellation_tracker.h"
 #include "optimizer/pose_optimize.hpp"
+#include "optimizer/rig_calibration.hpp"
+#include "optimizer/sensor_fusion.hpp"
+
+#include <array>
+#include <atomic>
+#include <ceres/context.h>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <span>
+#include <stdexcept>
+#include <vector>
 
 
 #define CT_TRACE(ct, ...) U_LOG_IFL_T(ct->log_level, __VA_ARGS__)
@@ -57,23 +66,11 @@
  *
  */
 
-extern "C" void
-constellation_tracker_camera_push_blobs(t_blob_sink *tbs, t_blob_observation *tbo);
-
-extern "C" void
-constellation_tracker_camera_destroy(t_blob_sink *tbs);
-
 extern "C" void *
 constellation_tracker_camera_slow_thread(void *ptr);
 
 extern "C" void *
 constellation_tracker_camera_fast_thread(void *ptr);
-
-extern "C" void
-constellation_tracker_node_break_apart(xrt_frame_node *node);
-
-extern "C" void
-constellation_tracker_node_destroy(xrt_frame_node *node);
 
 
 namespace xrt::tracking::constellation {
@@ -93,8 +90,13 @@ struct FoundDevicePose
 {
 	xrt_pose Tcv_cam_device XRT_POSE_IDENTITY;
 	float average_blob_brightness;
-	RawPoseCovarianceMatrix covariance;
-	RawPoseCovarianceMatrix whitening;
+
+	/*!
+	 * Whether a found pose was already handled, this is present so that if a single sample is torn between some
+	 * devices fast recovering and some devices slow recovering, we push the fast recovery poses the moment they're
+	 * found rather than at the end of the slow recovery where the sample is "terminated".
+	 */
+	bool handled{false};
 };
 
 struct DeviceState
@@ -102,8 +104,10 @@ struct DeviceState
 	//! The ID of the device.
 	t_constellation_device_id_t device_id{XRT_CONSTELLATION_INVALID_DEVICE_ID};
 
-	//! The "predicted" pose, which is the pose the device expects itself to be at at the time of the blobservation.
+	//! The predicted pose of the device in the world at the time of the sample.
 	std::optional<xrt_pose> Txr_world_device_prior{std::nullopt};
+	//! The predicted pose of the device relative to the camera at the time of the sample.
+	std::optional<xrt_space_relation> Tcv_cam_device_predicted{std::nullopt};
 
 	//! The final found pose of the device in this specific sample.
 	std::optional<FoundDevicePose> found_pose{std::nullopt};
@@ -117,6 +121,7 @@ struct CameraSample
 public: // Fields
 	t_blobwatch *source{nullptr};
 	uint64_t id{};
+	uint64_t sequence_id{};
 	int64_t timestamp_ns{};
 	t_blob blobs[XRT_CONSTELLATION_MAX_BLOBS_PER_FRAME]{};
 	uint32_t blob_count{};
@@ -124,6 +129,7 @@ public: // Fields
 	//! The camera's position in the constellation tracker's tracking origin
 	std::optional<xrt_pose> Txr_world_cam{std::nullopt};
 
+	std::array<t_constellation_device_id_t, XRT_CONSTELLATION_MAX_DEVICES> device_ids_by_distance{};
 	std::array<DeviceState, XRT_CONSTELLATION_MAX_DEVICES> device_states{};
 	uint32_t device_count{};
 
@@ -153,9 +159,11 @@ public: // Methods
 		t_blob_observation obs = {
 		    .source = this->source,
 		    .id = this->id,
+		    .sequence_id = this->sequence_id,
 		    .timestamp_ns = this->timestamp_ns,
 		    .blobs = const_cast<t_blob *>(this->blobs),
 		    .num_blobs = this->blob_count,
+		    .frame = nullptr,
 		};
 
 		return obs;
@@ -189,20 +197,9 @@ public: // Methods
 	setupDebugTracking(void *root);
 };
 
-struct OldOptimizationData
-{
-	RawPoseCovarianceMatrix covariance;
-	RawPoseCovarianceMatrix whitening;
-};
-
-struct Camera
+struct Camera : util::BlobSinkBase<Camera>
 {
 public: // Fields
-	t_blob_sink base = {
-	    .push_blobs = constellation_tracker_camera_push_blobs,
-	    .destroy = constellation_tracker_camera_destroy,
-	};
-
 	//! The owner tracker, so we can retrieve it from the blob sink callback
 	ConstellationTracker *tracker;
 	std::weak_ptr<CameraMosaic> mosaic;
@@ -214,7 +211,7 @@ public: // Fields
 	CameraScribbleSettings scribble_settings{};
 
 	//! The index in the mosaic
-	size_t index;
+	uint32_t index;
 
 	//! Does "slow" processing for this camera when fast recovery paths fail.
 	os_thread_helper slow_processing_thread{};
@@ -250,22 +247,25 @@ public: // Fields
 		bool has_concrete_pose;
 	} locked_data;
 
-public: // Methods (t_constellation_tracker.cpp)
-	static Camera *
-	Get(t_blob_sink *tbs)
-	{
-		return container_of(tbs, Camera, base);
-	}
+	std::atomic<uint32_t> shallow_searches_failed{0};
 
+public: // Methods (t_blob_sink, t_constellation_tracker.cpp)
+	void
+	pushBlobs(t_blob_observation &observation);
+
+	static void
+	destroyBlobSink(t_blob_sink *sink);
+
+public: // Methods (t_constellation_tracker.cpp)
 	Camera(ConstellationTracker *tracker,
 	       std::weak_ptr<CameraMosaic> mosaic,
 	       const t_constellation_tracker_camera &camera_params,
 	       enum u_logging_level *log_level_ptr,
-	       size_t index);
+	       uint32_t index);
 
 	~Camera();
 
-	// Delete all copy/move ctors, since the pointers for `base` need to be stable
+	// Delete all copy/move ctors, since the pointers we pass out need to be stable
 	Camera(const Camera &) = delete;
 	Camera(Camera &&) = delete;
 	Camera &
@@ -281,17 +281,26 @@ public: // Methods (t_constellation_tracker.cpp)
 
 	//! Fast matching based on prior pose
 	bool
-	tryDevicePose(std::unique_ptr<Device> &device,
+	tryDevicePose(Device *device,
 	              CameraSample &sample,
 	              DeviceState &device_state,
-	              const std::optional<xrt_pose> &Tcv_cam_device_prior,
+	              bool need_matching_ids,
+	              const std::optional<xrt_space_relation> &Tcv_cam_device_prior,
 	              const xrt_pose &Tcv_cam_device_candidate);
 
 	bool
-	tryDeviceBlobRecovery(std::unique_ptr<Device> &device,
+	tryDeviceBlobRecovery(Device *device,
 	                      CameraSample &sample,
 	                      DeviceState &device_state,
-	                      const std::optional<xrt_pose> &Tcv_cam_device_prior);
+	                      const std::optional<xrt_space_relation> &Tcv_cam_device_prior);
+
+	//! Handles a single step (fast,slow) being complete
+	void
+	handleStepComplete(CameraSample &sample);
+
+	//! Handles complete processing of a sample, hold the devices lock while you call this.
+	void
+	handleProcessingComplete(CameraSample &sample, const std::span<Device *> devices);
 
 	void
 	processSampleSlow(CameraSample &sample);
@@ -303,10 +312,10 @@ public: // Methods (t_constellation_tracker.cpp)
 	void
 	pushPose(CameraSample &camera_sample,
 	         DeviceState &device_state,
-	         std::unique_ptr<Device> &device,
+	         Device *device,
 	         pose_metrics &score,
 	         const xrt_pose &Tcv_cam_device,
-	         std::optional<OldOptimizationData *> was_optimized);
+	         bool was_optimized);
 
 public: // Methods (constellation_debug_scribble.cpp)
 	void
@@ -318,14 +327,14 @@ struct CameraMosaic
 public: // Fields
 	std::vector<std::unique_ptr<Camera>> cameras;
 	//! The index of this mosaic in the tracker.
-	size_t index;
+	uint32_t index;
 
 	t_constellation_tracker_tracking_source *tracking_origin;
 
 public: // Methods
 	CameraMosaic(ConstellationTracker *tracker,
 	             const t_constellation_tracker_camera_mosaic &mosaic_params,
-	             size_t index);
+	             uint32_t index);
 
 	~CameraMosaic() = default;
 
@@ -336,20 +345,15 @@ public: // Methods
 struct DeviceLastPose
 {
 public: // Fields
-	std::optional<xrt_pose> Txr_world_device;
+	xrt_pose Txr_world_device;
 	xrt_pose Tcv_cam_device;
 	timepoint_ns timestamp_ns;
 
 public: // Methods
-	DeviceLastPose(std::optional<xrt_pose> Txr_world_device, xrt_pose Tcv_cam_device, timepoint_ns timestamp_ns);
+	DeviceLastPose(xrt_pose Txr_world_device, xrt_pose Tcv_cam_device, timepoint_ns timestamp_ns);
 };
 
-struct DeviceBase
-{
-	xrt_imu_sink imu_sink;
-};
-
-struct Device : public DeviceBase
+struct Device : public util::ImuSinkBase<Device>
 {
 public: // Fields
 	t_constellation_tracker_device_params params;
@@ -357,8 +361,13 @@ public: // Fields
 
 	t_constellation_device_id_t id;
 
+	//! Devices are disabled by default, and the constellation tracker must choose to enable them.
+	std::atomic<bool> enabled{false};
+
 	//! The owner tracker, so we can retrieve it from the IMU sink callback
 	ConstellationTracker *tracker;
+
+	std::unique_ptr<sensor_fusion::SensorFusion> sensor_fusion{};
 
 	// @todo remove when clang-format is updated in CI
 	// clang-format off
@@ -374,6 +383,12 @@ public: // Fields
 	struct
 	{
 		std::optional<DeviceLastPose> last_known_pose;
+
+		struct
+		{
+			//! The latest sequence ID this device was seen at.
+			std::optional<int64_t> last_seen_sequence_id{std::nullopt};
+		} per_camera[XRT_CONSTELLATION_MAX_TRACKING_MOSAICS * XRT_TRACKING_MAX_FRAME_SOURCES];
 	} locked_data;
 	// clang-format on
 
@@ -393,48 +408,29 @@ public: // Methods
 	Device &
 	operator=(Device &&) = delete;
 
-	static Device *
-	fromXrtImuSink(xrt_imu_sink *sink)
-	{
-		// Go through DeviceBase* to Device* so that `Device` doesn't have to be a standard layout type and we
-		// can still use `container_of` safely.
-		return static_cast<Device *>(container_of(sink, DeviceBase, imu_sink));
-	}
-
+	//! @note The interface expects non-const but we don't need to mutate it, it's source-compatible
 	void
-	pushImuSample(const xrt_imu_sample &sample);
+	pushImu(const xrt_imu_sample &sample);
 };
 
-// Separate base struct with our interface implementations so that `ConstellationTrackerBase` remains a standard layout
-// type and we can safely use `container_of` on it.
-struct ConstellationTrackerBase
-{
-	xrt_frame_node node = {
-	    .next = nullptr,
-	    .break_apart = constellation_tracker_node_break_apart,
-	    .destroy = constellation_tracker_node_destroy,
-	};
-	xrt_tracking_origin tracking_origin = {
-	    .name = "Constellation Tracker",
-	    .type = XRT_TRACKING_TYPE_CONSTELLATION,
-	    .initial_offset = XRT_POSE_IDENTITY,
-	};
-};
-
-struct ConstellationTracker : public ConstellationTrackerBase
+struct ConstellationTracker : public util::FrameNodeBase<ConstellationTracker>
 {
 public: // Fields
+	xrt_tracking_origin tracking_origin = {};
+
 	//! Whether the constellation tracker is running
 	bool running = true;
 
-	enum u_logging_level log_level = U_LOGGING_WARN;
+	enum u_logging_level log_level;
 
 	t_constellation_tracker_params params;
 
-	bool single_threaded{false};
 	bool deterministic{false};
 
 	std::vector<std::shared_ptr<CameraMosaic>> mosaics;
+
+	// Put here to be destroyed before devices (reverse declaration order)
+	std::unique_ptr<ceres::Context> ceres_context{};
 
 	std::shared_mutex device_lock;
 	std::vector<std::unique_ptr<Device>> devices;
@@ -442,17 +438,26 @@ public: // Fields
 
 	std::unique_ptr<DataRecorder> data_recorder{};
 
+	mutable os::Mutex rig_calibration_lock{};
+	//! Always running, woken to run the optimize once the data is ready. Unused in deterministic mode.
+	os_thread_helper rig_calibration_thread{};
+	//! Set to wake @ref rig_calibration_thread, protected by its mutex.
+	bool rig_calibration_wake_pending{false};
+	bool running_calibration{false};
+	std::unique_ptr<rig_calibration::RigCalibration> rig_calibration{};
+
 #ifdef XRT_FEATURE_RERUN
 	std::unique_ptr<struct RerunContext> rerun_stream{};
 #endif
 
-public: // Methods
-	static ConstellationTracker *
-	Get(xrt_frame_node *node)
-	{
-		return static_cast<ConstellationTracker *>(container_of(node, ConstellationTrackerBase, node));
-	}
+public: // Methods (xrt_frame_node)
+	void
+	breakApart();
 
+	static void
+	destroyFrameNode(xrt_frame_node *node);
+
+public: // Methods
 	static ConstellationTracker *
 	Get(t_constellation_tracker *tracker)
 	{
@@ -463,13 +468,23 @@ public: // Methods
 
 	~ConstellationTracker();
 
-	// Delete all copy/move ctors, since the pointers for `node` need to be stable
+	// Delete all copy/move ctors, since the pointers we return need to be stable
 	ConstellationTracker(const ConstellationTracker &) = delete;
 	ConstellationTracker(ConstellationTracker &&) = delete;
 	ConstellationTracker &
 	operator=(const ConstellationTracker &) = delete;
 	ConstellationTracker &
 	operator=(ConstellationTracker &&) = delete;
+
+	bool
+	needSensorCalibration();
+
+	/*!
+	 * Starts collecting if needed, and once there's enough data stops and runs the optimize. That is inline in
+	 * deterministic mode, otherwise on @ref rig_calibration_thread. Must be called with @ref device_lock held.
+	 */
+	void
+	checkSensorCalibration();
 
 	void
 	setupVariableTracking();
@@ -479,6 +494,9 @@ public: // Methods
 
 	void
 	removeDevice(t_constellation_device_id_t device_id);
+
+	void
+	getTrackedPose(t_constellation_device_id_t device_id, timepoint_ns when_ns, xrt_space_relation &out_relation);
 };
 
 }; // namespace xrt::tracking::constellation

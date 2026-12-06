@@ -343,12 +343,31 @@ void AppLauncher::launchOnMonado(const OwnApp& a) {
 }
 
 void AppLauncher::pollMonado() {
-    if (monadoWait_.isEmpty() || !runtime_) {
+    if ((monadoWait_.isEmpty() && steamMonadoWait_.isEmpty()) || !runtime_) {
         monadoTimer_.stop();
         return;
     }
     const MonadoReadiness m = runtime_->monado();
     const qint64 now = clock_();
+    for (const QString& id : steamMonadoWait_.keys()) {
+        SteamMonadoWait& w = steamMonadoWait_[id];
+        if (m.ready()) {
+            const SteamVrApi api = w.api;
+            steamMonadoWait_.remove(id);
+            startSteamOnMonado(id, api, m);
+            continue;
+        }
+        const bool started = m.step != MonadoStep::Off && m.step != MonadoStep::Failed;
+        const bool ended = (m.step == MonadoStep::Failed || m.step == MonadoStep::NoRuntimeFile) ||
+                           (w.sawStart && m.step == MonadoStep::Off);
+        w.sawStart = w.sawStart || started;
+        if (ended || now >= w.deadline) {
+            steamMonadoWait_.remove(id);
+            steamError_[id] = ended ? m.words
+                                    : QStringLiteral("Monado was not ready after %1 s: %2").arg(kReadyTimeoutMs / 1000).arg(m.words);
+        }
+        emit changed(id); // the tile shows Monado's words live
+    }
     for (const QString& id : monadoWait_.keys()) {
         MonadoWait& w = monadoWait_[id];
         if (m.ready()) {
@@ -376,7 +395,7 @@ void AppLauncher::pollMonado() {
             set(id, s);
         }
     }
-    if (monadoWait_.isEmpty()) {
+    if (monadoWait_.isEmpty() && steamMonadoWait_.isEmpty()) {
         monadoTimer_.stop();
     }
 }
@@ -436,14 +455,61 @@ bool AppLauncher::stopOwn(const QString& id) {
     return false;
 }
 
-bool AppLauncher::launchSteam(const QString& appId, bool vr) {
-    if (steamWait_.contains(appId)) {
-        return true; // already waiting for SteamVR
+QString AppLauncher::steamBlocked(SteamVrApi api) const {
+    return steamBlockedWhy(target(), api, runtime_ && runtime_->monadoOpenVr());
+}
+
+bool AppLauncher::startSteamOnMonado(const QString& appId, SteamVrApi api, const MonadoReadiness& m) {
+    // an OpenXR game (or one whose API is not known) finds Monado through the system's active runtime; a game with
+    // the SteamVR API finds the session's OpenVR client in openvrpaths.vrpath, put there when Monado came up, and
+    // that client (xrizer) reaches Monado through the active runtime too
+    (void)api;
+    if (pointOpenXr_ && !m.runtimeJson.isEmpty()) {
+        pointOpenXr_(m.runtimeJson);
     }
-    if (const QString why = steamBlockedWhy(target()); !why.isEmpty()) {
-        steamError_[appId] = why; // nothing is started: no OpenVR-to-OpenXR layer for Monado here
+    return startSteamNow(appId);
+}
+
+bool AppLauncher::launchSteam(const QString& appId, bool vr, SteamVrApi api) {
+    if (steamWait_.contains(appId) || steamMonadoWait_.contains(appId)) {
+        return true; // already waiting for the runtime
+    }
+    if (const QString why = steamBlocked(api); !why.isEmpty()) {
+        steamError_[appId] = why; // nothing is started
         emit changed(appId);
         return false;
+    }
+    if (target() == AppTarget::Monado && vr && runtime_) {
+        MonadoReadiness m = runtime_->monado();
+        if (m.ready()) {
+            return startSteamOnMonado(appId, api, m);
+        }
+        if (m.step == MonadoStep::NoRuntimeFile) {
+            steamError_[appId] = m.words;
+            emit changed(appId);
+            return false;
+        }
+        if (m.step == MonadoStep::Off || m.step == MonadoStep::Failed) {
+            QString why;
+            if (!runtime_->startTracking(&why)) {
+                steamError_[appId] = why.isEmpty() ? QStringLiteral("Tracking could not start.")
+                                                   : QStringLiteral("Tracking could not start: %1").arg(why);
+                emit changed(appId);
+                return false;
+            }
+            m = runtime_->monado();
+        }
+        SteamMonadoWait w;
+        w.api = api;
+        w.deadline = clock_() + kReadyTimeoutMs;
+        w.sawStart = m.step != MonadoStep::Off && m.step != MonadoStep::Failed;
+        steamMonadoWait_.insert(appId, w);
+        steamError_.remove(appId);
+        emit changed(appId);
+        if (QCoreApplication::instance() && !monadoTimer_.isActive()) {
+            monadoTimer_.start();
+        }
+        return true;
     }
     if (vr && !ready_.current().ready()) {
         if (QString why; !vrserverRunning_() && !startSteamVr(&why)) {
@@ -470,6 +536,10 @@ bool AppLauncher::launchSteam(const QString& appId, bool vr) {
         });
         return true;
     }
+    return startSteamNow(appId);
+}
+
+bool AppLauncher::startSteamNow(const QString& appId) {
     if (!runner_.startDetached(QStringLiteral("steam"), steamRunArgs(appId))) {
         steamError_[appId] = QStringLiteral("Could not start Steam. Is it installed?");
         steamStarted_.remove(appId);
@@ -484,7 +554,9 @@ bool AppLauncher::launchSteam(const QString& appId, bool vr) {
 }
 
 bool AppLauncher::cancelSteam(const QString& appId) {
-    if (!steamWait_.remove(appId)) {
+    const bool a = steamWait_.remove(appId) > 0;
+    const bool b = steamMonadoWait_.remove(appId) > 0; // the Tracking session itself keeps running
+    if (!a && !b) {
         return false;
     }
     emit changed(appId);
@@ -496,6 +568,11 @@ AppRunState AppLauncher::steamState(const QString& appId, const QSet<QString>& r
     if (steamWait_.contains(appId)) {
         s.run = AppRun::StartingSteamVr;
         s.message = ready_.current().words;
+        return s;
+    }
+    if (steamMonadoWait_.contains(appId)) {
+        s.run = AppRun::StartingTracking;
+        s.message = runtime_ ? runtime_->monado().words : QString();
         return s;
     }
     if (running.contains(appId)) {

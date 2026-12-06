@@ -54,24 +54,31 @@ find_best_matching_led(struct pose_metrics_visible_led_info *led_points,
 
 	for (int i = 0; i < num_leds; i++) {
 		struct pose_metrics_visible_led_info *led_info = led_points + i;
-		struct xrt_vec2 *pos_px = &led_info->pos_px;
-		double led_radius_px = led_info->led_radius_px;
-		double dx = fabs((double)pos_px->x - blob->center.x);
-		double dy = fabs((double)pos_px->y - blob->center.y);
+		struct xrt_vec2 *pos_px_undistorted = &led_info->pos_px_undistorted;
+		double led_radius_px_undistorted = led_info->led_radius_px_undistorted;
+		double dx = fabs((double)pos_px_undistorted->x - blob->center_undistorted.x);
+		double dy = fabs((double)pos_px_undistorted->y - blob->center_undistorted.y);
 		double sqerror = dx * dx + dy * dy;
 
-		// If the blob is much larger than the LED in either dimension, don't match
-		if (blob->size.x > led_info->led_radius_px * 4 || blob->size.y > led_info->led_radius_px * 4) {
+		// If the blob is much larger than the LED in either dimension, don't match.
+		//! @note We're technically comparing distorted size to undistorted size, but that's a fine enough
+		//        approximation.
+		//! @todo This check causes issues on realsense due to lens blur at high distance,
+		//        so let's disable it for now until we have a better metric for "blob too big".
+#if 0
+		if (blob->size.x > led_info->led_radius_px_undistorted * 4 ||
+		    blob->size.y > led_info->led_radius_px_undistorted * 4) {
 			continue;
 		}
+#endif
 
 		// Check if the LED falls within the bounding box is closer to the camera (smaller Z),
 		// or is at least ed_radius closer to the blob center
-		if (sqerror < (led_radius_px * led_radius_px)) {
+		if (sqerror < (led_radius_px_undistorted * led_radius_px_undistorted)) {
 			leds_within_range++;
 
 			if (best_led_index < 0 || best_z > led_info->pos_m.z ||
-			    (sqerror + led_radius_px) < best_sqerror) {
+			    (sqerror + led_radius_px_undistorted) < best_sqerror) {
 				best_z = led_info->pos_m.z;
 				best_led_index = i;
 				best_sqerror = sqerror;
@@ -80,23 +87,24 @@ find_best_matching_led(struct pose_metrics_visible_led_info *led_points,
 	}
 
 	if (leds_within_range > 1 && u_log_get_global_level() >= U_LOGGING_TRACE) {
-		U_LOG_T("Multiple LEDs match blob @ %f, %f. best_sqerror %f LED %d z %f", blob->center.x,
-		        blob->center.y, best_sqerror, best_led_index, led_points[best_led_index].pos_m.z);
+		U_LOG_T("Multiple LEDs match blob @ %f, %f. best_sqerror %f LED %d z %f", blob->center_undistorted.x,
+		        blob->center_undistorted.y, best_sqerror, best_led_index, led_points[best_led_index].pos_m.z);
 
 		for (int i = 0; i < num_leds; i++) {
 			struct pose_metrics_visible_led_info *led_info = led_points + i;
-			struct xrt_vec2 *pos_px = &led_info->pos_px;
-			struct xrt_vec3 *pos_m = &led_info->pos_m;
-			double led_radius_px = led_info->led_radius_px;
-			double dx = fabs((double)pos_px->x - blob->center.x);
-			double dy = fabs((double)pos_px->y - blob->center.y);
+			struct xrt_vec2 *pos_px_undistorted = &led_info->pos_px_undistorted;
+			struct xrt_vec3 *pos_m_undistorted = &led_info->pos_m;
+			double led_radius_px = led_info->led_radius_px_undistorted;
+			double dx = fabs((double)pos_px_undistorted->x - blob->center_undistorted.x);
+			double dy = fabs((double)pos_px_undistorted->y - blob->center_undistorted.y);
 			double sqerror = dx * dx + dy * dy;
 
 			// Check if the LED falls within the bounding box has smaller error distance,
 			// or is closer to the camera (smaller Z)
 			if (sqerror < (led_radius_px * led_radius_px)) {
 				U_LOG_T("LED %d sqerror %f pos px %f %f radius %f metres %f %f %f", i, sqerror,
-				        pos_px->x, pos_px->y, led_radius_px, pos_m->x, pos_m->y, pos_m->z);
+				        pos_px_undistorted->x, pos_px_undistorted->y, led_radius_px,
+				        pos_m_undistorted->x, pos_m_undistorted->y, pos_m_undistorted->z);
 			}
 		}
 	}
@@ -159,7 +167,9 @@ project_led_points(struct t_constellation_tracker_led_model *led_model,
 
 		math_pose_transform_point(pose, &led_model->leds[i].position, tmp);
 
-		if (!t_camera_models_project(&calib->calib, tmp->x, tmp->y, tmp->z, &out_points[i].x,
+		// @note We're using the pinhole camera model since we're later comparing them to the blob
+		//       undistorted pixel coordinates
+		if (!t_camera_models_project(&calib->calib_pinhole, tmp->x, tmp->y, tmp->z, &out_points[i].x,
 		                             &out_points[i].y)) {
 			return false;
 		}
@@ -168,38 +178,36 @@ project_led_points(struct t_constellation_tracker_led_model *led_model,
 	return true;
 }
 
-static void
-get_visible_leds_and_bounds(const struct xrt_pose *T_cam_obj,
-                            struct t_constellation_tracker_led_model *led_model,
-                            struct camera_model *calib,
-                            struct pose_metrics_visible_led_info *visible_led_points,
-                            int *num_visible_leds,
-                            struct pose_rect *bounds)
+static bool
+get_visible_leds(const struct xrt_pose *T_cam_obj,
+                 struct t_constellation_tracker_led_model *led_model,
+                 struct camera_model *calib,
+                 struct pose_metrics_visible_led_info *visible_led_points,
+                 int *num_visible_leds)
 {
-	struct xrt_vec3 led_out_positions[MAX_OBJECT_LEDS];
-	struct xrt_vec2 led_out_points[MAX_OBJECT_LEDS];
-	bool first_visible_led = true;
-	struct t_constellation_tracker_led *leds = led_model->leds;
-	const int num_leds = led_model->led_count;
+	*num_visible_leds = 0;
 
-	// Project LEDs into the distorted image space
+	struct xrt_vec3 led_out_positions[MAX_OBJECT_LEDS] = {0};
+	struct xrt_vec2 led_out_points[MAX_OBJECT_LEDS] = {0};
+
+	// Project LEDs into our image space
+	//! @todo We should just drop single individual LEDs that are outside screen space, not the whole pose.
 	if (!project_led_points(led_model, calib, T_cam_obj, led_out_positions, led_out_points)) {
-		*num_visible_leds = 0;
-		return;
+		return false;
 	}
 
 	// Compute LED pixel size based on model distance below using the larger X/Y focal length and LED's Z value
-	double focal_length = MAX(calib->calib.fx, calib->calib.fy);
+	const double focal_length = MAX(calib->calib_pinhole.fx, calib->calib_pinhole.fy);
 
-	struct xrt_pose T_obj_cam;
+	struct xrt_pose T_obj_cam = {0};
 	math_pose_invert(T_cam_obj, &T_obj_cam);
 
-	// Calculate the bounding box and visible LEDs
-	*num_visible_leds = 0;
+	struct t_constellation_tracker_led *leds = led_model->leds;
+	const int num_leds = led_model->led_count;
 
 	for (int i = 0; i < num_leds; i++) {
-		struct xrt_vec2 *led_pos_px = led_out_points + i;
-		struct xrt_vec3 *led_pos_m = led_out_positions + i;
+		struct xrt_vec2 *led_pos_px = &led_out_points[i];
+		struct xrt_vec3 *led_pos_m = &led_out_positions[i];
 		struct t_constellation_tracker_led *led = &leds[i];
 
 		// LEDs behind the camera are not visible
@@ -207,9 +215,9 @@ get_visible_leds_and_bounds(const struct xrt_pose *T_cam_obj,
 			continue;
 		}
 
-		// Outside the visible screen space
-		if (led_pos_px->x < 0 || led_pos_px->y < 0 || led_pos_px->x >= calib->width ||
-		    led_pos_px->y >= calib->height) {
+		// Outside the visible screen space (the bounding box of the frame's undistorted border)
+		if (led_pos_px->x < calib->left_pinhole || led_pos_px->x > calib->right_pinhole ||
+		    led_pos_px->y < calib->top_pinhole || led_pos_px->y > calib->bottom_pinhole) {
 			continue;
 		}
 
@@ -244,77 +252,124 @@ get_visible_leds_and_bounds(const struct xrt_pose *T_cam_obj,
 			continue;
 		}
 
-		struct pose_metrics_visible_led_info *led_info = visible_led_points + (*num_visible_leds);
+		struct pose_metrics_visible_led_info *led_info = &visible_led_points[(*num_visible_leds)++];
 		led_info->led = leds + i;
-		led_info->pos_px = *led_pos_px;
+		led_info->pos_px_undistorted = *led_pos_px;
 		led_info->pos_m = *led_pos_m;
-		led_info->led_radius_px = led_radius_px;
+		led_info->led_radius_px_undistorted = led_radius_px;
 		led_info->matched_blob = NULL;
 		led_info->facing_dot = facing_dot;
-		++(*num_visible_leds);
+	}
 
-		// Expand the bounding box
-		if (first_visible_led) {
-			(*bounds) = (struct pose_rect){
-			    .left = led_pos_px->x - led_radius_px,
-			    .top = led_pos_px->y - led_radius_px,
-			    .right = led_pos_px->x + 2 * led_radius_px,
-			    .bottom = led_pos_px->y + 2 * led_radius_px,
-			};
+	return true;
+}
 
-			first_visible_led = false;
-		} else {
-			expand_rect(bounds, led_pos_px->x - led_radius_px, led_pos_px->y - led_radius_px,
-			            2 * led_radius_px, 2 * led_radius_px);
+static bool
+get_visible_leds_bounds(struct pose_metrics_visible_led_info *visible_led_points,
+                        int num_visible_leds,
+                        struct pose_rect *bounds)
+{
+	if (num_visible_leds == 0) {
+		(*bounds) = (struct pose_rect){0};
+		return false;
+	}
+
+	const struct pose_metrics_visible_led_info *led_info = &visible_led_points[0];
+	(*bounds) = (struct pose_rect){
+	    .left = led_info->pos_px_undistorted.x - led_info->led_radius_px_undistorted,
+	    .top = led_info->pos_px_undistorted.y - led_info->led_radius_px_undistorted,
+	    .right = led_info->pos_px_undistorted.x + 2 * led_info->led_radius_px_undistorted,
+	    .bottom = led_info->pos_px_undistorted.y + 2 * led_info->led_radius_px_undistorted,
+	};
+
+	for (int i = 1; i < num_visible_leds; ++i) {
+		const struct pose_metrics_visible_led_info *led_info = &visible_led_points[i];
+
+		expand_rect(bounds, led_info->pos_px_undistorted.x - led_info->led_radius_px_undistorted,
+		            led_info->pos_px_undistorted.y - led_info->led_radius_px_undistorted,
+		            2 * led_info->led_radius_px_undistorted, 2 * led_info->led_radius_px_undistorted);
+	}
+
+	return true;
+}
+
+static uint32_t
+get_distance_priority(t_constellation_device_id_t device_id,
+                      t_constellation_device_id_t device_ids_by_distance[XRT_CONSTELLATION_MAX_DEVICES])
+{
+	if (device_ids_by_distance == NULL) {
+		return UINT32_MAX;
+	}
+
+	for (uint32_t i = 0; i < XRT_CONSTELLATION_MAX_DEVICES; i++) {
+		if (device_id == device_ids_by_distance[i]) {
+			return i;
 		}
 	}
+
+	return UINT32_MAX;
 }
 
 /*
  * Exported functions.
  */
 
-void
+bool
 pose_metrics_match_pose_to_blobs(const struct xrt_pose *pose,
                                  struct t_blob *blobs,
                                  int num_blobs,
                                  struct t_constellation_tracker_led_model *led_model,
                                  t_constellation_device_id_t device_id,
+                                 t_constellation_device_id_t device_ids_by_distance[XRT_CONSTELLATION_MAX_DEVICES],
                                  struct camera_model *calib,
                                  struct pose_metrics_blob_match_info *match_info)
 {
-	struct pose_rect *bounds = &match_info->bounds;
 
 	match_info->reprojection_error = 0.0;
 	match_info->matched_blobs = 0;
 	match_info->unmatched_blobs = 0;
 	match_info->degenerate_solution = false;
 
-	get_visible_leds_and_bounds(pose, led_model, calib, match_info->visible_leds, &match_info->num_visible_leds,
-	                            &match_info->bounds);
+	if (!get_visible_leds(pose, led_model, calib, match_info->visible_leds, &match_info->num_visible_leds)) {
+		U_LOG_D("Failed to get visible LEDs");
+		return false;
+	}
+	// No valid bounds, don't try to match to blobs.
+	if (!get_visible_leds_bounds(match_info->visible_leds, match_info->num_visible_leds, &match_info->bounds)) {
+		U_LOG_D("Failed to get LED bounds");
+		return false;
+	}
 
+	uint32_t distance_priority = get_distance_priority(device_id, device_ids_by_distance);
+
+	const struct pose_rect *bounds = &match_info->bounds;
 	LOG_SPEW("Bounding box for pose is %f,%f -> %f,%f", bounds->left, bounds->top, bounds->right, bounds->bottom);
 
 	// Iterate the blobs and see which ones are within the bounding box and have a matching LED
 	bool all_led_ids_matched = true;
 
 	for (int i = 0; i < num_blobs; i++) {
-		struct t_blob *b = blobs + i;
+		struct t_blob *b = &blobs[i];
 		t_constellation_device_id_t led_object_id = b->matched_device_id;
+
+		// Ignore blobs that are outside the pose bounding box
+		if (b->center_undistorted.x < bounds->left || b->center_undistorted.y < bounds->top ||
+		    b->center_undistorted.x > bounds->right || b->center_undistorted.y > bounds->bottom) {
+			continue;
+		}
 
 		// Skip blobs which already have an ID not belonging to this device
 		if (led_object_id != XRT_CONSTELLATION_INVALID_DEVICE_ID && led_object_id != device_id) {
-			continue;
+			uint32_t led_object_distance_priority =
+			    get_distance_priority(led_object_id, device_ids_by_distance);
+
+			// If the LED's current object is closer than this new object, skip this LED
+			if (led_object_distance_priority <= distance_priority) {
+				continue;
+			}
 		}
 
-		// Ignore blobs that are outside the pose bounding box
-		if (b->center.x < bounds->left || b->center.y < bounds->top || b->center.x > bounds->right ||
-		    b->center.y > bounds->bottom) {
-			continue;
-		}
-
-		double sqerror;
-
+		double sqerror = 0.f;
 		int match_led_index = find_best_matching_led(match_info->visible_leds,     //
 		                                             match_info->num_visible_leds, //
 		                                             b,                            //
@@ -335,8 +390,9 @@ pose_metrics_match_pose_to_blobs(const struct xrt_pose *pose,
 			struct t_constellation_tracker_led *match_led = led_info->led;
 			t_constellation_led_id_it led_id = match_led->id;
 			if (b->matched_device_led_id != led_id || b->matched_device_id != device_id) {
-				LOG_SPEW("mismatched LED id %d blob %d (@ %f,%f) has %d/%d", led_id, i, b->center.x,
-				         b->center.y, b->matched_device_id, b->matched_device_led_id);
+				LOG_SPEW("mismatched LED id %d blob %d (@ %f,%f) has %d/%d", led_id, i,
+				         b->center_undistorted.x, b->center_undistorted.y, b->matched_device_id,
+				         b->matched_device_led_id);
 
 				all_led_ids_matched = false;
 			}
@@ -349,23 +405,38 @@ pose_metrics_match_pose_to_blobs(const struct xrt_pose *pose,
 	if (match_info->matched_blobs <= 3) {
 		match_info->degenerate_solution = true;
 	}
+
+	return true;
 }
 
-void
+bool
 pose_metrics_evaluate_pose(struct pose_metrics *score,
                            const struct xrt_pose *pose,
                            struct t_blob *blobs,
                            int num_blobs,
                            struct t_constellation_tracker_led_model *led_model,
                            t_constellation_device_id_t device_id,
+                           t_constellation_device_id_t device_ids_by_distance[XRT_CONSTELLATION_MAX_DEVICES],
                            struct camera_model *calib,
                            struct pose_rect *out_bounds)
 {
-	pose_metrics_evaluate_pose_with_prior(score, pose, false, NULL, NULL, NULL, blobs, num_blobs, led_model,
-	                                      device_id, calib, out_bounds);
+	return pose_metrics_evaluate_pose_with_prior( //
+	    score,                                    //
+	    pose,                                     //
+	    false,                                    //
+	    NULL,                                     //
+	    NULL,                                     //
+	    NULL,                                     //
+	    blobs,                                    //
+	    num_blobs,                                //
+	    led_model,                                //
+	    device_id,                                //
+	    device_ids_by_distance,                   //
+	    calib,                                    //
+	    out_bounds);                              //
 }
 
-void
+bool
 pose_metrics_evaluate_pose_with_prior(struct pose_metrics *score,
                                       const struct xrt_pose *pose,
                                       bool prior_must_match,
@@ -376,6 +447,7 @@ pose_metrics_evaluate_pose_with_prior(struct pose_metrics *score,
                                       int num_blobs,
                                       struct t_constellation_tracker_led_model *led_model,
                                       t_constellation_device_id_t device_id,
+                                      t_constellation_device_id_t device_ids_by_distance[XRT_CONSTELLATION_MAX_DEVICES],
                                       struct camera_model *calib,
                                       struct pose_rect *out_bounds)
 {
@@ -385,9 +457,19 @@ pose_metrics_evaluate_pose_with_prior(struct pose_metrics *score,
 	 * 3. For blobs within the bounding box, see if they match a LED
 	 * 4. Count up the matched LED<->Blob correspondences, and the reprojection error
 	 */
-	struct pose_metrics_blob_match_info blob_match_info;
+	struct pose_metrics_blob_match_info blob_match_info = {0};
 
-	pose_metrics_match_pose_to_blobs(pose, blobs, num_blobs, led_model, device_id, calib, &blob_match_info);
+	if (!pose_metrics_match_pose_to_blobs( //
+	        pose,                          //
+	        blobs,                         //
+	        num_blobs,                     //
+	        led_model,                     //
+	        device_id,                     //
+	        device_ids_by_distance,        //
+	        calib,                         //
+	        &blob_match_info)) {
+		return false;
+	}
 
 	assert(led_model->led_count > 0);
 	assert(num_blobs > 0);
@@ -496,6 +578,8 @@ done:
 	if (out_bounds) {
 		*out_bounds = blob_match_info.bounds;
 	}
+
+	return true;
 }
 
 bool

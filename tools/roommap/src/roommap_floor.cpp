@@ -4,9 +4,11 @@
 #include "roommap_cli.h"
 
 #include "pibridge/anchor/backend.h"
+#include "pibridge/anchor/stage.h"
 #include "pibridge/anchor/rustx.h"
 #include "pibridge/cam/io.h"
 #include "pibridge/cam/rustfmt.h"
+#include "pibridge/ctrl/track/model.h"
 #include "pibridge/ctrl/track/shm.h"
 #include "pibridge/roommap/floor.h"
 #include "pibridge/roommap/live.h"
@@ -14,12 +16,15 @@
 #include "pibridge/roommap/pipeline.h"
 #include "pibridge/roommap/rec.h"
 
+#include <array>
+#include <algorithm>
 #include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
 #include <deque>
 #include <thread>
+#include <unistd.h>
 
 namespace pibridge::roommap::cli {
 
@@ -38,7 +43,7 @@ const char* FLOOR_HELP =
     "pibridge-roommap floor drift   --rec DIR [--window S] [--every N] [--csv FILE]\n"
     "    floor height per window over a recording: the tracker's vertical drift, and the residual with the continuous\n"
     "    floor lock (Follower) simulated causally\n"
-    "pibridge-roommap floor touch   [--name NAME] [--hand left|right] [--bottom M] [--seconds S] [--save]\n"
+    "pibridge-roommap floor touch   [--name NAME] [--hand left|right|any] [--bottom M] [--seconds S] [--take-file F] [--save]\n"
     "    live, read-only: a controller lying still on the floor for 1 s (optical pose + Monado head ring)\n"
     "pibridge-roommap floor set     [--name NAME] (--y Y | --standing EYE_HEIGHT_M)\n"
     "    manual floor (room frame), or from the current head height while standing upright (live head ring)\n"
@@ -437,74 +442,184 @@ R<anchor::HeadRing> ring() {
 R<void> cmd_touch(Args v) {
     TRYV(dir, map_dir(v));
     TRYV(hand_o, opt(v, "--hand"));
-    const std::string hand = hand_o.value_or("right");
+    const std::string hand = hand_o.value_or("any");
     TRYV(bottom, num_f64(v, "--bottom", 0.035));
     TRYV(seconds, num_f64(v, "--seconds", 20.0));
     const bool save = flag(v, "--save");
+    // --take-file PATH: measure when PATH appears (the world's Measure floor button pressed a second time: lay the
+    // controller down, stand up, press again), from the controller that lay still on the floor the last second
+    TRYV(take_file, opt(v, "--take-file"));
     if (auto d = done(v); !d) {
         return d;
     }
-    std::size_t hi;
+    if (take_file) {
+        ::unlink(take_file->c_str());
+    }
+    // which controllers may lie on the floor: one, or either (the world's Measure floor button: the one pressed
+    // with stays in the hand, the other goes on the floor)
+    std::vector<std::size_t> hands;
     if (hand == "left") {
-        hi = 0;
+        hands = {0};
     } else if (hand == "right") {
-        hi = 1;
+        hands = {1};
+    } else if (hand == "any") {
+        hands = {0, 1};
     } else {
-        return std::unexpected("--hand left|right");
+        return std::unexpected("--hand left|right|any");
     }
     const std::string sp = ctrl::track::shm::default_path();
     auto reader = ctrl::track::shm::PoseReader::open(sp);
     if (!reader) {
         return std::unexpected("controller poses (" + sp + "): " + reader.error().text() + " (desk mode with --ctrl-track)");
     }
-    std::printf("Lay the %s controller flat on the floor in view of the headset and let go; keep looking at it.\n",
-                hand.c_str());
+    std::printf("Lay %s flat on the floor in view of the headset and let go; keep looking at it.\n",
+                hand == "any" ? "a controller" : ("the " + hand + " controller").c_str());
+    std::fflush(stdout);
     const auto t0 = std::chrono::steady_clock::now();
-    std::vector<std::pair<std::uint64_t, g::Vec3>> buf;
+    std::array<std::vector<std::pair<std::uint64_t, g::Vec3>>, 2> bufs;
+    std::array<std::uint64_t, 2> last_frame{};
     std::uint32_t pid = 0;
-    std::uint64_t last_frame = 0;
     std::optional<std::pair<std::pair<double, double>, g::Vec3>> result;
-    while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < seconds) {
+    std::string found_hand;
+    std::optional<std::chrono::steady_clock::time_point> take_at; // when the take file appeared
+    // PiBridge (2026-12-06): the hand mode. The take file names the controller whose trigger was pulled (the world
+    // writes "left" / "right"): that controller, held with its ring on the floor, is measured at the press from its
+    // LED model's lowest point (a controller laid down and let go is lost by the tracker and held relative to the
+    // head; a held one stays tracked, and the press needs no aiming at a panel). Empty: the lying-still mode.
+    std::string take_hand;
+    std::array<std::deque<std::pair<std::uint64_t, g::Pose>>, 2> model_hist; // world_from_model per LED frame, 1 s
+    std::optional<std::array<ctrl::track::LedModel, 2>> models;
+    double pitch_deg = 52.0; // pibridge-ctrltrack's aim pitch (DEFAULT_AIM_PITCH_DEG / PIMAX_CTRLTRACK_AIM_PITCH_DEG)
+    if (const auto e = cam::env_os("PIMAX_CTRLTRACK_AIM_PITCH_DEG"); e && !e->empty()) {
+        pitch_deg = std::atof(e->c_str());
+    }
+    const g::Pose aim_from_device{g::rot_x(pitch_deg), {0.0, 0.0, 0.0}};
+    std::string hand_error;
+    while (!result && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < seconds) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (take_file && !take_at && cam::path_exists(*take_file)) {
+            take_at = std::chrono::steady_clock::now();
+            if (const auto b = cam::read_file(*take_file)) {
+                std::string t(b->begin(), b->end());
+                while (!t.empty() && (t.back() == '\n' || t.back() == ' ')) {
+                    t.pop_back();
+                }
+                if (t == "left" || t == "right") {
+                    take_hand = t;
+                }
+            }
+            ::unlink(take_file->c_str());
+            if (!take_hand.empty()) {
+                if (!models) {
+                    auto m = ctrl::track::LedModel::resolve(std::nullopt, std::nullopt, ctrl::track::process_env());
+                    if (!m) {
+                        return std::unexpected("controller LED models: " + m.error());
+                    }
+                    models = m->first;
+                }
+                const std::size_t hi = take_hand == "left" ? 0 : 1;
+                const auto& hist = model_hist[hi];
+                std::vector<double> ys;
+                if (!hist.empty()) {
+                    const std::uint64_t newest = hist.back().first;
+                    for (const auto& [ts, w] : hist) {
+                        if (newest - ts > 300000000ull) {
+                            continue;
+                        }
+                        double lo = 1e9;
+                        for (const auto& led : (*models)[hi].leds) {
+                            lo = std::min(lo, w.apply(led.p)[1]);
+                        }
+                        ys.push_back(lo - 0.004); // the LEDs sit about 4 mm under the ring's surface
+                    }
+                }
+                const auto r = anchor::HeadRing::read(anchor::ring_path());
+                const auto newest_head = r && !hist.empty() ? r->at(hist.back().first, 100000000) : std::nullopt;
+                if (ys.size() < 5 || !newest_head) {
+                    hand_error = "the " + take_hand + " controller had no optical pose at the press (keep it in view)";
+                    break;
+                }
+                std::sort(ys.begin(), ys.end());
+                const double spread = ys.back() - ys.front();
+                if (spread > 0.02) {
+                    hand_error = "the " + take_hand + " controller moved at the press (" + rf::fixed(spread * 100.0, 1) +
+                                 " cm): hold it still on the floor";
+                    break;
+                }
+                if (newest_head->t[1] - ys[ys.size() / 2] < 0.3) {
+                    hand_error = "the " + take_hand + " controller was not on the floor (head " +
+                                 rf::fixed(newest_head->t[1] - ys[ys.size() / 2], 2) + " m above it)";
+                    break;
+                }
+                result = std::pair{std::pair{ys[ys.size() / 2], spread}, newest_head->t};
+                found_hand = take_hand;
+                break;
+            }
+        }
+        if (take_at && std::chrono::steady_clock::now() - *take_at > std::chrono::milliseconds(600)) {
+            break; // no controller lay still on the floor at the press
+        }
         const auto hs = (*reader)->read();
         if (!hs) {
             continue;
         }
-        const auto h = (*hs)[hi];
-        if (h.frame_ns == 0 || h.frame_ns == last_frame) {
-            continue;
-        }
-        last_frame = h.frame_ns;
         const auto r = anchor::HeadRing::read(anchor::ring_path());
         if (!r) {
             continue;
         }
         pid = r->pid;
-        const auto head = r->at(h.frame_ns, 100000000);
-        if (!head) {
-            continue;
-        }
-        const g::Vec3 p = head->apply({static_cast<double>(h.pos[0]), static_cast<double>(h.pos[1]), static_cast<double>(h.pos[2])});
-        buf.emplace_back(h.frame_ns, p);
-        std::erase_if(buf, [&](const std::pair<std::uint64_t, g::Vec3>& x) { return h.frame_ns - x.first > 1000000000ull; });
-        if (buf.size() >= 10 && h.frame_ns - buf[0].first >= 900000000ull && head->t[1] - p[1] > 0.5) {
-            std::vector<g::Vec3> o;
-            for (const auto& x : buf) {
-                o.push_back(x.second);
+        for (const std::size_t hi : hands) {
+            const auto h = (*hs)[hi];
+            if (h.frame_ns == 0 || h.frame_ns == last_frame[hi]) {
+                continue;
             }
-            if (auto x = floor::touch_floor(o, bottom, 0.006)) {
-                result = std::pair{*x, head->t};
-                break;
+            last_frame[hi] = h.frame_ns;
+            const auto head = r->at(h.frame_ns, 100000000);
+            if (!head) {
+                continue;
+            }
+            auto& buf = bufs[hi];
+            const g::Vec3 p =
+                head->apply({static_cast<double>(h.pos[0]), static_cast<double>(h.pos[1]), static_cast<double>(h.pos[2])});
+            {
+                // world_from_model = world_from_head * body_from_aim * aim_from_device (the hand mode)
+                const g::Pose body_from_aim = anchor::from_pq(
+                    {static_cast<double>(h.pos[0]), static_cast<double>(h.pos[1]), static_cast<double>(h.pos[2])},
+                    {static_cast<double>(h.quat[0]), static_cast<double>(h.quat[1]), static_cast<double>(h.quat[2]),
+                     static_cast<double>(h.quat[3])});
+                auto& mh = model_hist[hi];
+                mh.emplace_back(h.frame_ns, head->compose(body_from_aim).compose(aim_from_device));
+                while (!mh.empty() && h.frame_ns - mh.front().first > 1000000000ull) {
+                    mh.pop_front();
+                }
+            }
+            buf.emplace_back(h.frame_ns, p);
+            std::erase_if(buf, [&](const std::pair<std::uint64_t, g::Vec3>& x) { return h.frame_ns - x.first > 1000000000ull; });
+            if ((!take_file || take_at) && buf.size() >= 10 && h.frame_ns - buf[0].first >= 900000000ull &&
+                head->t[1] - p[1] > 0.5) {
+                std::vector<g::Vec3> o;
+                for (const auto& x : buf) {
+                    o.push_back(x.second);
+                }
+                if (auto x = floor::touch_floor(o, bottom, 0.006)) {
+                    result = std::pair{*x, head->t};
+                    found_hand = hi == 0 ? "left" : "right";
+                    break;
+                }
             }
         }
     }
     if (!result) {
-        return std::unexpected("no still controller on the floor within " + rf::fixed(seconds, 0) + " s");
+        if (!hand_error.empty()) {
+            return std::unexpected(hand_error);
+        }
+        return std::unexpected(take_at ? std::string("no controller lay still on the floor in view at the press")
+                                       : "no still controller on the floor within " + rf::fixed(seconds, 0) + " s");
     }
     const auto [ys, head] = *result;
     const auto [y_slam, spread] = ys;
-    std::printf("controller on the floor: floor y %s m in the tracker world (still within %s mm, bottom offset %s mm)\n",
-                rf::fixed(y_slam, 4, true).c_str(), rf::fixed(spread * 1e3, 1).c_str(), rf::fixed(bottom * 1e3, 0).c_str());
+    std::printf("%s controller on the floor: floor y %s m in the tracker world (still within %s mm, bottom offset %s mm)\n",
+                found_hand.c_str(), rf::fixed(y_slam, 4, true).c_str(), rf::fixed(spread * 1e3, 1).c_str(), rf::fixed(bottom * 1e3, 0).c_str());
     std::printf("head is %s m above it now\n", rf::fixed(head[1] - y_slam, 3).c_str());
     const auto fix = session_fix(dir, pid);
     if (!fix) {
@@ -525,6 +640,13 @@ R<void> cmd_touch(Args v) {
         std::printf("map points said %s m, touch %s m (room frame): using %s m\n", rf::fixed(points->y, 4, true).c_str(),
                     rf::fixed(y_room, 4, true).c_str(), rf::fixed(y, 4, true).c_str());
     }
+    if (const auto before = floor::StoredFloor::load(dir)) {
+        // the stored floor this measurement replaces: + = the measured floor is higher (the player was too tall)
+        std::printf("stored floor y %s m (%s, head %s m above it): the measured floor is %s cm %s\n",
+                    rf::fixed(before->y, 4, true).c_str(), floor::source_name(before->source),
+                    rf::fixed(before->head_above_m, 2).c_str(), rf::fixed(std::fabs(y - before->y) * 100.0, 1).c_str(),
+                    y > before->y ? "higher (you were that much too tall)" : "lower (you were that much too short)");
+    }
     if (save) {
         floor::StoredFloor s;
         s.y = y;
@@ -538,6 +660,16 @@ R<void> cmd_touch(Args v) {
             return w;
         }
         std::printf("saved %s\n", cam::path_join(dir, "floor.toml").c_str());
+        // PiBridge (2026-12-06): the Monado backend's STAGE floor is the stage file; rewrite it now so the measured
+        // floor applies in this session (the room setup keeps a touch floor while the map is unchanged).
+        if (anchor::backend_from_env() == anchor::Backend::Monado && cam::path_exists(anchor::stage_path())) {
+            const auto rs = setup::RoomSetup::load(dir);
+            if (auto st = write_stage_file(dir, rs ? &*rs : nullptr); st) {
+                std::printf("stage: %s (applied now)\n", st->c_str());
+            } else {
+                std::printf("the stage was not rewritten: %s\n", st.error().c_str());
+            }
+        }
     }
     return {};
 }
@@ -645,8 +777,15 @@ R<void> cmd_show(Args v) {
         }
         const g::Pose head = it->pose;
         const g::Pose app = off.value_or(g::Pose{g::rot_x(0.0), {0.0, 0.0, 0.0}}).compose(head);
-        std::printf("head now: %s m above Monado's STAGE floor (origin height %s m)\n", rf::fixed(app.t[1] + oh, 3).c_str(),
-                    rf::fixed(oh, 2).c_str());
+        if (const auto st = anchor::read_stage(anchor::stage_path()); st && off) {
+            // the Monado backend with a stage: STAGE's floor is the stage's (the offset output is the room frame)
+            std::printf("head now: %s m above Monado's STAGE floor (the stage of room \"%s\", floor y %s m)\n",
+                        rf::fixed(app.t[1] - st->floor_y, 3).c_str(), st->room.c_str(),
+                        rf::fixed(st->floor_y, 3, true).c_str());
+        } else {
+            std::printf("head now: %s m above Monado's STAGE floor (origin height %s m)\n",
+                        rf::fixed(app.t[1] + oh, 3).c_str(), rf::fixed(oh, 2).c_str());
+        }
         auto f = floor::StoredFloor::load(dir);
         const auto fix = session_fix(dir, r->pid);
         if (f && fix) {
@@ -674,14 +813,10 @@ R<std::pair<Alignment, std::optional<double>>> reloc_offset_hook(const std::stri
     // shift (tens of metres) is double-counted with SteamVR's standing frame and throws the floor into the ceiling, or
     // blows the offset past the 20 m guard. Keep only the relocalisation's own alignment here; write_offset zeroes the
     // vertical for the SteamVR backend (anchor/backend.h: the backend decides, not the ring's writer).
+    // The Monado backend (since 2026-12-06) keeps the floor in the stage file too (write_offset writes it from
+    // floor.toml): the offset is room_from_slam on both backends, never shifted.
     (void)pid;
-    if (anchor::backend_from_env() == anchor::Backend::SteamVr) {
-        return std::pair{a, std::optional<double>{}};
-    }
-    if (auto f = floor::StoredFloor::load(dir)) {
-        const double d = floor::floor_shift(f->y, floor::origin_height(pid));
-        return std::pair{Alignment{a.yaw, {a.t[0], a.t[1] + d, a.t[2]}}, std::optional<double>{d}};
-    }
+    (void)dir;
     return std::pair{a, std::optional<double>{}};
 }
 
@@ -708,6 +843,10 @@ R<void> cmd_follow(Args v) {
     const std::string source = src_o.value_or("broker");
     if (auto d = done(v); !d) {
         return d;
+    }
+    if (anchor::backend_from_env() == anchor::Backend::Monado && anchor::read_stage(anchor::stage_path())) {
+        return std::unexpected("follow moves the offset's vertical, but on the Monado backend the floor is the stage's "
+                               "(pibridge-roommap stage show): use floor detect --save and place the room again");
     }
     const orb::OrbParams orb;
     std::deque<pipeline::PointFrame> frames;

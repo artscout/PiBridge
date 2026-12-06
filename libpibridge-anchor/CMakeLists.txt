@@ -9,6 +9,7 @@ add_library(pibridge_anchor_obj OBJECT
     src/rustx.cpp
     src/world.cpp
     src/config.cpp
+    src/stage.cpp
 )
 target_include_directories(pibridge_anchor_obj PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_include_directories(pibridge_anchor_obj PUBLIC $<TARGET_PROPERTY:pibridge_cam_obj,INTERFACE_INCLUDE_DIRECTORIES>)
@@ -31,7 +32,7 @@ if(PIBRIDGE_BUILD_TESTS)
     set(anchor_test_defs)
     set(anchor_test_libs)
     if(EXISTS "${anchor_monado_dir}/drivers/pimax/pimax_anchor.h")
-        add_library(anchor_monado_side STATIC tests/monado_side.c)
+        add_library(anchor_monado_side STATIC tests/monado_side.c ${anchor_monado_dir}/auxiliary/util/u_recenter.c)
         target_include_directories(anchor_monado_side PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/monado_stub
             ${anchor_monado_dir}/include ${anchor_monado_dir}/auxiliary ${anchor_monado_dir}/drivers/pimax)
         set_target_properties(anchor_monado_side PROPERTIES C_STANDARD 11)

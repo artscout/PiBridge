@@ -136,11 +136,13 @@ MonadoReadiness evaluateMonadoReady(const MonadoInputs& in) {
     return r;
 }
 
-QString steamBlockedWhy(AppTarget t) {
-    if (t == AppTarget::SteamVr) {
+QString steamBlockedWhy(AppTarget t, SteamVrApi api, bool monadoOpenVr) {
+    if (t == AppTarget::SteamVr || monadoOpenVr || api != SteamVrApi::OpenVr) {
         return {};
     }
-    return QStringLiteral("Steam games run through SteamVR; stop \"Monado directly\" on the Development page first.");
+    return QStringLiteral("This game uses the SteamVR API (OpenVR) and there is no OpenVR client for Monado "
+                          "(xrizer, or st-openvr in the Monado build), so it cannot start on Monado; install xrizer "
+                          "or switch the VR backend to SteamVR to play it.");
 }
 
 } // namespace pibridge::app

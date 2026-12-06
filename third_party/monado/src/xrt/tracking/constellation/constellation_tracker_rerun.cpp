@@ -8,12 +8,10 @@
  */
 
 #include "constellation_tracker_rerun.hpp"
-#include "constellation_tracker_rerun_blobwatch.h"
 
 #include "math/m_api.h"
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <format>
 
@@ -24,52 +22,11 @@ using namespace xrt::tracking::constellation;
 // Anonymous namespace for internal functions.
 namespace {
 
-constexpr float kAxisLength = 0.03f;
-constexpr float kBlobRadiusPixels = 3.0f;
-
 /*
  *
  * Helper functions
  *
  */
-
-rerun::components::Translation3D
-toRerunTranslation(const xrt_vec3 &position)
-{
-	return rerun::components::Translation3D(position.x, position.y, position.z);
-}
-
-rerun::Rotation3D
-toRerunRotation(const xrt_quat &orientation)
-{
-	return rerun::Rotation3D(
-	    rerun::datatypes::Quaternion::from_xyzw(orientation.x, orientation.y, orientation.z, orientation.w));
-}
-
-rerun::Transform3D
-toRerunTransform(const xrt_pose &pose, bool from_parent = true)
-{
-	auto transform = rerun::Transform3D()
-	                     .with_translation(toRerunTranslation(pose.position))
-	                     .with_rotation(toRerunRotation(pose.orientation));
-
-	if (from_parent) {
-		transform = std::move(transform).with_relation(rerun::components::TransformRelation::ParentFromChild);
-	}
-
-	return transform;
-}
-
-rerun::components::Color
-matchedBlobColor(t_constellation_device_id_t device_id, float brightness)
-{
-	// Simple deterministic hash for device ID, ensuring device ID is non-zero
-	uint8_t r = (((device_id + 1) * 37) % 127) + 128;
-	uint8_t g = (((device_id + 1) * 57) % 127) + 128;
-	uint8_t b = (((device_id + 1) * 97) % 127) + 128;
-
-	return rerun::components::Color(r, g, b, static_cast<uint8_t>(255 * brightness));
-}
 
 rerun::components::Color
 unmatchedBlobColor(float brightness)
@@ -81,47 +38,6 @@ unmatchedBlobColor(float brightness)
 	return rerun::components::Color(r, g, b, static_cast<uint8_t>(255 * brightness));
 }
 
-rerun::Pinhole
-makePinhole(const t_camera_calibration &calibration)
-{
-	// Construct the 3x3 intrinsic matrix in column-major order.
-	std::array<float, 9> image_from_camera = {
-	    static_cast<float>(calibration.intrinsics[0][0]),
-	    static_cast<float>(calibration.intrinsics[1][0]),
-	    static_cast<float>(calibration.intrinsics[2][0]),
-	    //
-	    static_cast<float>(calibration.intrinsics[0][1]),
-	    static_cast<float>(calibration.intrinsics[1][1]),
-	    static_cast<float>(calibration.intrinsics[2][1]),
-	    //
-	    static_cast<float>(calibration.intrinsics[0][2]),
-	    static_cast<float>(calibration.intrinsics[1][2]),
-	    static_cast<float>(calibration.intrinsics[2][2]),
-	};
-
-	return rerun::Pinhole(rerun::components::PinholeProjection(image_from_camera))
-	    .with_resolution(calibration.image_size_pixels.w, calibration.image_size_pixels.h)
-	    .with_image_plane_distance(0.2f);
-}
-
-rerun::Image
-makeImage(const xrt_frame &frame)
-{
-	// We only support L8 format for now
-	assert(frame.format == XRT_FORMAT_L8);
-
-	std::vector<uint8_t> image_data(frame.width * frame.height);
-	// Copy the frame data into the image_data vector, accounting for stride
-	for (uint32_t y = 0; y < frame.height; ++y) {
-		std::memcpy(&image_data[y * frame.width], &frame.data[y * frame.stride], frame.width);
-	}
-
-	// Create a rerun image from the xrt_frame data.
-	return rerun::Image(
-	    rerun::archetypes::Image::from_grayscale8(std::move(image_data), {frame.width, frame.height})
-	        .with_opacity(0.5f));
-}
-
 /*
  *
  * Common entity names
@@ -129,24 +45,6 @@ makeImage(const xrt_frame &frame)
  */
 
 static constexpr std::string timeline_name = "keyframes";
-
-std::string
-getCameraEntityName(size_t mosaic_idx, size_t camera_idx)
-{
-	return std::format("cameras/{}/{}", mosaic_idx, camera_idx);
-}
-
-std::string
-getWorldEntityName()
-{
-	return "world";
-}
-
-std::string
-getWorldCameraEntityName(size_t mosaic_idx, size_t camera_idx)
-{
-	return std::format("{}/{}", getWorldEntityName(), getCameraEntityName(mosaic_idx, camera_idx));
-}
 
 std::string
 getCameraImageEntityName(size_t mosaic_idx, size_t camera_idx)
@@ -218,7 +116,7 @@ RerunContext::logLedModel(const std::string &entity_name,
 		const t_constellation_tracker_led &led = led_model.leds[i];
 		positions.emplace_back(led.position.x, led.position.y, led.position.z);
 		radii.emplace_back(led.radius_m);
-		colors.emplace_back(matchedBlobColor(device_id, prior ? 0.1f : 1.0f)); // Full brightness for LED model
+		colors.emplace_back(deviceColor(device_id, prior ? 0.1f : 1.0f)); // Full brightness for LED model
 		labels.emplace_back(std::to_string(led.id));
 	}
 
@@ -251,10 +149,12 @@ RerunContext::logBlobSet(const CameraSample &camera_sample)
 		const t_blob &blob = camera_sample.blobs[i];
 		bool matched = (blob.matched_device_id != XRT_CONSTELLATION_INVALID_DEVICE_ID);
 
-		positions.emplace_back(blob.center.x, blob.center.y);
+		// Blobs are offset by 0.5px because in OpenCV distortion integers are pixel centers, but they aren't in
+		// Rerun.
+		positions.emplace_back(blob.center_distorted.x + 0.5f, blob.center_distorted.y + 0.5f);
 		float radius = std::max(std::max(blob.size.x, blob.size.y) * 0.5f, kBlobRadiusPixels);
 		radii.emplace_back(rerun::Radius::ui_points(radius));
-		colors.emplace_back(matched ? matchedBlobColor(blob.matched_device_id, blob.brightness)
+		colors.emplace_back(matched ? deviceColor(blob.matched_device_id, blob.brightness)
 		                            : unmatchedBlobColor(blob.brightness));
 
 		if (matched) {
@@ -322,26 +222,10 @@ RerunContext::logFoundPose(const CameraSample &camera_sample,
                            const FoundDevicePose &found_pose)
 {
 	std::string camera_device_pose_entity = getCameraTrackedDevicePoseEntityName(camera_sample, device->id, false);
-	std::string camera_device_covariance_entity = camera_device_pose_entity + "/covariance";
 
 	const xrt_pose &Tcv_cam_device = found_pose.Tcv_cam_device;
 	this->stream->log(camera_device_pose_entity, toRerunTransform(Tcv_cam_device));
 	this->logLedModel(camera_device_pose_entity, device->id, device->params.led_model, false);
-
-	xrt_vec3 radii;
-	xrt_quat Q_cam_cov;
-	covariancePositionRadius(found_pose.covariance, radii, Q_cam_cov);
-
-	xrt_pose Tcv_device_cov = XRT_POSE_IDENTITY;
-	// Bring the covariance's orientation into camera space
-	math_quat_invert(&Tcv_cam_device.orientation, &Tcv_device_cov.orientation);
-	// Rotate by the covariance's orientation
-	math_quat_rotate(&Tcv_device_cov.orientation, &Q_cam_cov, &Tcv_device_cov.orientation);
-
-	this->stream->log(camera_device_covariance_entity, toRerunTransform(Tcv_device_cov));
-	this->stream->log(
-	    camera_device_covariance_entity,
-	    rerun::archetypes::Ellipsoids3D::from_half_sizes(rerun::components::HalfSize3D(radii.x, radii.y, radii.z)));
 }
 
 /*
@@ -388,6 +272,14 @@ RerunContext::logSample(const ConstellationTracker &tracker, const CameraSample 
 		if (device_state.found_pose.has_value()) {
 			const auto &found_pose = device_state.found_pose.value();
 
+			/*
+			 * Skip this device, it's already been logged. This isn't strictly necessary but it'll save us
+			 * some Rerun bandwidth
+			 */
+			if (found_pose.handled) {
+				continue;
+			}
+
 			this->logFoundPose(camera_sample, device, found_pose);
 		}
 
@@ -431,16 +323,3 @@ RerunContext::logImageFrame(const ConstellationTracker &tracker,
 }
 
 }; // namespace xrt::tracking::constellation
-
-void
-constellation_tracker_rerun_blobwatch_push_frame(struct t_constellation_tracker *tracker,
-                                                 uint32_t mosaic_index,
-                                                 uint32_t camera_index,
-                                                 struct xrt_frame *frame)
-{
-	ConstellationTracker *ct = ConstellationTracker::Get(tracker);
-
-	if (ct->rerun_stream) {
-		ct->rerun_stream->logImageFrame(*ct, mosaic_index, camera_index, *frame);
-	}
-}

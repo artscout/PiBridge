@@ -17,6 +17,7 @@
 #include "util/u_trace_marker.h"
 
 #include "server/ipc_server.h"
+#include "server/ipc_server_handle_helpers.h"
 #include "server/ipc_server_objects.h"
 #include "ipc_server_generated.h"
 #include "xrt/xrt_defines.h"
@@ -40,9 +41,9 @@
  *
  */
 
-#define GET_XTRACK_OR_RETURN(ICS, ID, XTRACK)                                                                          \
+#define GET_XTRACK_OR_RETURN(ICS, IPC_ID, XTRACK)                                                                      \
 	do {                                                                                                           \
-		xrt_result_t xret = ipc_server_objects_get_xtrack_and_validate((ICS), ID, &(XTRACK));                  \
+		xrt_result_t xret = ipc_server_objects_get_xtrack_and_validate((ICS), IPC_ID, &(XTRACK));              \
 		IPC_CHK_AND_RET((ICS)->server, xret, "ipc_server_objects_get_xtrack_and_validate");                    \
 	} while (0)
 
@@ -240,43 +241,13 @@ send_device_inputs(volatile struct ipc_client_state *ics, struct xrt_device *xde
 		IPC_CHK_ALWAYS_RET(ics->server, xret, "ipc_send(inputs)");
 	}
 
-	struct xrt_input filtered[1024];
+	struct xrt_input filtered[1024] = {0};
 	if (ARRAY_SIZE(filtered) < xdev->input_count) {
 		return XRT_ERROR_IPC_FAILURE;
 	}
 
-	for (uint32_t i = 0; i < xdev->input_count; i++) {
-		struct xrt_input *src = &xdev->inputs[i];
-		struct xrt_input *dst = &filtered[i];
-
-		bool blocked = false;
-		switch (XRT_GET_INPUT_TYPE(src->name)) {
-		case XRT_INPUT_TYPE_POSE: //
-			blocked = iob->block_poses && dst->name != XRT_INPUT_GENERIC_HEAD_POSE;
-			break;
-		case XRT_INPUT_TYPE_HAND_TRACKING: //
-			blocked = iob->block_hand_tracking;
-			break;
-		case XRT_INPUT_TYPE_VEC1_ZERO_TO_ONE:
-		case XRT_INPUT_TYPE_VEC1_MINUS_ONE_TO_ONE:
-		case XRT_INPUT_TYPE_VEC2_MINUS_ONE_TO_ONE:
-		case XRT_INPUT_TYPE_VEC3_MINUS_ONE_TO_ONE:
-		case XRT_INPUT_TYPE_BOOLEAN: //
-			blocked = iob->block_inputs;
-			break;
-		// Don't block face or body tracking.
-		case XRT_INPUT_TYPE_BODY_TRACKING:
-		case XRT_INPUT_TYPE_FACE_TRACKING: break;
-		}
-
-		if (blocked) {
-			// Make sure it's zeroed out, and we only zero out what we send.
-			U_ZERO(dst);
-			dst->name = src->name;
-		} else {
-			memcpy(dst, src, sizeof(*dst));
-		}
-	}
+	memcpy(filtered, xdev->inputs, input_size);
+	ipc_server_client_filter_blocked_inputs(ics, filtered, xdev->input_count);
 
 	xret = ipc_send(imc, filtered, input_size);
 	IPC_CHK_ALWAYS_RET(ics->server, xret, "ipc_send(filtered inputs)");
@@ -307,12 +278,8 @@ send_device_outputs(volatile struct ipc_client_state *ics, struct xrt_device *xd
 		return XRT_ERROR_IPC_FAILURE;
 	}
 
-	for (uint32_t i = 0; i < xdev->output_count; i++) {
-		struct xrt_output *dst = &filtered[i];
-		// Make sure it's zeroed out, and we only zero out what we send.
-		U_ZERO(dst);
-		dst->name = xdev->outputs[i].name;
-	}
+	memcpy(filtered, xdev->outputs, output_size);
+	ipc_server_client_filter_blocked_outputs(ics, filtered, xdev->output_count);
 
 	xret = ipc_send(imc, filtered, output_size);
 	IPC_CHK_ALWAYS_RET(ics->server, xret, "ipc_send(filtered outputs)");
@@ -394,6 +361,7 @@ ipc_handle_instance_is_system_available(volatile struct ipc_client_state *ics, b
 
 	struct ipc_server *s = ics->server;
 
+	// No client socket I/O while holding the global state lock.
 	os_mutex_lock(&s->global_state.lock);
 
 	xret = ipc_server_init_system_if_available_locked(s, ics, out_available);
@@ -714,6 +682,10 @@ ipc_handle_space_locate_space(volatile struct ipc_client_state *ics,
 	    out_relation);                      //
 }
 
+/*
+ * Exchanges several messages with the client, so do not hold the global state
+ * lock anywhere in this function.
+ */
 xrt_result_t
 ipc_handle_space_locate_spaces(volatile struct ipc_client_state *ics,
                                uint32_t base_space_id,
@@ -732,8 +704,6 @@ ipc_handle_space_locate_spaces(volatile struct ipc_client_state *ics,
 	struct xrt_space_relation *out_relations = U_TYPED_ARRAY_CALLOC(struct xrt_space_relation, space_count);
 
 	xrt_result_t xret = XRT_SUCCESS;
-
-	os_mutex_lock(&ics->server->global_state.lock);
 
 	uint32_t *space_ids = U_TYPED_ARRAY_CALLOC(uint32_t, space_count);
 
@@ -808,7 +778,6 @@ out_locate_spaces:
 	free(xspaces);
 	free(offsets);
 	free(out_relations);
-	os_mutex_unlock(&ics->server->global_state.lock);
 	return xret;
 }
 
@@ -927,24 +896,24 @@ ipc_handle_space_recenter_local_spaces(volatile struct ipc_client_state *ics)
 
 xrt_result_t
 ipc_handle_space_get_tracking_origin_offset(volatile struct ipc_client_state *ics,
-                                            uint32_t origin_id,
+                                            uint32_t origin_ipc_id,
                                             struct xrt_pose *out_offset)
 {
 	struct xrt_space_overseer *xso = ics->server->xso;
 	struct xrt_tracking_origin *xto = NULL;
-	GET_XTRACK_OR_RETURN(ics, origin_id, xto);
+	GET_XTRACK_OR_RETURN(ics, origin_ipc_id, xto);
 
 	return xrt_space_overseer_get_tracking_origin_offset(xso, xto, out_offset);
 }
 
 xrt_result_t
 ipc_handle_space_set_tracking_origin_offset(volatile struct ipc_client_state *ics,
-                                            uint32_t origin_id,
+                                            uint32_t origin_ipc_id,
                                             const struct xrt_pose *offset)
 {
 	struct xrt_space_overseer *xso = ics->server->xso;
 	struct xrt_tracking_origin *xto = NULL;
-	GET_XTRACK_OR_RETURN(ics, origin_id, xto);
+	GET_XTRACK_OR_RETURN(ics, origin_ipc_id, xto);
 
 	return xrt_space_overseer_set_tracking_origin_offset(xso, xto, offset);
 }
@@ -1384,6 +1353,7 @@ ipc_handle_compositor_layer_sync(volatile struct ipc_client_state *ics,
 	 * Manage shared state.
 	 */
 
+	// No client socket I/O while holding the global state lock.
 	os_mutex_lock(&ics->server->global_state.lock);
 
 	*out_free_slot_id = (ics->server->current_slot_index + 1) % IPC_MAX_SLOTS;
@@ -1438,6 +1408,7 @@ ipc_handle_compositor_layer_sync_with_semaphore(volatile struct ipc_client_state
 	 * Manage shared state.
 	 */
 
+	// No client socket I/O while holding the global state lock.
 	os_mutex_lock(&ics->server->global_state.lock);
 
 	*out_free_slot_id = (ics->server->current_slot_index + 1) % IPC_MAX_SLOTS;
@@ -1516,6 +1487,52 @@ ipc_handle_compositor_set_thread_hint(volatile struct ipc_client_state *ics,
  * Read on every call (apps ask rarely). Another pid, a missing file or a size outside 0.3-50 m: no bounds (the
  * compositor's answer, usually XR_SPACE_BOUNDS_UNAVAILABLE), as before.
  */
+//! PiBridge's room stage (drivers/pimax/pimax_stage.h, the pose-shm driver): its `size <w> <d>` line is the STAGE
+//! bounds of the room setup. <runtime>/pibridge/<PIBRIDGE_BACKEND>/stage (PIBRIDGE_STAGE_FILE); deleted by the driver at
+//! its start, so it is this session's. The pimax-stage-bounds file (below, pid-tagged) stays for the Pimax driver's own
+//! tracking.
+static bool
+pibridge_stage_size(struct xrt_vec2 *out)
+{
+	char path[512];
+	const char *f = getenv("PIBRIDGE_STAGE_FILE");
+	if (f == NULL || f[0] == '\0') {
+		const char *rt = getenv("XDG_RUNTIME_DIR");
+		const char *b = getenv("PIBRIDGE_BACKEND");
+		if (rt == NULL || rt[0] == '\0' || b == NULL || b[0] == '\0') {
+			return false;
+		}
+		snprintf(path, sizeof(path), "%s/pibridge/%s/stage", rt, b);
+		f = path;
+	}
+	FILE *fp = fopen(f, "r");
+	if (fp == NULL) {
+		return false;
+	}
+	char line[256];
+	bool magic = false;
+	float w = 0.0f, d = 0.0f;
+	while (fgets(line, sizeof(line), fp) != NULL) {
+		if (strncmp(line, "pibridge-stage 1", 16) == 0) {
+			magic = true;
+		}
+		(void)sscanf(line, "size %f %f", &w, &d);
+	}
+	fclose(fp);
+	if (!magic || !(w >= 0.3f && w <= 50.0f) || !(d >= 0.3f && d <= 50.0f)) {
+		return false;
+	}
+	static float logged_w = 0.0f, logged_d = 0.0f;
+	if (w != logged_w || d != logged_d) {
+		logged_w = w;
+		logged_d = d;
+		U_LOG_I("PiBridge stage: STAGE bounds %.2f x %.2f m from %s", w, d, f);
+	}
+	out->x = w;
+	out->y = d;
+	return true;
+}
+
 static bool
 pimax_stage_bounds(struct xrt_vec2 *out)
 {
@@ -1570,7 +1587,7 @@ ipc_handle_compositor_get_reference_bounds_rect(volatile struct ipc_client_state
 		return XRT_ERROR_IPC_SESSION_NOT_CREATED;
 	}
 
-	if (reference_space_type == XRT_SPACE_REFERENCE_TYPE_STAGE && pimax_stage_bounds(bounds)) {
+	if (reference_space_type == XRT_SPACE_REFERENCE_TYPE_STAGE && (pibridge_stage_size(bounds) || pimax_stage_bounds(bounds))) {
 		return XRT_SUCCESS;
 	}
 
@@ -1582,7 +1599,10 @@ ipc_handle_system_get_clients(volatile struct ipc_client_state *_ics, struct ipc
 {
 	struct ipc_server *s = _ics->server;
 
-	// Look client list.
+	/*
+	 * Look client list.
+	 * No client socket I/O while holding the global state lock.
+	 */
 	os_mutex_lock(&s->global_state.lock);
 
 	uint32_t count = 0;
@@ -1787,12 +1807,12 @@ ipc_handle_compositor_semaphore_destroy(volatile struct ipc_client_state *ics, u
 xrt_result_t
 ipc_handle_tracking_origin_get_list(volatile struct ipc_client_state *ics, struct ipc_tracking_origin_list *out_list)
 {
-	// Count and collect origin IDs.
+	// Count and collect origin IPC IDs.
 	uint32_t count = 0;
 	for (uint32_t i = 0; i < XRT_SYSTEM_MAX_DEVICES; i++) {
 		struct xrt_tracking_origin *xtrack = ics->objects.xtracks[i];
 		if (xtrack != NULL) {
-			out_list->origins[count].id = i;
+			out_list->origins[count].ipc_id = i;
 			count++;
 		}
 	}
@@ -1804,14 +1824,15 @@ ipc_handle_tracking_origin_get_list(volatile struct ipc_client_state *ics, struc
 
 xrt_result_t
 ipc_handle_tracking_origin_get_info(volatile struct ipc_client_state *ics,
-                                    uint32_t tracking_origin_id,
+                                    uint32_t tracking_origin_ipc_id,
                                     struct ipc_tracking_origin_info *out_info)
 {
-	// Validate the tracking origin ID and get the tracking origin
+	// Validate the tracking origin IPC ID and get the tracking origin
 	struct xrt_tracking_origin *xtrack = NULL;
-	GET_XTRACK_OR_RETURN(ics, tracking_origin_id, xtrack);
+	GET_XTRACK_OR_RETURN(ics, tracking_origin_ipc_id, xtrack);
 
 	// Copy tracking origin info to output
+	out_info->xrt_tracking_origin_id_val = xtrack->id.val;
 	memcpy(out_info->name, xtrack->name, sizeof(out_info->name));
 	out_info->type = xtrack->type;
 	out_info->offset = xtrack->initial_offset;
@@ -1827,7 +1848,7 @@ ipc_handle_tracking_origin_get_info(volatile struct ipc_client_state *ics,
  */
 
 static void
-fill_device_info(struct xrt_device *xdev, uint32_t tracking_origin_id, struct ipc_device_info *out_info)
+fill_device_info(struct xrt_device *xdev, uint32_t tracking_origin_ipc_id, struct ipc_device_info *out_info)
 {
 	// Synchronize the stable device ID to IPC clients.
 	out_info->xrt_device_id_val = xdev->id.val;
@@ -1835,156 +1856,14 @@ fill_device_info(struct xrt_device *xdev, uint32_t tracking_origin_id, struct ip
 	// Fill in basic device info
 	out_info->name = xdev->name;
 	out_info->device_type = xdev->device_type;
-	out_info->tracking_origin_id = tracking_origin_id;
+	out_info->tracking_origin_ipc_id = tracking_origin_ipc_id;
 	memcpy(out_info->str, xdev->str, sizeof(out_info->str));
 	memcpy(out_info->serial, xdev->serial, sizeof(out_info->serial));
 	out_info->supported = xdev->supported;
 
-	// Fill in binding profile count
-	out_info->binding_profile_count = xdev->binding_profile_count;
-
-	// Calculate total input/output pairs across all binding profiles
-	uint32_t total_input_pairs = 0;
-	uint32_t total_output_pairs = 0;
-	for (size_t i = 0; i < xdev->binding_profile_count; i++) {
-		total_input_pairs += xdev->binding_profiles[i].input_count;
-		total_output_pairs += xdev->binding_profiles[i].output_count;
-	}
-	out_info->total_input_pair_count = total_input_pairs;
-	out_info->total_output_pair_count = total_output_pairs;
-
 	// Fill in input/output counts
 	out_info->input_count = xdev->input_count;
 	out_info->output_count = xdev->output_count;
-}
-
-static xrt_result_t
-send_binding_profiles(struct ipc_message_channel *imc,
-                      struct ipc_server *server,
-                      struct xrt_binding_profile *binding_profiles,
-                      uint32_t binding_profile_count)
-{
-	struct ipc_binding_profile_info *profiles = NULL;
-
-	// Early out if there are no pairs.
-	if (binding_profile_count == 0) {
-		return XRT_SUCCESS;
-	}
-
-	// Allocate temporary array for all input pairs.
-	profiles = U_TYPED_ARRAY_CALLOC(struct ipc_binding_profile_info, binding_profile_count);
-	if (profiles == NULL) {
-		IPC_ERROR(server, "Failed to allocate input pairs array");
-		return XRT_ERROR_ALLOCATION;
-	}
-
-	// Send the binding profiles as varlen data.
-	uint32_t current_input_pair_index = 0;
-	uint32_t current_output_pair_index = 0;
-	for (size_t i = 0; i < binding_profile_count; i++) {
-		struct xrt_binding_profile *xbp = &binding_profiles[i];
-		struct ipc_binding_profile_info *ibpi = &profiles[i];
-
-		// Common state.
-		ibpi->name = xbp->name;
-
-		// Input pairs.
-		ibpi->input_count = xbp->input_count;
-		ibpi->first_input_index = xbp->input_count > 0 ? current_input_pair_index : 0;
-		current_input_pair_index += xbp->input_count;
-
-		// Output pairs.
-		ibpi->output_count = xbp->output_count;
-		ibpi->first_output_index = xbp->output_count > 0 ? current_output_pair_index : 0;
-		current_output_pair_index += xbp->output_count;
-	}
-
-	// Send all input pairs in one go.
-	xrt_result_t xret = ipc_send(imc, profiles, sizeof(struct ipc_binding_profile_info) * binding_profile_count);
-	free(profiles);
-	IPC_CHK_AND_RET(server, xret, "ipc_send(binding profile)");
-
-	return XRT_SUCCESS;
-}
-
-static xrt_result_t
-send_binding_input_pairs(struct ipc_message_channel *imc,
-                         struct ipc_server *server,
-                         struct xrt_binding_profile *binding_profiles,
-                         uint32_t binding_profile_count,
-                         uint32_t total_input_pairs)
-{
-	struct xrt_binding_input_pair *input_pairs = NULL;
-
-	// Early out if there are no pairs.
-	if (total_input_pairs == 0) {
-		return XRT_SUCCESS;
-	}
-
-	// Allocate temporary array for all input pairs.
-	input_pairs = U_TYPED_ARRAY_CALLOC(struct xrt_binding_input_pair, total_input_pairs);
-	if (input_pairs == NULL) {
-		IPC_ERROR(server, "Failed to allocate input pairs array");
-		return XRT_ERROR_ALLOCATION;
-	}
-
-	// Copy all input pairs into the temporary array.
-	uint32_t input_offset = 0;
-	for (uint32_t i = 0; i < binding_profile_count; i++) {
-		struct xrt_binding_profile *xbp = &binding_profiles[i];
-		if (xbp->input_count > 0) {
-			size_t size = sizeof(struct xrt_binding_input_pair) * xbp->input_count;
-			memcpy(&input_pairs[input_offset], xbp->inputs, size);
-			input_offset += xbp->input_count;
-		}
-	}
-
-	// Send all input pairs in one go.
-	xrt_result_t xret = ipc_send(imc, input_pairs, sizeof(struct xrt_binding_input_pair) * total_input_pairs);
-	free(input_pairs);
-	IPC_CHK_AND_RET(server, xret, "ipc_send(input pairs)");
-
-	return XRT_SUCCESS;
-}
-
-static xrt_result_t
-send_binding_output_pairs(struct ipc_message_channel *imc,
-                          struct ipc_server *server,
-                          struct xrt_binding_profile *binding_profiles,
-                          uint32_t binding_profile_count,
-                          uint32_t total_output_pairs)
-{
-	struct xrt_binding_output_pair *output_pairs = NULL;
-
-	// Early out if there are no pairs.
-	if (total_output_pairs == 0) {
-		return XRT_SUCCESS;
-	}
-
-	// Allocate temporary array for all output pairs.
-	output_pairs = U_TYPED_ARRAY_CALLOC(struct xrt_binding_output_pair, total_output_pairs);
-	if (output_pairs == NULL) {
-		IPC_ERROR(server, "Failed to allocate output pairs array");
-		return XRT_ERROR_ALLOCATION;
-	}
-
-	// Copy all output pairs into the temporary array.
-	uint32_t output_offset = 0;
-	for (uint32_t i = 0; i < binding_profile_count; i++) {
-		struct xrt_binding_profile *xbp = &binding_profiles[i];
-		if (xbp->output_count > 0) {
-			size_t size = sizeof(struct xrt_binding_output_pair) * xbp->output_count;
-			memcpy(&output_pairs[output_offset], xbp->outputs, size);
-			output_offset += xbp->output_count;
-		}
-	}
-
-	// Send all output pairs in one go.
-	xrt_result_t xret = ipc_send(imc, output_pairs, sizeof(struct xrt_binding_output_pair) * total_output_pairs);
-	free(output_pairs);
-	IPC_CHK_AND_RET(server, xret, "ipc_send(output pairs)");
-
-	return XRT_SUCCESS;
 }
 
 xrt_result_t
@@ -1997,16 +1876,16 @@ ipc_handle_device_get_info(volatile struct ipc_client_state *ics, uint32_t devic
 	struct xrt_device *xdev = NULL;
 	GET_XDEV_OR_RETURN(ics, device_id, xdev);
 
-	// Get tracking origin ID
-	uint32_t tracking_origin_id = UINT32_MAX;
-	xret = ipc_server_objects_get_xtrack_id_or_add(ics, xdev->tracking_origin, &tracking_origin_id);
-	IPC_CHK_AND_RET(ics->server, xret, "ipc_server_objects_get_xtrack_id_or_add");
+	// Get tracking origin IPC ID
+	uint32_t tracking_origin_ipc_id = UINT32_MAX;
+	xret = ipc_server_objects_get_xtrack_ipc_id_or_add(ics, xdev->tracking_origin, &tracking_origin_ipc_id);
+	IPC_CHK_AND_RET(ics->server, xret, "ipc_server_objects_get_xtrack_ipc_id_or_add");
 
 	// Reply structure.
 	struct ipc_device_get_info_reply reply = XRT_STRUCT_INIT;
 
 	// Use helper to fill device info
-	fill_device_info(xdev, tracking_origin_id, &reply.info);
+	fill_device_info(xdev, tracking_origin_ipc_id, &reply.info);
 
 	// Send the device info.
 	xret = ipc_send(imc, &reply, sizeof(reply));
@@ -2036,32 +1915,6 @@ ipc_handle_device_get_info(volatile struct ipc_client_state *ics, uint32_t devic
 		IPC_CHK_AND_RET(ics->server, xret, "ipc_send(output names)");
 	}
 
-	// Send all profiles in one go.
-	xret = send_binding_profiles(     //
-	    imc,                          //
-	    ics->server,                  //
-	    xdev->binding_profiles,       //
-	    xdev->binding_profile_count); //
-	IPC_CHK_AND_RET(ics->server, xret, "send_binding_profiles");
-
-	// Send all input pairs in one go.
-	xret = send_binding_input_pairs(        //
-	    imc,                                //
-	    ics->server,                        //
-	    xdev->binding_profiles,             //
-	    xdev->binding_profile_count,        //
-	    reply.info.total_input_pair_count); //
-	IPC_CHK_AND_RET(ics->server, xret, "send_binding_input_pairs");
-
-	// Send all output pairs in one go.
-	xret = send_binding_output_pairs(        //
-	    imc,                                 //
-	    ics->server,                         //
-	    xdev->binding_profiles,              //
-	    xdev->binding_profile_count,         //
-	    reply.info.total_output_pair_count); //
-	IPC_CHK_AND_RET(ics->server, xret, "send_binding_output_pairs");
-
 	return XRT_SUCCESS;
 }
 
@@ -2075,13 +1928,13 @@ ipc_handle_device_get_info_no_arrays(volatile struct ipc_client_state *ics,
 
 	GET_XDEV_OR_RETURN(ics, device_id, xdev);
 
-	// Get tracking origin ID
-	uint32_t tracking_origin_id = UINT32_MAX;
-	xret = ipc_server_objects_get_xtrack_id_or_add(ics, xdev->tracking_origin, &tracking_origin_id);
-	IPC_CHK_AND_RET(ics->server, xret, "ipc_server_objects_get_xtrack_id_or_add");
+	// Get tracking origin IPC ID
+	uint32_t tracking_origin_ipc_id = UINT32_MAX;
+	xret = ipc_server_objects_get_xtrack_ipc_id_or_add(ics, xdev->tracking_origin, &tracking_origin_ipc_id);
+	IPC_CHK_AND_RET(ics->server, xret, "ipc_server_objects_get_xtrack_ipc_id_or_add");
 
 	// Use helper to fill device info
-	fill_device_info(xdev, tracking_origin_id, out_info);
+	fill_device_info(xdev, tracking_origin_ipc_id, out_info);
 
 	return XRT_SUCCESS;
 }
@@ -2491,6 +2344,9 @@ ipc_handle_device_set_output(volatile struct ipc_client_state *ics,
                              enum xrt_output_name name,
                              const struct xrt_output_value *value)
 {
+	xrt_result_t xret = ipc_server_validate_output_value(ics, value);
+	IPC_CHK_AND_RET(ics->server, xret, "ipc_server_validate_output_value");
+
 	if (ics->client_state.io_blocks.block_outputs) {
 		return XRT_SUCCESS;
 	}
@@ -2504,6 +2360,10 @@ ipc_handle_device_set_output(volatile struct ipc_client_state *ics,
 	return xrt_device_set_output(xdev, name, value);
 }
 
+/*
+ * Exchanges several messages with the client, so only hold the global state
+ * lock around the device call, never across the client socket I/O.
+ */
 xrt_result_t
 ipc_handle_device_set_haptic_output(volatile struct ipc_client_state *ics,
                                     uint32_t id,
@@ -2511,10 +2371,6 @@ ipc_handle_device_set_haptic_output(volatile struct ipc_client_state *ics,
                                     const struct ipc_pcm_haptic_buffer *buffer)
 {
 	IPC_TRACE_MARKER();
-
-	if (ics->client_state.io_blocks.block_outputs) {
-		return XRT_SUCCESS;
-	}
 
 	struct ipc_message_channel *imc = (struct ipc_message_channel *)&ics->imc;
 	struct ipc_server *s = ics->server;
@@ -2526,7 +2382,8 @@ ipc_handle_device_set_haptic_output(volatile struct ipc_client_state *ics,
 	struct xrt_device *xdev = NULL;
 	GET_XDEV_OR_RETURN(ics, device_id, xdev);
 
-	os_mutex_lock(&ics->server->global_state.lock);
+	xret = ipc_server_validate_pcm_haptic_buffer(ics, buffer);
+	IPC_CHK_AND_RET(s, xret, "ipc_server_validate_pcm_haptic_buffer");
 
 	float *samples = U_TYPED_ARRAY_CALLOC(float, buffer->num_samples);
 
@@ -2550,21 +2407,30 @@ ipc_handle_device_set_haptic_output(volatile struct ipc_client_state *ics,
 		goto set_haptic_output_end;
 	}
 
-	uint32_t samples_consumed;
-	struct xrt_output_value value = {
-	    .type = XRT_OUTPUT_VALUE_TYPE_PCM_VIBRATION,
-	    .pcm_vibration =
-	        {
-	            .append = buffer->append,
-	            .buffer_size = buffer->num_samples,
-	            .sample_rate = buffer->sample_rate,
-	            .samples_consumed = &samples_consumed,
-	            .buffer = samples,
-	        },
-	};
+	uint32_t samples_consumed = 0;
 
-	// Set the output.
-	xrt_device_set_output(xdev, name, &value);
+	// Serializes PCM output across clients. No client socket I/O while holding the global state lock.
+	os_mutex_lock(&ics->server->global_state.lock);
+
+	// Blocked outputs still take the PCM. The device is not asked to play it.
+	if (!ics->client_state.io_blocks.block_outputs) {
+		struct xrt_output_value value = {
+		    .type = XRT_OUTPUT_VALUE_TYPE_PCM_VIBRATION,
+		    .pcm_vibration =
+		        {
+		            .append = buffer->append,
+		            .buffer_size = buffer->num_samples,
+		            .sample_rate = buffer->sample_rate,
+		            .samples_consumed = &samples_consumed,
+		            .buffer = samples,
+		        },
+		};
+
+		// Set the output.
+		xrt_device_set_output(xdev, name, &value);
+	}
+
+	os_mutex_unlock(&ics->server->global_state.lock);
 
 	xret = ipc_send(imc, &samples_consumed, sizeof samples_consumed);
 	if (xret != XRT_SUCCESS) {
@@ -2575,8 +2441,6 @@ ipc_handle_device_set_haptic_output(volatile struct ipc_client_state *ics,
 	xret = XRT_SUCCESS;
 
 set_haptic_output_end:
-	os_mutex_unlock(&ics->server->global_state.lock);
-
 	free(samples);
 
 	return xret;
@@ -2636,10 +2500,13 @@ ipc_handle_device_get_visibility_mask(volatile struct ipc_client_state *ics,
 		goto out_free;
 	}
 
-	xret = ipc_send(imc, mask, reply.mask_size);
-	if (xret != XRT_SUCCESS) {
-		IPC_ERROR(s, "Failed to send mask");
-		goto out_free;
+	// A zero-length Windows WriteFile is a message. Send the mask only when it has bytes.
+	if (reply.mask_size != 0) {
+		xret = ipc_send(imc, mask, reply.mask_size);
+		if (xret != XRT_SUCCESS) {
+			IPC_ERROR(s, "Failed to send mask");
+			goto out_free;
+		}
 	}
 
 out_free:

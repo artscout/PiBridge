@@ -13,6 +13,7 @@
 #include "util/u_device.h"
 #include "util/u_var.h"
 #include "util/u_debug.h"
+#include "util/u_tracking_origin.h"
 #include "math/m_space.h"
 #include "math/m_api.h"
 #include "util/u_time.h"
@@ -204,7 +205,7 @@ leap_input_loop(void *ptr_to_xdev)
 	Leap::Controller LeapController;
 	os_nanosleep(U_1_000_000_000 * 0.01);
 	// sleep for an arbitrary amount of time so that Leap::Controller can initialize and connect to the service.
-	float start = (float)os_monotonic_get_ns() / (float)U_1_000_000_000;
+	float start = (float)os_monotonic_get_ns() / (float)U_TIME_1S_IN_NS;
 	// would be nice to do this only if we're not building release ^^. don't know how to do that though.
 
 	for (int i = 0; i < num_tries; i++) {
@@ -228,10 +229,10 @@ leap_input_loop(void *ptr_to_xdev)
 			          "Retrying (%i / %i)",
 			          i, num_tries);
 		}
-		os_nanosleep(U_1_000_000_000 * retry_sleep_time); // 1 second * retry_sleep_time
+		os_nanosleep(U_TIME_1S_IN_NS * retry_sleep_time); // 1 second * retry_sleep_time
 	}
 
-	ULV2_DEBUG(ulv2d, "Waited %f seconds", ((float)os_monotonic_get_ns() / (float)U_1_000_000_000) - start);
+	ULV2_DEBUG(ulv2d, "Waited %f seconds", ((float)os_monotonic_get_ns() / (float)U_TIME_1S_IN_NS) - start);
 
 	bool hmdpolicyset = false;
 
@@ -264,7 +265,7 @@ leap_input_loop(void *ptr_to_xdev)
 			ULV2_DEBUG(ulv2d, "HMD policy set.");
 			break;
 		}
-		os_nanosleep(U_1_000_000_000 * retry_sleep_time); // 1 second * retry_sleep_time
+		os_nanosleep(U_TIME_1S_IN_NS * retry_sleep_time); // 1 second * retry_sleep_time
 	}
 	ULV2_TRACE(ulv2d, "thread OK\n");
 	ulv2d->our_thread_status = THREAD_OK;
@@ -385,9 +386,7 @@ ulv2_create_device(struct xrt_device **out_xdev)
 	os_thread_helper_start(&ulv2d->leap_loop_oth, (&leap_input_loop), (void *)&ulv2d->base);
 
 	ulv2d->base.tracking_origin = &ulv2d->tracking_origin;
-	ulv2d->base.tracking_origin->type = XRT_TRACKING_TYPE_OTHER;
-
-	math_pose_identity(&ulv2d->base.tracking_origin->initial_offset);
+	u_tracking_origin_init(ulv2d->base.tracking_origin, XRT_TRACKING_TYPE_OTHER, "Ultraleap v2 Tracking");
 
 	ulv2d->log_level = debug_get_log_option_ulv2_log();
 
