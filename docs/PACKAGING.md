@@ -115,7 +115,7 @@ sudo apt install pkg-config python3 glslang-tools libopencv-dev libeigen3-dev li
 # binary .debs (run heavy build nicely):
 cd ~/gamedev/pibridge
 DEB_BUILD_OPTIONS="parallel=8" nice -n 19 dpkg-buildpackage -us -uc -b
-# -> ../pibridge_2.1.1_amd64.deb, ../pibridge-monado_2.1.1_amd64.deb
+# -> ../pibridge_3.0.0_amd64.deb, ../pibridge-monado_3.0.0_amd64.deb
 ```
 
 `debuild -b -us -uc` works the same. Inspect with `dpkg -c ../pibridge_*.deb ../pibridge-monado_*.deb`. The version
@@ -127,7 +127,7 @@ The format is `3.0 (native)`, so a source package can be produced for others to
 build on Debian/Ubuntu:
 
 ```sh
-dpkg-buildpackage -us -uc -S     # -> ../pibridge_2.1.1.dsc + .tar.xz
+dpkg-buildpackage -us -uc -S     # -> ../pibridge_3.0.0.dsc + .tar.xz
 ```
 
 (`debian/source/options` keeps the tarball lean — no `build*/`, `.git`, caches

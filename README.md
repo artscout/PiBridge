@@ -20,7 +20,7 @@ VR runs on one of two backends, chosen on the Dashboard:
 Quad views (eye-tracked foveated rendering for Vulkan games) come from PiBridge's own OpenXR layer in `quadviews/`,
 built and installed with the app.
 
-**Status: stable release (2.1).** Lighthouse and inside-out tracking, the display, eye tracking and the room setup are
+**Status: stable release (3.0).** Lighthouse and inside-out tracking, the display, eye tracking and the room setup are
 in daily use on one PC with two headsets (Pimax Crystal Super micro-OLED, with the Lighthouse faceplate and without
 it, and the original Pimax Crystal in both its tracking modes; RTX 5090, Ubuntu 26.04). Other GPUs and distributions
 are untested; what is still being measured is marked as such in the status tables below.
@@ -57,7 +57,9 @@ findings back to omarchyvr.
 
 The Monado backend runs on [Monado](https://monado.freedesktop.org/) by Collabora and the Monado contributors (BSL-1.0):
 PiBridge's fork in `third_party/monado` builds on omarchyvr's Monado fork and its Pimax driver. PiBridge World runs on
-[Godot](https://godotengine.org/) (MIT), which you download yourself.
+[Godot](https://godotengine.org/) (MIT), which you download yourself. Steam games made for SteamVR run on it through
+[xrizer](https://github.com/Supreeeme/xrizer) by its contributors (GPL-3.0-or-later; in `third_party/xrizer`, a
+separate library the games load).
 
 Also credited: [CustomHeadsetOpenVR](https://github.com/sboys3/CustomHeadsetOpenVR) by sboys3, the SteamVR display
 driver that PiBridge's setup uses (our Linux patches are in `patches/chovr/`), and mbucchia's
@@ -104,6 +106,7 @@ bytes we derive from it, never the recording.
 | Quad views | works | the layer in `quadviews/` (built with PiBridge) and the Performance page; under Monado the focus area follows the gaze through Monado's quad views |
 | SteamVR device status | works | controllers, battery, base stations |
 | Apps page | works | Steam games and your own programs; own apps wait until SteamVR is ready |
+| Steam games on Monado | works for OpenXR games; SteamVR (OpenVR) games through xrizer: VRChat tested, Half-Life: Alyx hangs at a new game | without SteamVR: OpenXR games find Monado as the system runtime, OpenVR games load xrizer (`third_party/xrizer`, GPL-3.0-or-later, built with PiBridge), which PiBridge puts in place for the session; PiBridge World finds the Steam games and keeps the list; [docs/app.md](docs/app.md) |
 | SteamVR dashboard panel | works (tested in a headset) | `pibridge-overlay`: an in-VR panel with Room setup, quick room setup and one record button (START/STOP recording), toggled from Dashboard → Quick settings; [docs/OVERLAY.md](docs/OVERLAY.md) |
 | Room setup | works (tested in a headset) | `pibridge-roomsetup` (in the headset, port of ZoneTweak) and the Room page; SteamVR's chaperone file |
 | Video recording | works | `pibridge-record` into NVENC/CPU mp4: under SteamVR from a Vulkan capture layer (`tools/record-layer`) in SteamVR's compositor, under Monado from a tap in our Monado's compositor; Dashboard Record card, the overlays, PiBridge World; [docs/record.md](docs/record.md) |
@@ -176,7 +179,7 @@ own tracking, measured against Pimax's engines running beside it on the same fra
 From the packages (`pibridge` and, for the Monado backend, `pibridge-monado`; built with `dpkg-buildpackage`,
 [docs/PACKAGING.md](docs/PACKAGING.md)):
 ```
-sudo apt install ./pibridge_2.1.1_amd64.deb ./pibridge-monado_2.1.1_amd64.deb
+sudo apt install ./pibridge_3.0.0_amd64.deb ./pibridge-monado_3.0.0_amd64.deb
 systemctl --user daemon-reload && systemctl --user start pibridge-keepalived pibridge-eyed
 pibridge
 ```
