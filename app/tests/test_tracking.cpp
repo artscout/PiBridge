@@ -277,6 +277,35 @@ TEST(env_of_the_recommended_settings) {
     CHECK(has(monadoEnv(s, QStringLiteral("/r/x")), "PIMAX_SLAM_RECORD=/r/x"));
 }
 
+TEST(render_resolution_reaches_monado_in_every_mode) {
+    CHECK(monadoScalePercent(1.0) == 140); // the page's 100 %: Monado's own default
+    CHECK(monadoScalePercent(0.75) == 105 && monadoScalePercent(0.5) == 70);
+    CHECK(monadoScalePercent(1.42) == 199 && monadoScalePercent(1.43) == 200 && monadoScalePercent(2.0) == 200);
+
+    RecSetup legacy = fakeRecSetup(QStringLiteral("/r"));
+    legacy.backend = VrBackend::Monado;
+    RecSetup head = legacy, lh = legacy, og = legacy;
+    head.monadoHeadtrack = true;
+    lh.monadoLighthouse = true;
+    og.monadoCrystalOg = true;
+    const std::pair<RecSetup, const char*> modes[] = {{legacy, "XRT_BUILDER=legacy"},
+                                                      {head, "XRT_BUILDER=pibridge_og"},
+                                                      {lh, "XRT_BUILDER=pibridge_lh"},
+                                                      {og, "PIMAX_MODEL=crystal-og"}};
+    for (const auto& [mode, mark] : modes) {
+        RecSetup s = mode;
+        const QStringList def = buildIoEnv(IoSettings::recommended(), s, 90, {}, {}).monado;
+        CHECK(has(def, mark) && has(def, "XRT_COMPOSITOR_SCALE_PERCENTAGE=140"));
+        s.renderMultiplier = 0.75;
+        // rec_env comes after it and so wins
+        s.extraEnv = {QStringLiteral("XRT_COMPOSITOR_SCALE_PERCENTAGE=90")};
+        const IoSessionEnv e = buildIoEnv(IoSettings::recommended(), s, 90, {}, {});
+        CHECK(has(e.monado, "XRT_COMPOSITOR_SCALE_PERCENTAGE=105"));
+        CHECK(e.monado.last() == s.extraEnv.last());
+        CHECK(!has(e.driver, "XRT_COMPOSITOR_SCALE_PERCENTAGE=105")); // not SteamVR's driver settings
+    }
+}
+
 TEST(env_follows_every_switch) {
     RecSetup s = fakeRecSetup(QStringLiteral("/r"));
     s.io.slamEngine = SlamEngine::Basalt;

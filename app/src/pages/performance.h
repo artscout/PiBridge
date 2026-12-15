@@ -62,6 +62,7 @@ private:
     void chovrEdited();        // a control changed: mark the page dirty (does NOT write to disk)
     void applyChovr();         // OK: write chovrRoot_ to settings.json and clear the dirty flag
     void setChovrDirty(bool dirty);
+    void updateBackend();      // what the CHOVR controls do on the current VR backend (Monado / SteamVR)
 
     qv::Settings s_;
     bool loading_ = false;
@@ -94,6 +95,8 @@ private:
     bool chovrDirty_ = false;
     pibridge::ui::SliderRow* renderQuality_ = nullptr;  // generalHeadset.renderResolutionMultiplierX/Y
     pibridge::ui::Toggle* hiddenArea_ = nullptr;        // generalHeadset.hiddenArea.enable
+    QLabel* renderNote_ = nullptr;                      // Monado only: the size it renders at, and when
+    QLabel* hiddenNote_ = nullptr;                      // Monado only: why the toggle is off limits
     QPushButton* chovrOk_ = nullptr;
     QPushButton* chovrCancel_ = nullptr;
 };

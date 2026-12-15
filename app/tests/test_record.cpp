@@ -223,6 +223,12 @@ TEST(setup_lookup_order) {
     CHECK(s.recordingsDir == env.home + QStringLiteral("/recs"));
     CHECK((s.extraEnv == QStringList{QStringLiteral("PIMAX_LOG=debug"), QStringLiteral("FOO=1")}));
     CHECK(s.camDevice.isEmpty() && s.camDeviceFromConf);
+
+    // the Performance page's render resolution, from CustomHeadsetOpenVR's settings beside PiBridge's folder
+    CHECK(s.renderMultiplier == 1.0);
+    writeAll(env.home + QStringLiteral("/.config/CustomHeadset/settings.json"),
+             R"({"generalHeadset":{"renderResolutionMultiplierX":0.75,"renderResolutionMultiplierY":0.75}})");
+    CHECK(resolveRecSetup(conf, env).renderMultiplier == 0.75);
 }
 
 TEST(developer_switches_become_environment_words_ahead_of_rec_env) {

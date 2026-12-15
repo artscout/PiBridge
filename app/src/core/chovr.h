@@ -35,6 +35,12 @@ bool chovrEnableCrystalOg(const QString& settingsFile, bool* changed = nullptr);
 int chovrCrystalRefresh(const QString& settingsFile);
 bool chovrSetCrystalRefresh(const QString& settingsFile, int hz);
 
+// The render resolution multiplier (1.0 = 100 %) of the Performance page's "Render resolution":
+// generalHeadset.renderResolutionMultiplierX (the page keeps X and Y the same). CustomHeadsetOpenVR reads it itself; on
+// the Monado backend PiBridge hands it to monado-service (core/inside_out.h monadoScalePercent). 1.0 when the file or the
+// key is missing or is no positive number.
+double chovrRenderMultiplier(const QString& settingsFile);
+
 // Both: the Lighthouse/SteamVR mode with CustomHeadsetOpenVR as the headset's driver.
 bool chovrActive(const QString& vrpathFile, const QString& settingsFile);
 

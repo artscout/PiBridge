@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "rec_setup.h"
 
+#include "chovr.h"
+
 #include "dev_options.h"
 
 #include <QDateTime>
@@ -316,6 +318,8 @@ RecSetup resolveRecSetup(const Conf& conf, const RecEnv& env) {
     s.lhStageSaved = vrBackendRoomsDir(VrBackend::Monado, h) + QLatin1Char('/') +
                      roomName(conf) + QStringLiteral("/lh-stage");
     s.refreshHz = conf.refreshHz();
+    // beside PiBridge's own folder in $XDG_CONFIG_HOME, as chovrSettingsFile()
+    s.renderMultiplier = chovrRenderMultiplier(QDir::cleanPath(env.configDir + QStringLiteral("/../CustomHeadset/settings.json")));
     {
         bool ok = false;
         const double ipd = conf.value(reckey::kIpdMm, QString()).trimmed().toDouble(&ok);

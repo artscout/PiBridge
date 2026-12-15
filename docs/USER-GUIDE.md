@@ -179,7 +179,8 @@ Render quality and foveated rendering (quad views).
 - **SETTINGS FOR**: all games, or a single game's profile. **ADD GAME...** and **REMOVE** manage the profiles,
   **RESTORE DEFAULT** goes back to the defaults.
 - **Render & display performance**: **RENDER RESOLUTION** and **HIDE HIDDEN AREA MASK**, with **SAVE** and
-  **REVERT**.
+  **REVERT**. On the Monado backend the render resolution is read when VR starts (100 % there is 140 % of the panel per
+  axis, and settings above 143 % change nothing), and the hidden area switch is SteamVR only.
 - **Quadview foveated rendering**: draws the middle of your view at full detail and the edges at lower detail, which
   saves a lot of GPU work. With eye tracking on, the sharp area follows your eyes; without it, it sits in the middle.
   - An on/off switch and a **QUADVIEW PRESET** (Custom, Performance, Balanced, Quality, Extreme).

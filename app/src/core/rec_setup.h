@@ -141,6 +141,7 @@ struct RecSetup {
     QString roomName;             // io_room, default "home" (core/roommap_link.h)
     bool roomSaved = false;       // that room has a saved map: the session starts pibridge-roommap auto
     int refreshHz = 90;           // refresh_hz (PIMAX_FPS)
+    double renderMultiplier = 1.0; // the Performance page's render resolution (core/chovr.h chovrRenderMultiplier)
     int camFps = 60;              // io_cam_fps (broker --fps): 50 or 60; the firmware halves it per type, so 60 -> 30 Hz
                                   // controller-LED optics (and 30 Hz tracking), 50 -> 25 Hz
     double ipdMm = reckey::kIpdDefaultMm; // ipd_mm (OXR_DEBUG_IPD_MM)

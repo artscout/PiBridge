@@ -164,6 +164,16 @@ bool chovrEnableCrystalOg(const QString& settingsFile, bool* changed) {
     return true;
 }
 
+double chovrRenderMultiplier(const QString& settingsFile) {
+    bool ok = false;
+    const QJsonObject root = readObject(settingsFile, &ok);
+    const double m = root.value(QStringLiteral("generalHeadset"))
+                         .toObject()
+                         .value(QStringLiteral("renderResolutionMultiplierX"))
+                         .toDouble(1.0);
+    return m > 0.0 ? m : 1.0;
+}
+
 int chovrCrystalRefresh(const QString& settingsFile) {
     bool ok = false;
     const QJsonObject root = readObject(settingsFile, &ok);

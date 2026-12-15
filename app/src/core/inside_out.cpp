@@ -294,6 +294,14 @@ bool oursWithPimaxHead(const RecSetup& s) {
            s.winCtrlModels && s.io.ctrlEngine == CtrlEngine::Ours;
 }
 
+int monadoScalePercent(double multiplier) {
+    return static_cast<int>(std::lround(std::clamp(multiplier * kMonadoScaleDefault, 10.0, double(kMonadoScaleMax))));
+}
+
+static QString monadoScaleWord(const RecSetup& s) {
+    return QStringLiteral("XRT_COMPOSITOR_SCALE_PERCENTAGE=%1").arg(monadoScalePercent(s.renderMultiplier));
+}
+
 IoSessionEnv buildIoEnv(const IoSettings& io, const RecSetup& s, int refreshHz, const QString& slamConfig,
                         const QString& recordDir, const QString& driverEnvFile, const QString& preload) {
     IoSessionEnv e;
@@ -458,6 +466,7 @@ IoSessionEnv buildIoEnv(const IoSettings& io, const RecSetup& s, int refreshHz, 
              << QStringLiteral("XRT_COMPOSITOR_WAYLAND_CONNECTOR=") + s.connector
              << QStringLiteral("XRT_COMPOSITOR_FORCE_NVIDIA=0") << QStringLiteral("XRT_COMPOSITOR_LOG=info")
              << QStringLiteral("XRT_NO_STDIN=1") << QStringLiteral("IPC_IGNORE_VERSION=1");
+    e.monado << monadoScaleWord(s);
     // the video recorder's tap (comp_recorder.c; idle cost: one poll every 0.5 s), at the ring pibridge-record creates
     e.monado << QStringLiteral("PIMAX_RECORD=1") << QStringLiteral("PIMAX_RECORD_SHM=") + recordShmPath();
     if (!recordDir.isEmpty()) {
@@ -524,6 +533,7 @@ IoSessionEnv buildMonadoLighthouseEnv(const RecSetup& s, int refreshHz) {
              << QStringLiteral("XRT_COMPOSITOR_WAYLAND_CONNECTOR=") + s.connector
              << QStringLiteral("XRT_COMPOSITOR_FORCE_NVIDIA=0") << QStringLiteral("XRT_COMPOSITOR_LOG=info")
              << QStringLiteral("XRT_NO_STDIN=1") << QStringLiteral("IPC_IGNORE_VERSION=1");
+    e.monado << monadoScaleWord(s);
     e.monado << QStringLiteral("PIMAX_RECORD=1") << QStringLiteral("PIMAX_RECORD_SHM=") + recordShmPath();
     e.monado << s.extraEnv;
     e.driver << s.extraEnv;
@@ -568,6 +578,7 @@ IoSessionEnv buildMonadoHeadtrackEnv(const IoSessionEnv& generic, const RecSetup
              << QStringLiteral("XRT_COMPOSITOR_WAYLAND_CONNECTOR=") + s.connector
              << QStringLiteral("XRT_COMPOSITOR_FORCE_NVIDIA=0") << QStringLiteral("XRT_COMPOSITOR_LOG=info")
              << QStringLiteral("XRT_NO_STDIN=1") << QStringLiteral("IPC_IGNORE_VERSION=1");
+    e.monado << monadoScaleWord(s);
     e.monado << QStringLiteral("PIMAX_RECORD=1") << QStringLiteral("PIMAX_RECORD_SHM=") + recordShmPath();
     e.monado << s.extraEnv;
     e.driver << s.extraEnv;
@@ -599,6 +610,7 @@ IoSessionEnv buildMonadoCrystalOgEnv(const RecSetup& s, int refreshHz) {
              << QStringLiteral("XRT_COMPOSITOR_WAYLAND_CONNECTOR=") + s.connector
              << QStringLiteral("XRT_COMPOSITOR_FORCE_NVIDIA=0") << QStringLiteral("XRT_COMPOSITOR_LOG=info")
              << QStringLiteral("XRT_NO_STDIN=1") << QStringLiteral("IPC_IGNORE_VERSION=1");
+    e.monado << monadoScaleWord(s);
     e.monado << QStringLiteral("PIMAX_RECORD=1") << QStringLiteral("PIMAX_RECORD_SHM=") + recordShmPath();
     e.monado << s.extraEnv;
     e.driver << s.extraEnv;

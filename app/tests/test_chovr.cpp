@@ -99,4 +99,20 @@ TEST(gui_lookup_order_and_start) {
     CHECK(r.calls.size() == 1 && r.calls[0].program == build && r.calls[0].args.isEmpty() && r.calls[0].detached);
 }
 
+TEST(render_multiplier_from_the_settings_file) {
+    QTemporaryDir t;
+    const QString s = t.path() + QStringLiteral("/settings.json");
+    CHECK(chovrRenderMultiplier(s) == 1.0); // missing
+    writeAll(s, "{");
+    CHECK(chovrRenderMultiplier(s) == 1.0); // broken
+    writeAll(s, R"({"generalHeadset":{"blackLevel":0}})");
+    CHECK(chovrRenderMultiplier(s) == 1.0); // no key
+    writeAll(s, R"({"generalHeadset":{"renderResolutionMultiplierX":0.75,"renderResolutionMultiplierY":0.75}})");
+    CHECK(chovrRenderMultiplier(s) == 0.75);
+    for (const char* bad : {"0", "-1", "\"x\""}) {
+        writeAll(s, QByteArray(R"({"generalHeadset":{"renderResolutionMultiplierX":)") + bad + "}}");
+        CHECK(chovrRenderMultiplier(s) == 1.0);
+    }
+}
+
 PIBRIDGE_TEST_MAIN()

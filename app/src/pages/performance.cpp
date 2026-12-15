@@ -19,7 +19,9 @@
 #include <cmath>
 
 #include "../core/chovr.h"
+#include "../core/inside_out.h"
 #include "../core/presets.h"
+#include "../core/vr_backend.h"
 #include "../qv/fovmath.h"
 #include "../qv/preview.h"
 #include "../ui/theme.h"
@@ -145,15 +147,18 @@ PerformancePage::PerformancePage(QWidget* parent) : QWidget(parent) {
     auto* chovr = new pibridge::ui::Card(QStringLiteral("Render & display performance"));
     chovr->body()->addWidget(pibridge::ui::dimLabel(QStringLiteral(
         "Render settings of the headset display driver (CustomHeadsetOpenVR). Changes are saved with Save and undone "
-        "with Revert; marked settings take effect the next time the VR app starts.")));
+        "with Revert; marked settings take effect the next time the VR app starts (on Monado: the next time VR starts).")));
 
     // Render resolution: generalHeadset.renderResolutionMultiplierX/Y (1.0 = 100 %, CHOVR's default). One slider sets
     // both axes, like a single quality control.
     renderQuality_ = new pibridge::ui::SliderRow(
         QStringLiteral("Render resolution"), 50, 200, QStringLiteral("%"), true,
         QStringLiteral("Multiplies the driver's 100 % render resolution on both axes. Below 100 % is faster, above is "
-                       "sharper (supersampling) and heavier on the GPU."));
+                       "sharper (supersampling) and heavier on the GPU. Monado reads it when VR starts."));
     chovr->body()->addWidget(renderQuality_);
+    renderNote_ = pibridge::ui::dimLabel(QString());
+    renderNote_->setWordWrap(true);
+    chovr->body()->addWidget(renderNote_);
     connect(renderQuality_, &pibridge::ui::SliderRow::valueChanged, this, [this] { chovrEdited(); });
 
     // Hidden area mask: generalHeadset.hiddenArea.enable. ON tells the compositor to skip the edge pixels the lenses
@@ -166,6 +171,10 @@ PerformancePage::PerformancePage(QWidget* parent) : QWidget(parent) {
     chovr->body()->addWidget(
         pibridge::ui::settingRow(QStringLiteral("Hide hidden area mask"), hiddenArea_, nullptr, true, hiddenAreaTip));
     connect(hiddenArea_, &QAbstractButton::toggled, this, [this] { chovrEdited(); });
+    hiddenNote_ = pibridge::ui::dimLabel(
+        QStringLiteral("SteamVR only: on Monado the headset driver always gives games the lenses' hidden area."));
+    hiddenNote_->setWordWrap(true);
+    chovr->body()->addWidget(hiddenNote_);
 
     // Pimax's "Center Rendering" (fixed foveated: full-res centre, low-res edges, no eye tracking) has no
     // CustomHeadsetOpenVR settings.json key on Linux; the equivalent is the Quadview foveated layer below in FIXED mode,
@@ -576,6 +585,26 @@ void PerformancePage::loadChovr() {
     hiddenArea_->setCheckedQuiet(hidden.value(QStringLiteral("enable")).toBool(false));
     chovrLoading_ = false;
     setChovrDirty(false);
+    updateBackend();
+}
+
+void PerformancePage::updateBackend() {
+    const bool monado = currentVrBackend() == VrBackend::Monado;
+    hiddenArea_->setEnabled(!monado);
+    hiddenNote_->setVisible(monado);
+    renderNote_->setVisible(monado);
+    if (!monado) {
+        return;
+    }
+    const double mult = renderQuality_->value() / 100.0;
+    QString text = QStringLiteral("Monado renders at %1 % of the panel per axis. Takes effect the next time VR starts; "
+                                  "restarting only the game is not enough.")
+                       .arg(monadoScalePercent(mult));
+    if (mult * kMonadoScaleDefault > kMonadoScaleMax) {
+        text += QStringLiteral(" This is Monado's limit: settings above %1 % change nothing.")
+                    .arg(kMonadoScaleMax * 100 / kMonadoScaleDefault + 1);
+    }
+    renderNote_->setText(text);
 }
 
 void PerformancePage::chovrEdited() {
@@ -592,6 +621,7 @@ void PerformancePage::chovrEdited() {
     gen[QStringLiteral("hiddenArea")] = hidden;
     chovrRoot_[QStringLiteral("generalHeadset")] = gen;
     setChovrDirty(true);
+    updateBackend();
 }
 
 void PerformancePage::applyChovr() {

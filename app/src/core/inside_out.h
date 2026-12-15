@@ -140,6 +140,12 @@ struct IoSessionEnv {
     QStringList notes;    // what was left out and why, in plain words
 };
 
+// monado-service's render size, XRT_COMPOSITOR_SCALE_PERCENTAGE: percent of the panel per axis. The Performance page's
+// 100 % is Monado's own default (140 % of the panel); Monado offers apps at most twice the panel (200).
+inline constexpr int kMonadoScaleDefault = 140;
+inline constexpr int kMonadoScaleMax = 200;
+int monadoScalePercent(double multiplier);
+
 // `slamConfig`: the SLAM_CONFIG to use ("" = none: the driver hands Basalt its own calibration and the built-in
 // settings). Four head tracking cameras (PIMAX_SLAM_CAMS=0,1,2,3) only when Basalt gets a calibration with four:
 // without a SLAM_CONFIG (the driver's own), or with s.sessionSlamCams == 4 (prepareSessionSlam made one); otherwise
