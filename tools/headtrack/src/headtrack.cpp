@@ -9,6 +9,7 @@
 #include "pibridge/cam/frame.h"
 #include "pibridge/hmd/ctrl_serials.h"
 #include "pibridge/hmd/haptics.h"
+#include "pibridge/hmd/settings.h"
 #include "pibridge_pause.h"
 #include "pibridge_status.h"
 
@@ -431,6 +432,11 @@ bool Daemon::start() {
     hmd::Config cfg;
     cfg.log = [this](std::string_view l) { say_(l); };
     cfg.auto_attach = true; // both controllers at connect, again when one is awake but silent (the driver's attach)
+    {
+        std::string why;
+        cfg.gpu = hmd::resolve_gpu(hmd::Settings::load_or_legacy(hmd::Settings::default_path()), &why);
+        say_("headset GPU work mode: " + std::string(hmd::gpu_name(cfg.gpu)) + " (" + why + ")");
+    }
     auto s = hmd::Session::open(std::move(cfg), std::make_unique<Hid>(*this));
     if (!s) {
         say_("headset HID: " + s.error().message());

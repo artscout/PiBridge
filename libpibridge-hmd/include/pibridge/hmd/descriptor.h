@@ -27,6 +27,18 @@ enum class DeviceStatus { Real, Mock };
 /// The onboarding step ids a description may list (pimax-device/src/onboarding.rs).
 bool is_onboarding_step(std::string_view id);
 
+/// One display module of a model that ships with more than one (`[[display_variant]]`): the Crystal Super's
+/// micro-OLED and QLED modules share the headset's USB ids and protocol but not the panel, the EDID or the mode.
+struct DisplayVariant {
+    std::string id;
+    std::string name;
+    /// Combined mode (w, h) as the EDID offers it.
+    std::optional<std::pair<std::uint32_t, std::uint32_t>> mode;
+    std::vector<std::uint32_t> refresh_hz;
+    std::optional<std::string> edid_vendor;
+    std::optional<std::uint16_t> edid_product;
+};
+
 struct Capabilities {
     Support display = Support::Unknown;
     /// Combined mode (w, h).
@@ -35,6 +47,8 @@ struct Capabilities {
     std::optional<std::string> edid_vendor;
     std::optional<std::uint16_t> edid_product;
     std::vector<std::string> display_needs;
+    /// The display modules of this model; empty = the single display above. The `[display]` values are the first's.
+    std::vector<DisplayVariant> display_variants;
     Support tracking = Support::Unknown;
     /// "slam", "lighthouse", "inside_out", "imu3dof", ...
     std::string head_tracking;

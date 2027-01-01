@@ -448,7 +448,8 @@ QString pimaxConnector(const QString& drmRoot) {
             continue;
         }
         const bool pimax = edidName(edid).contains(QLatin1String("pimax"), Qt::CaseInsensitive) ||
-                           edidVendor(edid) == QLatin1String("PVR");
+                           edidVendor(edid) == QLatin1String("PVR") || // Dream Air, Crystal Super micro-OLED
+                           edidVendor(edid) == QLatin1String("VRT");   // Crystal Super QLED 57 PPD
         if (!pimax) {
             continue;
         }

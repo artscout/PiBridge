@@ -112,8 +112,11 @@ std::unique_ptr<Handler> queue_handler(std::shared_ptr<EventQueue> q, bool repli
 
 /// Session options. The defaults equal the behaviour of the C libpibridge-hmd.
 struct Config {
-    /// Send the wake `58 06 1a 05 01 00 00` after connecting.
+    /// Send the wake `58 06 1a 05 01 GG 00` after connecting.
     bool wake = true;
+    /// The GPU vendor byte of the wake and of video_prepare (gpu.h). Programs that drive a real headset set it with
+    /// resolve_gpu(); the default is what Pimax Play sends on NVIDIA.
+    Gpu gpu = Gpu::Nvidia;
     /// Send keepalives (disable for passive read-only sessions).
     bool keepalive = true;
     /// Keepalive period.
@@ -218,6 +221,8 @@ public:
     Stats stats() const;
     /// Model of the current (or last) link; nullptr before the first connect.
     const Model* model() const;
+    /// The GPU vendor this session announces (Config::gpu).
+    Gpu gpu() const;
     /// Why the last connect attempt failed, in plain words ("" once connected).
     std::string last_error() const;
 
@@ -238,7 +243,7 @@ public:
     Result<std::vector<std::uint8_t>> read_calibration_blob(std::chrono::milliseconds per_try);
     /// Per-slot attach burst (0x16, 0x50, 0x0a, 0x03), 10 ms apart, blocking about 30 ms.
     Result<void> controller_attach(std::uint8_t slot);
-    /// Switch the panel on: `5b(02 02)`, `29(01)`, `1a(02 FPS)`, `1a(05 00)`, and set the keepalive rate.
+    /// Switch the panel on: `5b(02 02)`, `29(01)`, `1a(02 FPS)`, `1a(05 GG)`, and set the keepalive rate.
     Result<void> video_prepare(std::uint8_t fps);
     /// Vibrate a controller (`slot` 2 left / 3 right, pulse = amplitude percent 1..100, duration ms): queued for the
     /// session thread, which writes `58 09 07 SS AMP DUR` (through the gate, like every write) at most once per 8 ms

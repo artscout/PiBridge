@@ -77,7 +77,7 @@ std::array<std::uint8_t, REPORT_SIZE + 1> to_write_buf(const Report& r) {
     return b;
 }
 
-Report wake() { return fixed(cmd::ANNOUNCE, 0x05, {0x01, 0x00, 0x00}); }
+Report wake(Gpu gpu) { return fixed(cmd::ANNOUNCE, 0x05, {0x01, static_cast<std::uint8_t>(gpu), 0x00}); }
 
 Report sys_reset() { return fixed(cmd::SYS_RESET, 0x00, {0x00}); }
 
@@ -96,12 +96,13 @@ Report keepalive(std::uint8_t rate) {
     return r;
 }
 
-std::array<Report, 4> video_prepare_commands(std::uint8_t fps) {
+std::array<Report, 4> video_prepare_commands(std::uint8_t fps, Gpu gpu) {
     std::array<std::uint8_t, 10> d1a{};
     d1a[0] = 0x02;
     d1a[1] = fps;
     std::array<std::uint8_t, 10> d1a_gpu{};
     d1a_gpu[0] = 0x05;
+    d1a_gpu[1] = static_cast<std::uint8_t>(gpu);
     return {fixed(cmd::APP_UNLOCK, 0x05, {0x02, 0x02}), fixed(cmd::PANEL_ON, 0x00, {0x01}),
             fixed(cmd::ANNOUNCE, 0x05, d1a), fixed(cmd::ANNOUNCE, 0x05, d1a_gpu)};
 }

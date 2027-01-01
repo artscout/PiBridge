@@ -18,6 +18,8 @@
 #include <span>
 #include <string_view>
 #include <utility>
+
+#include "pibridge/hmd/gpu.h"
 #include <vector>
 
 namespace pibridge::hmd {
@@ -116,8 +118,8 @@ std::expected<Report, FrameError> build_command(std::uint8_t cmd, std::uint8_t o
                                                 std::span<const std::uint8_t> data);
 /// Prefix the unnumbered report id 0, as required by a hidraw `write()`.
 std::array<std::uint8_t, REPORT_SIZE + 1> to_write_buf(const Report& r);
-/// Wake / "PC alive": `58 06 1a 05 01 00 00`.
-Report wake();
+/// Wake / "PC alive" = GPU work mode: `58 06 1a 05 01 GG 00` (GG = the GPU vendor, gpu.h).
+Report wake(Gpu gpu = Gpu::Nvidia);
 /// Headset restart: `58 04 28 00 00`.
 Report sys_reset();
 /// Controller unpair: `58 03 05 SS`.
@@ -129,8 +131,8 @@ Report ipd_motor(float mm);
 /// Keepalive in the exact wire form Windows uses: `58 04 39 00 RR 00` (LL = 4: the trailing zero is the high byte of
 /// the u16 rate, outside LL).
 Report keepalive(std::uint8_t rate);
-/// Video preparation: `5b(02 02)`, `29(01)`, `1a(02 FPS)`, `1a(05 00)`.
-std::array<Report, 4> video_prepare_commands(std::uint8_t fps);
+/// Video preparation: `5b(02 02)`, `29(01)`, `1a(02 FPS)`, `1a(05 GG)` (GG = the GPU vendor, gpu.h).
+std::array<Report, 4> video_prepare_commands(std::uint8_t fps, Gpu gpu = Gpu::Nvidia);
 /// Per-slot controller attach burst: `16(1e)`, `50`, `0a(00 00 00 10)`, `03`. The host spaces them by 10 ms.
 std::array<Report, 4> attach_commands(std::uint8_t slot);
 

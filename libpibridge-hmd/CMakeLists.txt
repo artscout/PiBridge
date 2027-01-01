@@ -22,6 +22,7 @@ add_library(pibridge_hmd STATIC
     src/follow.cpp
     src/settings.cpp
     src/ctrl_serials.cpp
+    src/gpu.cpp
 )
 target_include_directories(pibridge_hmd PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(pibridge_hmd PUBLIC cxx_std_23)
@@ -40,7 +41,7 @@ if(PIBRIDGE_BUILD_TESTS)
     # present; those tests report "skipped" without it.
     set(PIBRIDGE_FIXTURES_DIR "${PROJECT_SOURCE_DIR}/../omarchyvr/rust/fixtures" CACHE PATH
         "omarchyvr rust/fixtures (optional, for the real-capture tests)")
-    foreach(t proto fixtures discovery toml allowlist session close audio follow settings haptics pairing p3b pose_shm)
+    foreach(t proto fixtures discovery toml allowlist session close audio follow settings haptics pairing p3b pose_shm gpu)
         add_executable(pibridge_hmd_test_${t} tests/test_${t}.cpp)
         target_link_libraries(pibridge_hmd_test_${t} PRIVATE pibridge_hmd pibridge_common)
         target_compile_definitions(pibridge_hmd_test_${t} PRIVATE

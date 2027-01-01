@@ -416,7 +416,8 @@ void run_link(Sh& sh, Link link, Handler& h) {
     }
     sh.counters.connects++;
     if (cfg.wake) {
-        if (auto w = sh.write_ctl(wake()); !w) {
+        sh.log("wake: GPU work mode " + std::string(gpu_name(cfg.gpu)));
+        if (auto w = sh.write_ctl(wake(cfg.gpu)); !w) {
             sh.log("wake failed: " + w.error().message());
             if (w.error().code != Errc::Refused) {
                 teardown(sh, h, false);
@@ -493,7 +494,7 @@ void run_link(Sh& sh, Link link, Handler& h) {
                 att.wake_resend_at.reset();
                 sh.log("wake not acked after " + std::to_string(WAKE_RESEND_AFTER.count()) +
                        " ms: sending it once more");
-                if (auto w = sh.write_ctl(wake()); !w && w.error().code == Errc::NotConnected) {
+                if (auto w = sh.write_ctl(wake(sh.cfg.gpu)); !w && w.error().code == Errc::NotConnected) {
                     break;
                 }
             }
@@ -835,9 +836,11 @@ Result<void> Session::controller_attach(std::uint8_t slot) {
     return {};
 }
 
+Gpu Session::gpu() const { return sh_->cfg.gpu; }
+
 Result<void> Session::video_prepare(std::uint8_t fps) {
     set_video_rate(fps);
-    for (const auto& c : video_prepare_commands(fps)) {
+    for (const auto& c : video_prepare_commands(fps, sh_->cfg.gpu)) {
         if (auto w = sh_->write_ctl(c); !w) {
             return w;
         }

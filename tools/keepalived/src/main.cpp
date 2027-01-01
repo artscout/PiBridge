@@ -31,6 +31,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "pibridge-keepalived: %s\n%s", opts.error().c_str(), keepalived::usage().c_str());
         return 2;
     }
+    std::string gpu_why;
+    opts->gpu = resolve_gpu(settings, &gpu_why);
+    std::printf("%s GPU %s (%s)\n", local_hms().c_str(), std::string(gpu_name(opts->gpu)).c_str(), gpu_why.c_str());
 
     // block the signals before the session thread starts (it inherits the mask); they arrive on a signalfd
     sigset_t set;
@@ -77,6 +80,7 @@ int main(int argc, char** argv) {
                         std::printf("%s %s: %s\n", local_hms().c_str(), settings_path.c_str(), w.c_str());
                     }
                     if (auto o = keepalived::parse_args(args, settings)) {
+                        o->gpu = resolve_gpu(settings);
                         d.reload(*o, keepalived::Clock::now());
                     } else {
                         std::printf("%s settings not applied: %s\n", local_hms().c_str(), o.error().c_str());

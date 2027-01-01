@@ -78,7 +78,9 @@ steps = ["detect", "checks", "fixes", "udev", "ipd", "pair", "eye_cal", "room", 
 
 [[hid]]
 id = "wake"
-bytes = "58 06 1a 05 01 00 00"
+bytes = "58 06 1a 05 01 {gpu:u8} 00"
+params = ["gpu=0x00|0x01"]            # GPU work mode: 0 = NVIDIA (the captures), 1 = AMD (libpibridge-hmd gpu.h)
+# GPU byte approved: user, 2027-01-01 (chat): AMD = 1, from a Crystal Super QLED report on an RX 9070 XT (GitHub); the bridge logged video set work mode 1 / use GPU cfg: AMD
 source = "pimax-proto/src/frame.rs:46 wake(); init-sequence.md"
 
 [[hid]]
@@ -105,7 +107,8 @@ source = "pimax-proto/src/frame.rs:69"
 
 [[hid]]
 id = "announce_gpu"
-bytes = "58 0d 1a 05 05"
+bytes = "58 0d 1a 05 05 {gpu:u8}"
+params = ["gpu=0x00|0x01"]            # 0 = NVIDIA (the captures), 1 = AMD (same report; bridge: set GPU cfg: AMD)
 source = "pimax-proto/src/frame.rs:70"
 
 [[hid]]

@@ -139,6 +139,12 @@ Settings Settings::parse(std::string_view text) {
             boolean(s.crystal_autostart_steamvr);
         } else if (key == "vr_backend") {
             s.vr_backend = val == "monado" ? "monado" : "steamvr";
+        } else if (key == "gpu") {
+            if (val == "auto" || val == "nvidia" || val == "amd") {
+                s.gpu = std::string(val);
+            } else {
+                s.warnings.push_back(where + "gpu=" + std::string(val) + " is not auto, nvidia or amd, kept " + s.gpu);
+            }
         }
         // unknown keys are ignored (other parts and newer apps add their own)
     }

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""EDID override for a Pimax headset on NVIDIA (Linux): Crystal Super, Crystal (original), Crystal Light.
+"""EDID override for a Pimax headset on NVIDIA (Linux): Crystal Super (micro-OLED and QLED), Crystal (original),
+Crystal Light.
 
 From the headset's own EDID (/sys/class/drm/cardX-DP-N/edid):
   * base block byte 20 -> digital, 8 bits per colour, DisplayPort (0xA5); the Crystal Super says "colour depth
@@ -10,8 +11,10 @@ From the headset's own EDID (/sys/class/drm/cardX-DP-N/edid):
     original Crystal), otherwise in a new CTA block (the Crystal Super, whose EDID is base + DisplayID only);
   * every other block unchanged (their timings are what NVKMS accepted).
 NVIDIA's override belongs to a GPU output, not to a headset: --add appends another headset's DisplayID timings, so
-either headset gets its own modes on that output (pibridge-headset-edid adds every known Pimax this way). Both
-headsets report the same vendor and product (PVR 0x1019), so the base block's identity does not matter.
+either headset gets its own modes on that output (pibridge-headset-edid adds every known Pimax this way). Most
+headsets report the same vendor and product (PVR 0x1019), the Crystal Super QLED 57 PPD VRT 0x4c31; the base block's
+identity does not matter.
+On AMD/Intel the output file works as a kernel EDID override too (debugfs edid_override, or drm.edid_firmware).
 Running it again on its own output changes nothing.
 Usage: make_crystal_edid.py <in.bin> [--add <other-headset.bin>]... <out.bin>
 """
@@ -20,17 +23,19 @@ import uuid
 
 HDR = bytes([0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0])
 PVR = bytes([0x42, 0xd2])
+VRT = bytes([0x5a, 0x54])               # the Crystal Super QLED 57 PPD
+PIMAX_VENDORS = (PVR, VRT)
 MS_OUI = bytes([0x5c, 0x12, 0xca])     # CA-12-5C, little endian
 
 
 def is_pimax(edid):
-    return edid[:8] == HDR and edid[8:10] == PVR
+    return edid[:8] == HDR and edid[8:10] in PIMAX_VENDORS
 
 
 def blocks(edid, name='EDID'):
     """(base block, extension blocks) of a checked Pimax EDID."""
     assert edid[:8] == HDR, f'{name}: not an EDID'
-    assert edid[8:10] == PVR, f'{name}: not a Pimax (PVR) EDID'
+    assert edid[8:10] in PIMAX_VENDORS, f'{name}: not a Pimax (PVR or VRT) EDID'
     assert len(edid) == 128 * (edid[126] + 1), f'{name}: {len(edid)} bytes, but the base block counts {edid[126]} extensions'
     return edid[:128], [edid[128 * i:128 * (i + 1)] for i in range(1, edid[126] + 1)]
 

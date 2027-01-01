@@ -364,6 +364,7 @@ std::expected<void, std::string> Daemon::start(std::unique_ptr<Backend> backend,
     say("waiting for the headset (Crystal Super 34a4:0040 or Dream Air 34a4:0044)");
     Config cfg;
     cfg.wake = opts_.wake;
+    cfg.gpu = opts_.gpu;
     cfg.rate_file = opts_.rate_file;
     cfg.allowlist = deps_.allowlist;
     cfg.devices_dirs = deps_.devices_dirs;
@@ -400,7 +401,7 @@ void Daemon::go_active(Clock::time_point now, bool log) {
     }
     // out of the green standby the way Pimax Play starts: the wake frame first, then the rate
     if (session_ && connected_) {
-        if (auto w = session_->send_report(wake()); !w) {
+        if (auto w = session_->send_report(wake(opts_.gpu)); !w) {
             say("wake failed: " + w.error().message());
         }
     }
@@ -737,7 +738,7 @@ void Daemon::reload(Options o, Clock::time_point now) {
             write_rate(opts_.video);
             if (session_ && session_->is_connected()) {
                 if (!was_busy) {
-                    (void)session_->send_report(wake());
+                    (void)session_->send_report(wake(opts_.gpu));
                 }
                 video_at_ = now + VIDEO_DELAY;
             }

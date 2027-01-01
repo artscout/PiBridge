@@ -181,7 +181,7 @@ RecSetup fakeRecSetup(const QString& recordingsDir);
 QString edidVendor(const QByteArray& edid);
 // The monitor name descriptor (tag 0xFC) of an EDID, trimmed; "".
 QString edidName(const QByteArray& edid);
-// The connector name ("DP-6") under drmRoot whose EDID's monitor name says Pimax (or vendor PVR); a connected one
+// The connector name ("DP-6") under drmRoot whose EDID's monitor name says Pimax (or vendor PVR / VRT); a connected one
 // wins. "" when none.
 QString pimaxConnector(const QString& drmRoot);
 // /dev/videoN of the first "PimaxSensor" video node with index 0; "" when none.

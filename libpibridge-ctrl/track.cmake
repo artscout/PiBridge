@@ -40,7 +40,7 @@ std::string_view extrinsics::reference_json() { return std::string_view(k_ext, @
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${pibridge_ctrl_ref_files})
 
 find_package(Threads REQUIRED)
-find_package(Eigen3 3.3 REQUIRED NO_MODULE) # the sliding-window estimator (window.cpp)
+find_package(Eigen3 REQUIRED NO_MODULE) # the sliding-window estimator (window.cpp)
 add_library(pibridge_ctrltrack_obj OBJECT
     src/track/blob.cpp
     src/track/assign.cpp

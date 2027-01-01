@@ -1,4 +1,4 @@
-# Pimax Crystal Super (Micro-OLED module, P3C10): EXPERIMENTAL. It speaks the Dream Air protocol (58 .. frames on IF0,
+# Pimax Crystal Super (Micro-OLED module, P3C10; the QLED 57 PPD module is a [[display_variant]] below): EXPERIMENTAL. It speaks the Dream Air protocol (58 .. frames on IF0,
 # the same IMU and controller reports); every command below was seen in the Windows capture of 2026-10-17 with
 # Pimax Play 2.0.2.103 (analysis/crystal-super-capture-20261017.md, take names in `source`). Nothing here has run
 # against the headset from Linux yet. Captured but not allowed yet: the eye-module power off. The IPD motor is allowed (user, 2026-10-22). Camera
@@ -29,6 +29,24 @@ refresh_hz = [72, 90]                 # take settings: 58 0d 1a 05 02 48 and 02 
 edid_vendor = "PVR"                   # CustomHeadsetOpenVR Crystal Super config (edidVendorId 53826); product unknown
 needs = ["drm_lease"]
 note = "the panel has not been lit from Linux yet; the NVIDIA notes for the 7104x3840 mode probably apply"
+
+# The display modules. Same HID ids, protocol and allowlist; only the panel, the EDID and the modes differ. [display]
+# above is the micro-OLED's.
+[[display_variant]]
+id = "micro-oled"
+name = "Micro-OLED"
+mode = [7104, 3840]                   # two rotated 3552x3840 panels
+refresh_hz = [72, 90]
+edid_vendor = "PVR"
+edid_product = 0x1019                 # tools/headset-edid/known/crystal-super.bin
+
+[[display_variant]]
+id = "qled-57ppd"
+name = "QLED 57 PPD"
+mode = [7680, 3744]                   # two 3840x3744 panels (CustomHeadsetOpenVR CrystalSuper57PPDConfig); also 5120x2496 at 72 Hz
+refresh_hz = [72, 90]
+edid_vendor = "VRT"                   # 0x5a54 (CustomHeadsetOpenVR edidVendorId 21594); GitHub report, RX 9070 XT, 2026-12
+edid_product = 0x4c31                 # same report; its EDID has no VR-headset flag either (make_crystal_edid.py adds it)
 
 [tracking]
 status = "experimental"
@@ -78,7 +96,9 @@ steps = ["detect", "checks", "fixes", "udev", "done"]
 
 [[hid]]
 id = "wake"
-bytes = "58 06 1a 05 01 00 00"
+bytes = "58 06 1a 05 01 {gpu:u8} 00"
+params = ["gpu=0x00|0x01"]            # GPU work mode: 0 = NVIDIA (the captures), 1 = AMD (libpibridge-hmd gpu.h)
+# GPU byte approved: user, 2027-01-01 (chat): AMD = 1, from a Crystal Super QLED report on an RX 9070 XT (GitHub); the bridge logged video set work mode 1 / use GPU cfg: AMD
 source = "take cold2 t=21.339, reply 4c 04 1a 05 01 07; same frame as the Dream Air"
 
 [[hid]]
@@ -108,7 +128,8 @@ source = "take cold2 t=25.962 (0x5a), take settings t=15.037 (0x48)"
 
 [[hid]]
 id = "announce_gpu"
-bytes = "58 0d 1a 05 05"
+bytes = "58 0d 1a 05 05 {gpu:u8}"
+params = ["gpu=0x00|0x01"]            # 0 = NVIDIA (the captures), 1 = AMD (same report; bridge: set GPU cfg: AMD)
 approved = "user, 2026-10-19 (chat): last command of pimax_video_prepare (GPU vendor 0), as captured"
 source = "take cold2 t=26.058, takes settings, sleep-wake"
 

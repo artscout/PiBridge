@@ -221,7 +221,9 @@ TEST(crystal_super_allows_only_its_captured_commands) {
     const auto& al = m.allowlist;
     // the cold-start frames from the 2026-10-17 capture build and pass the gate
     const std::vector<std::tuple<std::string, ParamValues, std::vector<std::uint8_t>>> cases = {
-        {"wake", {}, {0x58, 0x06, 0x1a, 0x05, 0x01, 0x00, 0x00}},
+        {"wake", {{"gpu", 0}}, {0x58, 0x06, 0x1a, 0x05, 0x01, 0x00, 0x00}},
+        {"wake", {{"gpu", 1}}, {0x58, 0x06, 0x1a, 0x05, 0x01, 0x01, 0x00}}, // AMD (GitHub QLED report)
+        {"announce_gpu", {{"gpu", 1}}, {0x58, 0x0d, 0x1a, 0x05, 0x05, 0x01}},
         {"keepalive", {{"rate", 0x5a}}, {0x58, 0x04, 0x39, 0x00, 0x5a, 0x00}},
         {"announce_refresh", {{"fps", 90}}, {0x58, 0x0d, 0x1a, 0x05, 0x02, 0x5a}},
         {"read_module_type", {}, {0x58, 0x04, 0x3a, 0x05, 0x01}},
@@ -260,6 +262,17 @@ TEST(crystal_super_allows_only_its_captured_commands) {
     CHECK(refused(m, pad({0x58, 0x09, 0x07, 0x03, 0x00, 0x2c, 0x01})).kind == K::OutOfRange);
     CHECK(refused(m, pad({0x58, 0x09, 0x07, 0x00, 0x19, 0x2c, 0x01})).kind == K::OutOfRange);
     CHECK(refused(m, pad({0x58, 0x04, 0x39, 0x00, 0x3c, 0x00})).kind == K::OutOfRange);
+    // the display modules: micro-OLED (the [display] values) and QLED 57 PPD
+    CHECK(m.caps.display_variants.size() == 2);
+    if (m.caps.display_variants.size() == 2) {
+        const auto& q = m.caps.display_variants[1];
+        CHECK(q.id == "qled-57ppd" && q.edid_vendor == "VRT" && q.edid_product == 0x4c31);
+        CHECK((q.mode == std::pair<std::uint32_t, std::uint32_t>{7680, 3744}));
+    }
+    CHECK(dream_air().caps.display_variants.empty());
+    // GPU vendors other than NVIDIA 0 / AMD 1 were never seen
+    CHECK(refused(m, pad({0x58, 0x06, 0x1a, 0x05, 0x01, 0x02, 0x00})).kind == K::OutOfRange);
+    CHECK(refused(m, pad({0x58, 0x0d, 0x1a, 0x05, 0x05, 0x02})).kind == K::OutOfRange);
 }
 
 /// Every frame the session and keepalived send passes both descriptions (the Crystal Super at 90 Hz, the Dream Air
@@ -267,7 +280,10 @@ TEST(crystal_super_allows_only_its_captured_commands) {
 TEST(session_frames_pass_both_descriptions) {
     for (const auto* d : {&dream_air(), &crystal_super()}) {
         const auto& al = d->allowlist;
-        CHECK(checked_id(al, 0, vec(wake())) == "wake");
+        for (const Gpu gpu : {Gpu::Nvidia, Gpu::Amd}) {
+            CHECK(checked_id(al, 0, vec(wake(gpu))) == "wake");
+            CHECK(checked_id(al, 0, vec(video_prepare_commands(90, gpu)[3])) == "announce_gpu");
+        }
         for (const std::uint8_t r : std::initializer_list<std::uint8_t>{0, 72, 90}) {
             CHECK(checked_id(al, 0, vec(keepalive(r))) == "keepalive");
         }

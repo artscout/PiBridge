@@ -13,8 +13,13 @@ Apache-2.0) on libpibridge-hmd. Sources in `tools/keepalived/`; the state machin
 - **Idle** (the followed process does not run): the rate file says `off`, so the headset gets one keepalive with rate
   0 and then none; the session keeps reading it. The LED goes to the green standby.
 - **Active** (the process runs): the wake frame, the rate file at FPS, and 2 s later the video frames
-  `58 05 5b 05 02 02`, `58 04 29 00 01`, `58 0d 1a 05 02 FPS`, `58 0d 1a 05 05`, then (with audio) the headset's USB
+  `58 05 5b 05 02 02`, `58 04 29 00 01`, `58 0d 1a 05 02 FPS`, `58 0d 1a 05 05 GG`, then (with audio) the headset's USB
   audio becomes the default output and input. The video frames go out again 2 s after every reconnect while busy.
+- **GPU vendor** (`GG` above, and the wake `58 06 1a 05 01 GG 00`, the headset's "GPU work mode"): 0 = NVIDIA, 1 = AMD.
+  With the wrong one the panel stays black (a Crystal Super QLED on an RX 9070 XT). It comes from `PIBRIDGE_GPU=nvidia|amd`,
+  else `gpu=nvidia|amd` in `pibridge.conf`, else the DRM cards (the card a Pimax is connected to; else NVIDIA when there
+  is an NVIDIA card, else AMD), else NVIDIA; the log says which at start (`libpibridge-hmd` `gpu.h`). headtrack and
+  Monado's Pimax driver choose it the same way. Other vendors (Intel) are unknown: the allowlist passes only 0 and 1.
 - **Back to idle** 5 s after the process is gone (SteamVR restarts its server on its own): rate file `off`, the audio
   defaults come back (only those the user did not change meanwhile).
 - **SIGTERM / SIGINT**: clean stop. While busy: rate file `off` and one keepalive with rate 0 (the last thing Pimax

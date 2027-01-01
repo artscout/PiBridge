@@ -17,6 +17,7 @@
 
 #include <cmath>
 #include "pibridge/hmd/haptics.h"
+#include "pibridge/hmd/settings.h"
 #include "pibridge/hmd/ipd.h"
 #include "pibridge/hmd/proto.h"
 #include "pibridge/hmd/session.h"
@@ -281,7 +282,11 @@ PIBRIDGE_PIMAX_ABI int pimax_find_interfaces(char paths[PIMAX_NUM_IF][PIMAX_PATH
 PIBRIDGE_PIMAX_ABI pimax_t* pimax_open(const pimax_callbacks* cb) {
     try {
         auto closing = std::make_shared<std::atomic<bool>>(false);
-        return boxed(hmd::Session::open(config(), std::make_unique<CHandler>(cb, closing)), closing);
+        auto c = config();
+        std::string why;
+        c.gpu = hmd::resolve_gpu(hmd::Settings::load_or_legacy(hmd::Settings::default_path()), &why);
+        log_line("GPU work mode " + std::string(hmd::gpu_name(c.gpu)) + " (" + why + ")");
+        return boxed(hmd::Session::open(std::move(c), std::make_unique<CHandler>(cb, closing)), closing);
     } catch (...) {
         errno = ENOMEM;
         return nullptr;

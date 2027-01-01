@@ -178,6 +178,34 @@ std::expected<Descriptor, SpecError> Descriptor::parse(std::string_view src) {
             PIBRIDGE_TRY(why, need(s, "why"));
             PIBRIDGE_TRY(den, Denied::parse(prefix, why));
             d.allowlist.denied.push_back(std::move(den));
+        } else if (s.name == "display_variant") {
+            DisplayVariant v;
+            PIBRIDGE_TRY(vid, need(s, "id"));
+            PIBRIDGE_TRY(vname, need(s, "name"));
+            v.id = vid;
+            v.name = vname;
+            if (const auto m = s.ints("mode"); m.size() == 2) {
+                v.mode = std::pair{static_cast<std::uint32_t>(m[0]), static_cast<std::uint32_t>(m[1])};
+            } else {
+                return fail("display_variant " + v.id + ": mode wants [w, h]");
+            }
+            for (const auto hz : s.ints("refresh_hz")) {
+                v.refresh_hz.push_back(static_cast<std::uint32_t>(hz));
+            }
+            v.edid_vendor = s.str("edid_vendor");
+            if (v.edid_vendor && v.edid_vendor->size() != 3) {
+                return fail("display_variant " + v.id + ": edid_vendor is a 3-letter PNP id");
+            }
+            if (const auto p = s.integer("edid_product")) {
+                PIBRIDGE_TRY(vp, u16_of(*p, "edid_product"));
+                v.edid_product = vp;
+            }
+            for (const auto& o : c.display_variants) {
+                if (o.id == v.id) {
+                    return fail("display_variant " + v.id + " twice");
+                }
+            }
+            c.display_variants.push_back(std::move(v));
         } else {
             return fail("unknown [[" + s.name + "]]");
         }

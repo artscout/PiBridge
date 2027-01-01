@@ -97,6 +97,9 @@ struct Options {
     std::string crystal_tracking = "lighthouse";
     bool crystal_autostart_steamvr = true;
     bool monado = false; // vr_backend=monado: the original Crystal gets the PiBridge app, not SteamVR
+    /// The GPU vendor of the wake and the video start; main() sets it with resolve_gpu() ($PIBRIDGE_GPU, gpu=, the
+    /// DRM cards).
+    Gpu gpu = Gpu::Nvidia;
 };
 
 /// $XDG_RUNTIME_DIR/pimax-rate (/tmp/pimax-rate without it): the file omarchyvr uses, so both stacks agree.

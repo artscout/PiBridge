@@ -40,6 +40,8 @@ struct Settings {
     /// The VR backend (the app's vr_backend: "steamvr" or "monado"); the original Crystal on Monado gets the PiBridge
     /// app started, never SteamVR (its Lighthouse module would be SteamVR's then).
     std::string vr_backend = "steamvr";
+    /// The GPU vendor announced to the headset (gpu.h): "auto" (detected), "nvidia" or "amd".
+    std::string gpu = "auto";
 
     /// Bad lines and values, in plain words with their line number.
     std::vector<std::string> warnings;
