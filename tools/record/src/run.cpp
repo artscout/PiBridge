@@ -80,7 +80,7 @@ std::uint64_t Pacer::copies(std::uint64_t ts) {
         return 0;
     }
     const std::uint64_t gap = n - next_ + 1;
-    const std::uint64_t c = std::min(gap, kMaxCopies);
+    const std::uint64_t c = gap <= fps_ ? gap : kMaxCopies;
     if (gap > c) {
         lost_s += double(gap - c) / double(fps_);
     }

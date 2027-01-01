@@ -542,6 +542,17 @@ TEST(a_long_gap_is_cut_not_filled) {
     CHECK(p.copies(10'033 * MS) == 1);
 }
 
+TEST(a_slow_source_keeps_real_time) {
+    constexpr std::uint64_t MS = 1'000'000;
+    Pacer p(60);
+    std::uint64_t written = 0;
+    for (std::uint64_t i = 0; i <= 100; i++) { // 10 s at 10 fps
+        written += p.copies(i * 100 * MS);
+    }
+    CHECK(written == 601);
+    CHECK(p.lost_s == 0);
+}
+
 TEST(unique_names) {
     TempDir d("uniq");
     const fs::path a = uniquePath(d.p, "pimax-x.mp4");

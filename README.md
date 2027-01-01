@@ -179,7 +179,7 @@ own tracking, measured against Pimax's engines running beside it on the same fra
 From the packages (`pibridge` and, for the Monado backend, `pibridge-monado`; built with `dpkg-buildpackage`,
 [docs/PACKAGING.md](docs/PACKAGING.md)):
 ```
-sudo apt install ./pibridge_3.0.0_amd64.deb ./pibridge-monado_3.0.0_amd64.deb
+sudo apt install ./pibridge_3.0.1_amd64.deb ./pibridge-monado_3.0.1_amd64.deb
 systemctl --user daemon-reload && systemctl --user start pibridge-keepalived pibridge-eyed
 pibridge
 ```

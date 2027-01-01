@@ -346,13 +346,16 @@ private:
         vkGetBufferMemoryRequirements(dev_, buf_, &mr);
         VkPhysicalDeviceMemoryProperties mp{};
         vkGetPhysicalDeviceMemoryProperties(phys_, &mp);
+        // HOST_CACHED first: the CPU reads this buffer. NVIDIA lists an uncached (write-combined) type before the cached
+        // one, and reading a 4080x1888 frame from it takes 85 ms instead of 0.5 ms (RTX 5090): about 10 fps recorded.
         int hostType = -1;
-        for (std::uint32_t i = 0; i < mp.memoryTypeCount; i++) {
-            const bool allowed = (mr.memoryTypeBits & (1u << i)) != 0;
-            const auto want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-            if (allowed && (mp.memoryTypes[i].propertyFlags & want) == want) {
-                hostType = static_cast<int>(i);
-                break;
+        const VkMemoryPropertyFlags base = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        for (const VkMemoryPropertyFlags want : {base | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, base}) {
+            for (std::uint32_t i = 0; i < mp.memoryTypeCount && hostType < 0; i++) {
+                const bool allowed = (mr.memoryTypeBits & (1u << i)) != 0;
+                if (allowed && (mp.memoryTypes[i].propertyFlags & want) == want) {
+                    hostType = static_cast<int>(i);
+                }
             }
         }
         if (hostType < 0) {

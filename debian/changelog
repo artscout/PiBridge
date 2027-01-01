@@ -1,3 +1,17 @@
+pibridge (3.0.1) unstable; urgency=medium
+
+  * Video recording under SteamVR plays at the right speed again: the
+    recorder read each frame from uncached memory (85 ms for 4080x1888 on
+    an RTX 5090, about 10 frames/s; 0.5 ms from cached memory), and the
+    pacer cut the gaps out, so the video ran too fast. Gaps of up to one
+    second are now filled, longer pauses are still cut out.
+  * GPU vendor choice (NVIDIA or AMD: PIBRIDGE_GPU, gpu= in pibridge.conf,
+    else found from the DRM cards); Crystal Super QLED display profile;
+    Eigen 5 is accepted.
+  * Monado backend: the render resolution slider works.
+
+ -- Albert Valiev <artscout@gmail.com>  Fri, 01 Jan 2027 16:37:19 +0100
+
 pibridge (3.0.0) unstable; urgency=medium
 
   * Monado backend: Steam games with the SteamVR API run through xrizer

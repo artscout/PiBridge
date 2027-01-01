@@ -32,14 +32,15 @@ struct Roots {
 // Frames per file second -> how many times each delivered frame is written (constant frame rate output).
 class Pacer {
 public:
-    // A gap is filled with at most this many copies of the next frame; a longer gap is cut out.
+    // A gap of up to one second is filled with copies of the next frame, so a slow source keeps real time (cutting
+    // those gaps plays the video too fast). A longer gap (a pause) is cut out: only this many copies are written.
     static constexpr std::uint64_t kMaxCopies = 3;
     explicit Pacer(std::uint32_t fps) : fps_(fps) {}
     // How many times to write the frame shown at ts_ns (0: it came too early, skip it).
     std::uint64_t copies(std::uint64_t tsNs);
     std::uint64_t duplicated = 0;
     std::uint64_t early = 0;
-    double lost_s = 0; // seconds not represented in the file (gaps longer than kMaxCopies frames)
+    double lost_s = 0; // seconds not represented in the file (gaps longer than one second)
 
 private:
     std::uint32_t fps_;
