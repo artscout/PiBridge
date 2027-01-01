@@ -24,7 +24,7 @@ set_target_properties(qv_layer PROPERTIES
   OUTPUT_NAME ${QV_LAYER_NAME}
   CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON)
-target_include_directories(qv_layer PRIVATE ${QV_SHADER_OUT})
+target_include_directories(qv_layer PRIVATE ${QV_SHADER_OUT} ${CMAKE_CURRENT_SOURCE_DIR}/../../common)
 target_compile_definitions(qv_layer PRIVATE QV_VERSION="${QV_VERSION_STRING}")
 target_link_libraries(qv_layer PRIVATE qv_common Vulkan::Vulkan)
 # Only the negotiation entry point is exported; no undefined symbols.

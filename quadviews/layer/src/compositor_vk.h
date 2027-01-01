@@ -16,6 +16,8 @@
 
 #include <vulkan/vulkan.h>
 
+#include "pibridge_record_eyes.h"
+
 namespace qv {
 
 struct ImageRef {
@@ -82,6 +84,7 @@ class Compositor {
 
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue queue_ = VK_NULL_HANDLE;
+    pibridge::reclayer::PFN_RecordEyes recordEyes_ = nullptr; // the video recorder's capture layer, when loaded
     VkCommandPool pool_ = VK_NULL_HANDLE;
     VkSampler sampler_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;

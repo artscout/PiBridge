@@ -66,4 +66,7 @@ std::string statusLine(const Roots& r);
 // Run a command; the process exit code (2 for usage errors, 1 for failures).
 int main(const std::vector<std::string>& args);
 
+// Tell the Vulkan capture layer to start or stop capturing ($XDG_RUNTIME_DIR/pibridge/record-capture).
+void writeCaptureControl(bool active, const Settings& s);
+
 } // namespace pibridge::record

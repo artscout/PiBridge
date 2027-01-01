@@ -52,6 +52,12 @@ blits the selected view/layer(s) into it with its **own fence** — it never `vk
 and never delays the app's own submit. If any Vulkan step fails it disables capture and logs why; VR runs on untouched
 (a leaf, zero missed frames). The log is `$XDG_RUNTIME_DIR/pibridge/record-layer.log`.
 
+**Which image.** With quad views, PiBridge's quad views layer hands over its composed eyes after each composition
+(`common/pibridge_record_eyes.h`, found with `vkGetDeviceProcAddr`): the whole picture, not the focus area. Otherwise the
+eye pair the game's submit has just drawn (swapchains have three images in turn). Blits run on a graphics queue only. When
+another process takes over (a game starts or ends) the old one hangs up; the recorder connects again and goes on in the same
+file, fitting a picture of another size into the video's size. After 30 s without frames the recording ends.
+
 The client imports the fd into its own Vulkan device on the same GPU (matched by `deviceUUID`), copies the shared image
 into a host buffer and feeds that to the same ffmpeg encoder as the other sources — so NVENC (`h264_nvenc`) encodes it
 on NVIDIA. (The planned zero-copy `OPAQUE_FD`→CUDA→NVENC and dma_buf→VAAPI paths are TODOs in `capture_client.cpp`;

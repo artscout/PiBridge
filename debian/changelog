@@ -5,6 +5,13 @@ pibridge (3.0.1) unstable; urgency=medium
     an RTX 5090, about 10 frames/s; 0.5 ms from cached memory), and the
     pacer cut the gaps out, so the video ran too fast. Gaps of up to one
     second are now filled, longer pauses are still cut out.
+  * Video recording under SteamVR no longer stops by itself: frames are
+    taken on the graphics queue only, and the recorder connects again when
+    the source changes (a game starts or ends) and goes on in the same file.
+  * Video recording under SteamVR shows the whole picture with quad views
+    (was the focus area only), every frame of the game (was one of its
+    three swapchain images, so a third of the frames) and the right
+    brightness (was too dark).
   * GPU vendor choice (NVIDIA or AMD: PIBRIDGE_GPU, gpu= in pibridge.conf,
     else found from the DRM cards); Crystal Super QLED display profile;
     Eigen 5 is accepted.

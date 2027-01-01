@@ -28,7 +28,9 @@
 
 #include "pibridge_record_capture_control.h"
 #include "pibridge_record_capture_ipc.h"
+#include "pibridge_record_eyes.h"
 
+#include <algorithm>
 #include <atomic>
 #include <csignal>
 #include <cstdarg>
@@ -167,6 +169,23 @@ Control read_control() {
     return c;
 }
 
+// The control, read from its file about once in 100 ms (every submit asks).
+Control currentControl() {
+    static std::mutex mtx;
+    static Control last;
+    static std::uint64_t readNs = 0;
+    std::lock_guard lock(mtx);
+    const std::uint64_t now = now_ns();
+    if (readNs == 0 || now - readNs > 100000000ull) {
+        readNs = now;
+        last = read_control();
+    }
+    return last;
+}
+
+struct CaptureCtx;
+void retireAll(); // tell the clients about blits that have finished (below)
+
 // ---- the capture server: one AF_UNIX socket for this process; hands out the fd + metadata, signals each frame ------
 // Non-blocking: a stuck client can only make the capture skip frames, never block the compositor. Flow control is one
 // bit per client ("ready for the next frame"), flipped off when we send FrameMsg and back on by the client's ack byte.
@@ -203,7 +222,20 @@ public:
             claim = true; // a viewMask capturer preempts a non-preferred (compositor-fallback) owner
         }
         if (!claim) {
+            // Another process took over (a game started): hang up, so the recorder reconnects to the new owner, and drop
+            // the old bind (its path is the new owner's now), so a later takeover binds again.
             std::lock_guard lock(mtx_);
+            if (owner_) {
+                for (auto& c : clients_) {
+                    ::close(c.fd);
+                }
+                clients_.clear();
+                if (listen_fd_ >= 0) {
+                    ::close(listen_fd_);
+                    listen_fd_ = -1;
+                }
+                logf("[%s] capture server: handed over to pid %ld", proc_name(), ownerPid);
+            }
             owner_ = false;
             return false;
         }
@@ -386,7 +418,13 @@ private:
                     pfds.push_back(pollfd{c.fd, POLLIN, 0});
                 }
             }
-            const int pr = ::poll(pfds.data(), pfds.size(), 200);
+            // While somebody records: look for a finished blit every 2 ms. Waiting for the game's next submit instead would
+            // halve the frame rate (the client's answer then comes too late for that frame).
+            const bool recording = pfds.size() > 1;
+            const int pr = ::poll(pfds.data(), pfds.size(), recording ? 2 : 200);
+            if (recording) {
+                retireAll();
+            }
             if (pr <= 0) {
                 continue;
             }
@@ -453,6 +491,7 @@ struct InstanceData {
     PFN_vkGetInstanceProcAddr gipa = nullptr;
     PFN_vkDestroyInstance destroyInstance = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties getMemProps = nullptr;
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties getQueueProps = nullptr;
     PFN_vkGetPhysicalDeviceProperties2 getProps2 = nullptr;
 };
 
@@ -497,6 +536,7 @@ struct CaptureCtx {
     // the parameters the current resources were built for (rebuilt if they change)
     CaptureView view = CaptureView::LeftEye;
     uint32_t srcW = 0, srcH = 0, srcLayers = 0;
+    int64_t srcFormat = 0;
     uint32_t dstW = 0, dstH = 0;
     uint32_t poolFamily = UINT32_MAX;
 
@@ -510,7 +550,7 @@ struct CaptureCtx {
     bool pending = false;     // a blit is in flight (fence not yet signalled)
     std::uint64_t seq = 0;
     std::uint64_t pendingTs = 0;
-    std::uint64_t lastBlitNs = 0;
+    std::uint64_t nextDueNs = 0;
     std::uint64_t capturedLogged = 0; // throttle the per-frame "blit submitted" log to the first few
 
     void destroyResources() {
@@ -550,10 +590,12 @@ struct DeviceData {
     PFN_vkGetMemoryFdKHR getMemoryFd = nullptr;
     PFN_vkQueueSubmit queueSubmit = nullptr;
     PFN_vkGetDeviceQueue getDeviceQueue = nullptr;
+    PFN_vkGetDeviceQueue2 getDeviceQueue2 = nullptr;
     std::set<std::tuple<uint32_t, uint32_t, uint32_t, int>> logged;    // (w,h,layers,format) already logged
     std::unordered_map<VkImage, SwapchainInfo> images;                // every external colour image, for selection
     std::unordered_map<VkQueue, uint32_t> queueFamily;                // VkQueue -> its family (from vkGetDeviceQueue)
     uint32_t primaryFamily = 0;                                       // queueCreateInfos[0], a fallback
+    std::vector<bool> graphicsFamily; // family -> can it draw: the capture blits only on such a queue
     std::tuple<uint32_t, uint32_t, uint32_t, int> lastPicked{0, 0, 0, 0}; // last capture target logged (avoid spam)
     std::shared_ptr<CaptureCtx> cap;
 
@@ -592,12 +634,20 @@ struct DeviceData {
         std::uint64_t ns = 0; // when last seen (freshness; stale target is ignored)
     };
     EyeTarget eyeTarget;
-    std::tuple<uint32_t, uint32_t, uint32_t, int> eyeLogged{0, 0, 0, 0};
+    std::set<std::tuple<uint32_t, uint32_t, uint32_t, int>> eyeLogged; // a game cycles its passes: log each once
     // The finished stereo eye: the arrayLayers>=2 colour image the app copies/blits into an external (submitted) image.
     // Once known, considerEye captures ONLY this image, so a game that draws several multiview passes (BMS: HDR,
     // tonemap, final) no longer makes the target cycle (which gave mostly-black video). VK_NULL_HANDLE until seen.
     VkImage copyEyeImg = VK_NULL_HANDLE;
     std::uint64_t copyEyeNs = 0;
+
+    // The submitted images are swapchains: three images per eye in turn. What a command buffer writes is noted while it
+    // is recorded, and at its submit the eye pair is the one to capture (a fixed image shows every third frame).
+    std::unordered_map<VkCommandBuffer, std::vector<VkImage>> cmdWrites;
+    VkImage lastEye = VK_NULL_HANDLE; // an eye written alone: its partner may come with the next submit
+    std::uint64_t lastEyeNs = 0;
+    std::uint64_t pairNs = 0;     // when a whole pair was last seen; then only pairs are captured
+    std::uint64_t composedNs = 0; // when the quad views layer last handed over its composed eyes; then only those are
 };
 
 std::mutex g_mutex;
@@ -656,6 +706,8 @@ VKAPI_ATTR VkResult VKAPI_CALL prlCreateInstance(const VkInstanceCreateInfo* pCr
     d.destroyInstance = reinterpret_cast<PFN_vkDestroyInstance>(gipa(*pInstance, "vkDestroyInstance"));
     d.getMemProps = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
         gipa(*pInstance, "vkGetPhysicalDeviceMemoryProperties"));
+    d.getQueueProps = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
+        gipa(*pInstance, "vkGetPhysicalDeviceQueueFamilyProperties"));
     d.getProps2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(gipa(*pInstance, "vkGetPhysicalDeviceProperties2"));
     if (d.getProps2 == nullptr) {
         d.getProps2 =
@@ -710,6 +762,7 @@ VKAPI_ATTR VkResult VKAPI_CALL prlCreateDevice(VkPhysicalDevice physicalDevice, 
     d.getMemoryFd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(load("vkGetMemoryFdKHR"));
     d.queueSubmit = reinterpret_cast<PFN_vkQueueSubmit>(load("vkQueueSubmit"));
     d.getDeviceQueue = reinterpret_cast<PFN_vkGetDeviceQueue>(load("vkGetDeviceQueue"));
+    d.getDeviceQueue2 = reinterpret_cast<PFN_vkGetDeviceQueue2>(load("vkGetDeviceQueue2"));
     // multiview probe entry points (log only); core name first, KHR alias as a fallback
     d.createImageView = reinterpret_cast<PFN_vkCreateImageView>(load("vkCreateImageView"));
     d.createFramebuffer = reinterpret_cast<PFN_vkCreateFramebuffer>(load("vkCreateFramebuffer"));
@@ -740,6 +793,15 @@ VKAPI_ATTR VkResult VKAPI_CALL prlCreateDevice(VkPhysicalDevice physicalDevice, 
     }
     if (pCreateInfo->queueCreateInfoCount > 0 && pCreateInfo->pQueueCreateInfos != nullptr) {
         d.primaryFamily = pCreateInfo->pQueueCreateInfos[0].queueFamilyIndex;
+    }
+    if (const InstanceData qi = instance_data(physicalDevice); qi.getQueueProps != nullptr) {
+        uint32_t n = 0;
+        qi.getQueueProps(physicalDevice, &n, nullptr);
+        std::vector<VkQueueFamilyProperties> props(n);
+        qi.getQueueProps(physicalDevice, &n, props.data());
+        for (const VkQueueFamilyProperties& p : props) {
+            d.graphicsFamily.push_back((p.queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0);
+        }
     }
 
     // The capture context: any process that can export memory (vkGetMemoryFdKHR) may capture — the eye is often
@@ -851,6 +913,28 @@ VKAPI_ATTR void VKAPI_CALL prlGetDeviceQueue(VkDevice device, uint32_t queueFami
     }
 }
 
+VKAPI_ATTR void VKAPI_CALL prlGetDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2* pInfo, VkQueue* pQueue) {
+    PFN_vkGetDeviceQueue2 down = nullptr;
+    {
+        std::lock_guard lock(g_mutex);
+        auto it = g_devices.find(disp_key(device));
+        if (it != g_devices.end()) {
+            down = it->second.getDeviceQueue2;
+        }
+    }
+    if (down == nullptr) {
+        return;
+    }
+    down(device, pInfo, pQueue);
+    if (pInfo != nullptr && pQueue != nullptr && *pQueue != VK_NULL_HANDLE) {
+        std::lock_guard lock(g_mutex);
+        auto it = g_devices.find(disp_key(device));
+        if (it != g_devices.end()) {
+            it->second.queueFamily[*pQueue] = pInfo->queueFamilyIndex;
+        }
+    }
+}
+
 // ---- observe external colour images (eye / compositor candidates) ------------------------------------------------
 VKAPI_ATTR VkResult VKAPI_CALL prlCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                                               const VkAllocationCallbacks* pAllocator, VkImage* pImage) {
@@ -915,6 +999,9 @@ VKAPI_ATTR void VKAPI_CALL prlDestroyImage(VkDevice device, VkImage image, const
         if (it != g_devices.end()) {
             down = it->second.destroyImage;
             it->second.images.erase(image);
+            if (it->second.lastEye == image) {
+                it->second.lastEye = VK_NULL_HANDLE;
+            }
             it->second.allImages.erase(image);
             if (it->second.eyeTarget.img == image) {
                 it->second.eyeTarget = DeviceData::EyeTarget{}; // target image gone
@@ -1089,6 +1176,46 @@ void probeAttachment(DeviceData& d, const char* src, uint32_t viewMask, VkImage 
     lines.emplace_back(buf);
 }
 
+// A command buffer writes a submitted (external) image. Must hold g_mutex.
+void noteWrite(DeviceData& d, VkCommandBuffer cmd, VkImage img) {
+    if (img == VK_NULL_HANDLE || d.images.find(img) == d.images.end()) {
+        return;
+    }
+    if (!currentControl().active) {
+        d.cmdWrites.clear(); // not recording: nobody takes the notes
+        return;
+    }
+    std::vector<VkImage>& w = d.cmdWrites[cmd];
+    if (std::find(w.begin(), w.end(), img) == w.end()) {
+        w.push_back(img);
+    }
+}
+
+void noteRenderPassWrites(DeviceData& d, VkCommandBuffer cmd, const VkRenderPassBeginInfo* begin) {
+    if (begin == nullptr) {
+        return;
+    }
+    const auto note = [&](VkImageView v) {
+        if (auto vi = d.views.find(v); vi != d.views.end()) {
+            noteWrite(d, cmd, vi->second);
+        }
+    };
+    for (const auto* p = static_cast<const VkBaseInStructure*>(begin->pNext); p != nullptr; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO) {
+            const auto* ab = reinterpret_cast<const VkRenderPassAttachmentBeginInfo*>(p);
+            for (uint32_t i = 0; i < ab->attachmentCount; i++) {
+                note(ab->pAttachments[i]);
+            }
+            return;
+        }
+    }
+    if (auto fb = d.fbViews.find(begin->framebuffer); fb != d.fbViews.end()) {
+        for (VkImageView v : fb->second) {
+            note(v);
+        }
+    }
+}
+
 // Learn the finished stereo eye: the arrayLayers>=2 colour image the app COPIES/BLITS into an external (exported,
 // submitted) image is the eye that reaches the HMD. Recording its handle lets considerEye capture only it (not the
 // game's other multiview passes). Other copies (UI, per-eye single-layer, mip chains) are ignored by the filter.
@@ -1135,8 +1262,7 @@ void considerEye(DeviceData& d, uint32_t viewMask, VkImage img, VkImageLayout la
     const SwapchainInfo& info = ai->second;
     if ((info.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0) {
         const auto k = std::make_tuple(info.w, info.h, info.arrayLayers, static_cast<int>(info.format));
-        if (k != d.eyeLogged) {
-            d.eyeLogged = k;
+        if (d.eyeLogged.insert(k).second) {
             logf("[%s] viewMask eye %ux%u arrayLayers %u format %lld lacks TRANSFER_SRC (usage 0x%x): cannot blit it, "
                  "using the external-image fallback",
                  proc_name(), info.w, info.h, info.arrayLayers, static_cast<long long>(info.format),
@@ -1155,8 +1281,7 @@ void considerEye(DeviceData& d, uint32_t viewMask, VkImage img, VkImageLayout la
         d.eyeTarget.srcLayout = layout;
         d.eyeTarget.viewMask = viewMask;
         const auto k = std::make_tuple(info.w, info.h, info.arrayLayers, static_cast<int>(info.format));
-        if (k != d.eyeLogged) {
-            d.eyeLogged = k;
+        if (d.eyeLogged.insert(k).second) {
             logf("[%s] CAPTURE (viewMask eye): image %ux%u arrayLayers %u format %lld srcLayout %d", proc_name(),
                  info.w, info.h, info.arrayLayers, static_cast<long long>(info.format), static_cast<int>(layout));
         }
@@ -1216,6 +1341,7 @@ VKAPI_ATTR void VKAPI_CALL prlCmdCopyImage(VkCommandBuffer commandBuffer, VkImag
         auto it = g_devices.find(disp_key(commandBuffer));
         if (it != g_devices.end()) {
             down = it->second.cmdCopyImage;
+            noteWrite(it->second, commandBuffer, dstImage);
             noteCopyToExternal(it->second, srcImage, dstImage);
         }
     }
@@ -1233,6 +1359,7 @@ VKAPI_ATTR void VKAPI_CALL prlCmdBlitImage(VkCommandBuffer commandBuffer, VkImag
         auto it = g_devices.find(disp_key(commandBuffer));
         if (it != g_devices.end()) {
             down = it->second.appCmdBlitImage;
+            noteWrite(it->second, commandBuffer, dstImage);
             noteCopyToExternal(it->second, srcImage, dstImage);
         }
     }
@@ -1249,6 +1376,7 @@ VKAPI_ATTR void VKAPI_CALL prlCmdCopyImage2(VkCommandBuffer commandBuffer, const
         if (it != g_devices.end()) {
             down = it->second.cmdCopyImage2;
             if (pInfo != nullptr) {
+                noteWrite(it->second, commandBuffer, pInfo->dstImage);
                 noteCopyToExternal(it->second, pInfo->srcImage, pInfo->dstImage);
             }
         }
@@ -1266,6 +1394,7 @@ VKAPI_ATTR void VKAPI_CALL prlCmdBlitImage2(VkCommandBuffer commandBuffer, const
         if (it != g_devices.end()) {
             down = it->second.cmdBlitImage2;
             if (pInfo != nullptr) {
+                noteWrite(it->second, commandBuffer, pInfo->dstImage);
                 noteCopyToExternal(it->second, pInfo->srcImage, pInfo->dstImage);
             }
         }
@@ -1285,6 +1414,7 @@ VKAPI_ATTR void VKAPI_CALL prlCmdBeginRenderPass(VkCommandBuffer commandBuffer,
         auto it = g_devices.find(disp_key(commandBuffer));
         if (it != g_devices.end()) {
             down = it->second.cmdBeginRenderPass;
+            noteRenderPassWrites(it->second, commandBuffer, pRenderPassBegin);
             if (pRenderPassBegin != nullptr) {
                 auto rp = it->second.rpViewMask.find(pRenderPassBegin->renderPass);
                 if (rp != it->second.rpViewMask.end() && rp->second != 0) {
@@ -1311,6 +1441,7 @@ VKAPI_ATTR void VKAPI_CALL prlCmdBeginRenderPass2(VkCommandBuffer commandBuffer,
         auto it = g_devices.find(disp_key(commandBuffer));
         if (it != g_devices.end()) {
             down = it->second.cmdBeginRenderPass2;
+            noteRenderPassWrites(it->second, commandBuffer, pRenderPassBegin);
             DeviceData& d = it->second;
             if (pRenderPassBegin != nullptr) {
                 auto rp = d.rpViewMask.find(pRenderPassBegin->renderPass);
@@ -1337,6 +1468,16 @@ VKAPI_ATTR void VKAPI_CALL prlCmdBeginRendering(VkCommandBuffer commandBuffer, c
         if (it != g_devices.end()) {
             down = it->second.cmdBeginRendering;
             DeviceData& d = it->second;
+            if (pRenderingInfo != nullptr && pRenderingInfo->pColorAttachments != nullptr) {
+                for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
+                    const VkRenderingAttachmentInfo& ca = pRenderingInfo->pColorAttachments[i];
+                    for (VkImageView v : {ca.imageView, ca.resolveImageView}) {
+                        if (auto vi = d.views.find(v); vi != d.views.end()) {
+                            noteWrite(d, commandBuffer, vi->second);
+                        }
+                    }
+                }
+            }
             if (pRenderingInfo != nullptr && pRenderingInfo->viewMask != 0 && pRenderingInfo->pColorAttachments != nullptr) {
                 for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
                     const VkRenderingAttachmentInfo& ca = pRenderingInfo->pColorAttachments[i];
@@ -1385,6 +1526,7 @@ bool buildResources(CaptureCtx& cap, CaptureView view, const SwapchainInfo& src,
     cap.srcW = src.w;
     cap.srcH = src.h;
     cap.srcLayers = src.arrayLayers;
+    cap.srcFormat = src.format;
     cap.poolFamily = family;
 
     const uint32_t srcH = src.h > 0 ? src.h : 1;
@@ -1406,7 +1548,10 @@ bool buildResources(CaptureCtx& cap, CaptureView view, const SwapchainInfo& src,
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ici.pNext = &ext;
     ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = static_cast<VkFormat>(kCaptureVkFormat);
+    // The bytes in the video are sRGB-coded. A blit decodes an sRGB source (and reads a float one as linear light), so the
+    // target must code it again: into UNORM the picture came out far too dark. A UNORM source already holds coded values.
+    const bool coded = src.format == VK_FORMAT_R8G8B8A8_UNORM || src.format == VK_FORMAT_B8G8R8A8_UNORM;
+    ici.format = coded ? static_cast<VkFormat>(kCaptureVkFormat) : VK_FORMAT_R8G8B8A8_SRGB;
     ici.extent = VkExtent3D{dstW, dstH, 1};
     ici.mipLevels = 1;
     ici.arrayLayers = 1;
@@ -1486,6 +1631,7 @@ bool buildResources(CaptureCtx& cap, CaptureView view, const SwapchainInfo& src,
     h.width = dstW;
     h.height = dstH;
     h.fps = fps;
+    h.vkFormat = static_cast<std::int32_t>(ici.format);
     h.allocationSize = mr.size;
     h.memoryTypeIndex = static_cast<uint32_t>(memType);
     h.queueFamilyIndex = family;
@@ -1501,7 +1647,13 @@ bool buildResources(CaptureCtx& cap, CaptureView view, const SwapchainInfo& src,
 // Record + submit one blit of the selected view/layer(s) into the exportable image, with its own fence. Submitted to
 // `queue` (the queue the app just used) so it is ordered after the app's work on that queue, and we never wait on the
 // fence here (the compositor is never stalled). Returns true if a blit was submitted.
-bool submitBlit(CaptureCtx& cap, VkQueue queue, VkImage srcImage, CaptureView view, VkImageLayout srcLayout) {
+// `second`: the right eye when the eyes are two images (srcImage is then the left one); cap.srcLayers is 2 then too.
+bool submitBlit(CaptureCtx& cap, VkQueue queue, VkImage srcImage, CaptureView view, VkImageLayout srcLayout,
+                VkImage second = VK_NULL_HANDLE) {
+    const bool pair = second != VK_NULL_HANDLE;
+    if (pair && view == CaptureView::RightEye) {
+        srcImage = second;
+    }
     if (cap.resetCommandBuffer(cap.cmd, 0) != VK_SUCCESS) {
         return false;
     }
@@ -1530,7 +1682,8 @@ bool submitBlit(CaptureCtx& cap, VkQueue queue, VkImage srcImage, CaptureView vi
     srcToTransfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     srcToTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     srcToTransfer.image = srcImage;
-    srcToTransfer.subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, srcBaseLayer, srcLayerCount};
+    srcToTransfer.subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, pair ? 0 : srcBaseLayer,
+                                                             pair ? 1 : srcLayerCount};
 
     VkImageMemoryBarrier dstToTransfer{};
     dstToTransfer.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -1543,9 +1696,11 @@ bool submitBlit(CaptureCtx& cap, VkQueue queue, VkImage srcImage, CaptureView vi
     dstToTransfer.image = cap.dstImage;
     dstToTransfer.subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
-    VkImageMemoryBarrier pre[2] = {srcToTransfer, dstToTransfer};
+    const bool two = pair && view == CaptureView::BothEyes; // two source images to read
+    VkImageMemoryBarrier pre[3] = {srcToTransfer, dstToTransfer, srcToTransfer};
+    pre[2].image = second;
     cap.cmdPipelineBarrier(cap.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
-                           nullptr, 2, pre);
+                           nullptr, two ? 3 : 2, pre);
 
     VkImageBlit regions[2]{};
     const int32_t sw = static_cast<int32_t>(cap.srcW);
@@ -1566,7 +1721,13 @@ bool submitBlit(CaptureCtx& cap, VkQueue queue, VkImage srcImage, CaptureView vi
         addRegion(0, 0, perEyeW);
         addRegion(1, perEyeW, perEyeW * 2);
     } else {
-        addRegion(srcBaseLayer, 0, perEyeW);
+        addRegion(pair ? 0 : srcBaseLayer, 0, perEyeW);
+    }
+    if (two) {
+        regions[1].srcSubresource.baseArrayLayer = 0;
+        cap.cmdBlitImage(cap.cmd, second, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, cap.dstImage,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &regions[1], VK_FILTER_LINEAR);
+        regionCount = 1;
     }
     cap.cmdBlitImage(cap.cmd, srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, cap.dstImage,
                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, regionCount, regions, VK_FILTER_LINEAR);
@@ -1597,9 +1758,10 @@ bool submitBlit(CaptureCtx& cap, VkQueue queue, VkImage srcImage, CaptureView vi
     srcBack.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     srcBack.newLayout = srcLayout;
 
-    VkImageMemoryBarrier post[2] = {dstRelease, srcBack};
+    VkImageMemoryBarrier post[3] = {dstRelease, srcBack, srcBack};
+    post[2].image = second;
     cap.cmdPipelineBarrier(cap.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
-                           nullptr, 2, post);
+                           nullptr, two ? 3 : 2, post);
 
     if (cap.endCommandBuffer(cap.cmd) != VK_SUCCESS) {
         return false;
@@ -1616,10 +1778,42 @@ bool submitBlit(CaptureCtx& cap, VkQueue queue, VkImage srcImage, CaptureView vi
     return true;
 }
 
+// A finished blit: the shared image holds the frame, tell the clients. Must hold cap.mtx. False while it is in flight.
+bool retire(CaptureCtx& cap) {
+    if (cap.pending) {
+        if (cap.getFenceStatus(cap.device, cap.fence) != VK_SUCCESS) {
+            return false;
+        }
+        cap.resetFences(cap.device, 1, &cap.fence);
+        cap.pending = false;
+        server().postFrame(cap.seq, cap.pendingTs);
+    }
+    return true;
+}
+
+void retireAll() {
+    std::vector<std::shared_ptr<CaptureCtx>> caps;
+    {
+        std::lock_guard lock(g_mutex);
+        for (const auto& [key, d] : g_devices) {
+            if (d.cap) {
+                caps.push_back(d.cap);
+            }
+        }
+    }
+    for (const auto& c : caps) {
+        std::lock_guard lock(c->mtx);
+        if (!c->failed) {
+            retire(*c);
+        }
+    }
+}
+
 // Called from prlQueueSubmit AFTER the app's own submit was forwarded. Advances the pending blit, and starts a new one
 // when due. Never blocks the compositor.
 void maybeCapture(const std::shared_ptr<CaptureCtx>& capPtr, VkQueue queue, uint32_t family, const Control& ctl,
-                  VkImage srcImage, const SwapchainInfo& srcInfo, VkImageLayout srcLayout) {
+                  VkImage srcImage, const SwapchainInfo& srcInfo, VkImageLayout srcLayout,
+                  VkImage second = VK_NULL_HANDLE) {
     if (!capPtr) {
         return;
     }
@@ -1628,32 +1822,26 @@ void maybeCapture(const std::shared_ptr<CaptureCtx>& capPtr, VkQueue queue, uint
     if (cap.failed) {
         return;
     }
-    // Retire a pending blit: when its fence is signalled the shared image holds the frame; tell the clients.
-    if (cap.pending) {
-        if (cap.getFenceStatus(cap.device, cap.fence) == VK_SUCCESS) {
-            cap.resetFences(cap.device, 1, &cap.fence);
-            cap.pending = false;
-            server().postFrame(cap.seq, cap.pendingTs);
-        } else {
-            return; // still in flight
-        }
+    if (!retire(cap)) {
+        return; // still in flight
     }
     if (!server().hasClient() || !server().allReady()) {
         return; // no consumer, or it has not read the previous frame yet
     }
     const uint32_t fps = ctl.fps > 0 ? ctl.fps : 60;
     const std::uint64_t now = now_ns();
-    if (cap.lastBlitNs != 0 && now - cap.lastBlitNs < 1000000000ull / fps) {
-        return; // pace to fps
+    const std::uint64_t interval = 1000000000ull / fps;
+    if (now < cap.nextDueNs) {
+        return; // pace to fps (a schedule, not a minimum distance: 60 of a 90 Hz game's frames, not 45)
     }
     // (re)build the exportable image if the parameters changed since last time
     if (!cap.haveResources || cap.view != ctl.view || cap.srcW != srcInfo.w || cap.srcH != srcInfo.h ||
-        cap.srcLayers != srcInfo.arrayLayers || cap.poolFamily != family) {
+        cap.srcLayers != srcInfo.arrayLayers || cap.srcFormat != srcInfo.format || cap.poolFamily != family) {
         if (!buildResources(cap, ctl.view, srcInfo, ctl.max_height, family, fps)) {
             return;
         }
     }
-    if (!submitBlit(cap, queue, srcImage, ctl.view, srcLayout)) {
+    if (!submitBlit(cap, queue, srcImage, ctl.view, srcLayout, second)) {
         // one failed submit is not fatal; but a reset is needed before the next try (the fence may be unsignalled)
         cap.resetFences(cap.device, 1, &cap.fence);
         return;
@@ -1661,12 +1849,79 @@ void maybeCapture(const std::shared_ptr<CaptureCtx>& capPtr, VkQueue queue, uint
     cap.pending = true;
     cap.seq++;
     cap.pendingTs = now;
-    cap.lastBlitNs = now;
+    cap.nextDueNs = now - cap.nextDueNs > interval ? now + interval : cap.nextDueNs + interval;
     if (cap.capturedLogged < 3) {
         cap.capturedLogged++;
         logf("[vrcompositor] capture: blit submitted (seq %llu, %ux%u)", static_cast<unsigned long long>(cap.seq),
              cap.dstW, cap.dstH);
     }
+}
+
+// The quad views layer's composed eyes (common/pibridge_record_eyes.h): the whole picture of each eye.
+VKAPI_ATTR void VKAPI_CALL prlRecordEyes(VkQueue queue, const RecordEye* eyes, VkFormat format, VkImageLayout layout) {
+    const Control ctl = currentControl();
+    std::shared_ptr<CaptureCtx> cap;
+    uint32_t family = 0;
+    {
+        std::lock_guard lock(g_mutex);
+        auto it = g_devices.find(disp_key(queue));
+        if (it == g_devices.end() || eyes == nullptr) {
+            return;
+        }
+        DeviceData& d = it->second;
+        if (d.composedNs == 0) {
+            logf("[%s] CAPTURE target (quad views, composed): %ux%u per eye, format %d", proc_name(), eyes[0].width,
+                 eyes[0].height, static_cast<int>(format));
+        }
+        d.composedNs = now_ns();
+        cap = d.cap;
+        auto qf = d.queueFamily.find(queue);
+        family = qf != d.queueFamily.end() ? qf->second : d.primaryFamily;
+    }
+    if (!ctl.active || !cap || !server().arbitrate(true)) {
+        return;
+    }
+    const bool same = eyes[0].width == eyes[1].width && eyes[0].height == eyes[1].height;
+    const RecordEye& one = eyes[!same && ctl.view == CaptureView::RightEye ? 1 : 0];
+    SwapchainInfo info{one.width, one.height, same ? 2u : 1u, 1, static_cast<int64_t>(format), 0};
+    maybeCapture(cap, queue, family, ctl, one.image, info, layout, same ? eyes[1].image : VK_NULL_HANDLE);
+}
+
+// The eye pair this submit completes: external images of the eye's size, left first (the order they are drawn in).
+// Must hold g_mutex.
+bool takeWrittenPair(DeviceData& d, uint32_t submitCount, const VkSubmitInfo* submits, VkImage& left, VkImage& right) {
+    std::vector<VkImage> eyes;
+    for (uint32_t s = 0; s < submitCount; s++) {
+        for (uint32_t c = 0; c < submits[s].commandBufferCount; c++) {
+            auto w = d.cmdWrites.find(submits[s].pCommandBuffers[c]);
+            if (w == d.cmdWrites.end()) {
+                continue;
+            }
+            for (VkImage img : w->second) {
+                auto i = d.images.find(img);
+                if (i != d.images.end() && i->second.w == d.eyeTarget.info.w && i->second.h == d.eyeTarget.info.h &&
+                    i->second.arrayLayers == 1 && std::find(eyes.begin(), eyes.end(), img) == eyes.end()) {
+                    eyes.push_back(img);
+                }
+            }
+            d.cmdWrites.erase(w);
+        }
+    }
+    const std::uint64_t now = now_ns();
+    if (eyes.size() == 1 && d.lastEye != VK_NULL_HANDLE && d.lastEye != eyes[0] && now - d.lastEyeNs < 4000000ull) {
+        eyes.insert(eyes.begin(), d.lastEye); // one submit per eye
+    }
+    if (eyes.size() == 1) {
+        d.lastEye = eyes[0];
+        d.lastEyeNs = now;
+    }
+    if (eyes.size() < 2) {
+        return false;
+    }
+    d.lastEye = VK_NULL_HANDLE;
+    left = eyes[0];
+    right = eyes[1];
+    return true;
 }
 
 // ---- the submit hook: forward the app's work, then (in the compositor) capture the selected view -----------------
@@ -1675,6 +1930,7 @@ VKAPI_ATTR VkResult VKAPI_CALL prlQueueSubmit(VkQueue queue, uint32_t submitCoun
     PFN_vkQueueSubmit down = nullptr;
     std::shared_ptr<CaptureCtx> cap;
     uint32_t family = 0;
+    bool graphics = true;
     {
         std::lock_guard lock(g_mutex);
         auto it = g_devices.find(disp_key(queue));
@@ -1683,6 +1939,8 @@ VKAPI_ATTR VkResult VKAPI_CALL prlQueueSubmit(VkQueue queue, uint32_t submitCoun
             cap = it->second.cap;
             auto qf = it->second.queueFamily.find(queue);
             family = qf != it->second.queueFamily.end() ? qf->second : it->second.primaryFamily;
+            const std::vector<bool>& gf = it->second.graphicsFamily;
+            graphics = family >= gf.size() || gf[family]; // unknown: as before
         }
     }
     if (down == nullptr) {
@@ -1691,23 +1949,14 @@ VKAPI_ATTR VkResult VKAPI_CALL prlQueueSubmit(VkQueue queue, uint32_t submitCoun
     // Forward the app's submit FIRST: the capture must never delay the compositor's own frame.
     const VkResult r = down(queue, submitCount, pSubmits, fence);
 
-    if (cap) {
-        static std::atomic<std::uint64_t> submits{0};
-        const std::uint64_t i = submits.fetch_add(1);
-        // read the control only now and then (it is a file poll); keep the last one between polls
-        static std::mutex ctlMtx;
-        static Control lastCtl;
-        Control ctl;
-        if (i % 60 == 0) {
-            ctl = read_control();
-            std::lock_guard lk(ctlMtx);
-            lastCtl = ctl;
-        } else {
-            std::lock_guard lk(ctlMtx);
-            ctl = lastCtl;
-        }
+    // Never on the app's transfer/compute queue: a blit is not allowed there, and the image belongs to the graphics
+    // queue. Falcon BMS, 2027-01-01: one capture landed on another family, the image was rebuilt in the middle of the
+    // recording (which ended it) and the GPU reported an MMU fault in the game (Xid 31) in the same second.
+    if (cap && graphics) {
+        const Control ctl = currentControl();
         if (ctl.active) {
             VkImage srcImg = VK_NULL_HANDLE;
+            VkImage second = VK_NULL_HANDLE;
             SwapchainInfo srcInfo;
             VkImageLayout srcLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             bool preferred = false; // a viewMask eye (this process renders the eye) beats the compositor fallback
@@ -1716,6 +1965,27 @@ VKAPI_ATTR VkResult VKAPI_CALL prlQueueSubmit(VkQueue queue, uint32_t submitCoun
                 auto it = g_devices.find(disp_key(queue));
                 if (it != g_devices.end()) {
                     DeviceData& d = it->second;
+                    VkImage left = VK_NULL_HANDLE, right = VK_NULL_HANDLE;
+                    const bool pair = takeWrittenPair(d, submitCount, pSubmits, left, right);
+                    const std::uint64_t now = now_ns();
+                    if (d.composedNs != 0 && now - d.composedNs < 1000000000ull) {
+                        return r; // the quad views layer hands over the whole picture (prlRecordEyes)
+                    }
+                    if (pair) {
+                        if (d.pairNs == 0) {
+                            logf("[%s] CAPTURE target (the eye pair just drawn): %ux%u", proc_name(), d.images[left].w,
+                                 d.images[left].h);
+                        }
+                        d.pairNs = now;
+                        srcImg = left;
+                        second = right;
+                        srcInfo = d.images[left];
+                        srcInfo.arrayLayers = 2; // two images stand for the two layers
+                        srcLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL; // as OpenXR wants it at the release
+                        preferred = true;
+                    } else if (d.pairNs != 0 && now - d.pairNs < 1000000000ull) {
+                        return r; // between two pairs
+                    } else
                     // PREFERRED: the eye drawn with a non-zero viewMask in THIS process (array or internal multiview),
                     // seen within the last second. Its srcLayout came from the render pass's finalLayout.
                     if (d.eyeTarget.img != VK_NULL_HANDLE && now_ns() - d.eyeTarget.ns < 1000000000ull) {
@@ -1807,7 +2077,7 @@ VKAPI_ATTR VkResult VKAPI_CALL prlQueueSubmit(VkQueue queue, uint32_t submitCoun
             }
             // Own the one capture socket (the eye process wins over the compositor fallback), then capture.
             if (srcImg != VK_NULL_HANDLE && server().arbitrate(preferred)) {
-                maybeCapture(cap, queue, family, ctl, srcImg, srcInfo, srcLayout);
+                maybeCapture(cap, queue, family, ctl, srcImg, srcInfo, srcLayout, second);
             }
         }
     }
@@ -1828,6 +2098,7 @@ const Hook kHooks[] = {
     PRL_HOOK(vkGetDeviceProcAddr, prlGetDeviceProcAddr),
     PRL_HOOK(vkDestroyDevice, prlDestroyDevice),
     PRL_HOOK(vkGetDeviceQueue, prlGetDeviceQueue),
+    PRL_HOOK(vkGetDeviceQueue2, prlGetDeviceQueue2),
     PRL_HOOK(vkCreateImage, prlCreateImage),
     PRL_HOOK(vkDestroyImage, prlDestroyImage),
     PRL_HOOK(vkQueueSubmit, prlQueueSubmit),
@@ -1872,6 +2143,9 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL prlGetInstanceProcAddr(VkInstance insta
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL prlGetDeviceProcAddr(VkDevice device, const char* name) {
+    if (std::strcmp(name, kRecordEyesProc) == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(prlRecordEyes);
+    }
     const PFN_vkVoidFunction h = hookFor(name);
     PFN_vkGetDeviceProcAddr gdpa = nullptr;
     {

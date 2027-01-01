@@ -68,6 +68,9 @@ bool Compositor::init(VkInstance, VkPhysicalDevice physicalDevice, VkDevice devi
         }                                                                                                              \
     } while (0)
 
+    recordEyes_ = reinterpret_cast<pibridge::reclayer::PFN_RecordEyes>(
+        vkGetDeviceProcAddr(device_, pibridge::reclayer::kRecordEyesProc));
+
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pci.queueFamilyIndex = queueFamily;
@@ -483,6 +486,12 @@ bool Compositor::compose(const EyeJob* jobs, uint32_t count) {
     VK_CHECK_F(vkQueueSubmit(queue_, 1, &sub, s.fence));
     s.submitted = true;
     next_ = (next_ + 1) % kSlots;
+    if (recordEyes_ && count == 2) {
+        const pibridge::reclayer::RecordEye eyes[2] = {
+            {jobs[0].target.image, jobs[0].target.width, jobs[0].target.height},
+            {jobs[1].target.image, jobs[1].target.width, jobs[1].target.height}};
+        recordEyes_(queue_, eyes, jobs[0].target.format, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    }
     return true;
 #undef VK_CHECK_F
 }

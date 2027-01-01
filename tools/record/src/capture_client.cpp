@@ -19,6 +19,7 @@
 // cleanly with a plain-words status; the VR session is never touched (it does not even run in vrcompositor).
 #include "pibridge/record/run.h"
 
+#include "pibridge/record/cli.h"
 #include "pibridge/record/encode.h"
 #include "pibridge/record/proc.h"
 #include "pibridge/record/status.h"
@@ -26,6 +27,7 @@
 #include "pibridge_record_capture_control.h"
 #include "pibridge_record_capture_ipc.h"
 
+#include <algorithm>
 #include <atomic>
 #include <csignal>
 #include <cstdio>
@@ -183,7 +185,10 @@ public:
     ~CaptureClient() { cleanup(); }
 
     // Connect, receive HELLO+fd, import into Vulkan, set up the readback buffer. Empty on success, else why.
-    std::string open(const std::string& sockPath, std::chrono::milliseconds timeout) {
+    // outW/outH: the size nextFrame must deliver (0 = the layer's own). When the source changes during a recording its
+    // size may too; the picture is then fitted into the video's size with black around it.
+    std::string open(const std::string& sockPath, std::chrono::milliseconds timeout, std::uint32_t outW = 0,
+                     std::uint32_t outH = 0) {
         sock_ = connectCapture(sockPath, timeout);
         if (sock_ < 0) {
             return "the capture layer is not reachable (is SteamVR running with the pibridge record layer loaded?)";
@@ -193,25 +198,28 @@ public:
             return "the capture layer did not send a shared image (recording may not be active, or the layer is not "
                    "loaded in vrcompositor)";
         }
+        outW_ = outW != 0 ? outW : hello_.width;
+        outH_ = outH != 0 ? outH : hello_.height;
+        if (hello_.width == 0 || hello_.height == 0) {
+            return "the capture layer reported a zero-sized image";
+        }
         if (std::string e = initVulkan(); !e.empty()) {
             return e;
         }
         return {};
     }
 
-    std::uint32_t width() const { return hello_.width; }
-    std::uint32_t height() const { return hello_.height; }
+    std::uint32_t width() const { return outW_; }
+    std::uint32_t height() const { return outH_; }
 
     // Block (up to timeout) for the next frame, read it back into rgba (width*height*4), ack. 1 ok, 0 timeout, -1 gone.
     int nextFrame(std::vector<std::uint8_t>& rgba, std::uint64_t& ts, std::chrono::milliseconds timeout) {
         reclayer::FrameMsg fm{};
         if (!recvAll(sock_, &fm, sizeof(fm), timeout)) {
             // distinguish timeout (socket still open) from a closed socket
-            pollfd pf{sock_, POLLIN, 0};
-            if (::poll(&pf, 1, 0) > 0 && (pf.revents & (POLLHUP | POLLERR)) != 0) {
-                return -1;
-            }
-            return 0;
+            char c = 0;
+            const ssize_t n = ::recv(sock_, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+            return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ? -1 : 0;
         }
         if (fm.magic != reclayer::kCaptureMagic || fm.type != static_cast<std::uint32_t>(reclayer::MsgType::Frame)) {
             return -1;
@@ -260,20 +268,20 @@ private:
         if (phys_ == VK_NULL_HANDLE) {
             return "no Vulkan device to import the shared image into";
         }
-        // a queue family that can do transfers (graphics implies transfer)
+        // a graphics queue family (it can copy and blit)
         std::uint32_t qf = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(phys_, &qf, nullptr);
         std::vector<VkQueueFamilyProperties> qfs(qf);
         vkGetPhysicalDeviceQueueFamilyProperties(phys_, &qf, qfs.data());
         family_ = UINT32_MAX;
         for (std::uint32_t i = 0; i < qfs.size(); i++) {
-            if ((qfs[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT | VK_QUEUE_COMPUTE_BIT)) != 0) {
+            if ((qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0) {
                 family_ = i;
                 break;
             }
         }
         if (family_ == UINT32_MAX) {
-            return "no transfer-capable queue family";
+            return "no graphics queue family";
         }
         const float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
@@ -332,8 +340,14 @@ private:
             return "cannot bind the imported image";
         }
 
+        if (outW_ != hello_.width || outH_ != hello_.height) {
+            if (std::string e = createFitImage(); !e.empty()) {
+                return e;
+            }
+        }
+
         // The host-visible readback buffer (tightly packed RGBA).
-        bufSize_ = static_cast<VkDeviceSize>(hello_.width) * hello_.height * 4u;
+        bufSize_ = static_cast<VkDeviceSize>(outW_) * outH_ * 4u;
         VkBufferCreateInfo bci{};
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bci.size = bufSize_;
@@ -392,6 +406,82 @@ private:
         return {};
     }
 
+    std::string createFitImage() {
+        VkImageCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ci.imageType = VK_IMAGE_TYPE_2D;
+        ci.format = static_cast<VkFormat>(hello_.vkFormat);
+        ci.extent = VkExtent3D{outW_, outH_, 1};
+        ci.mipLevels = 1;
+        ci.arrayLayers = 1;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(dev_, &ci, nullptr, &fitImg_) != VK_SUCCESS) {
+            return "cannot create the scaling image";
+        }
+        VkMemoryRequirements mr{};
+        vkGetImageMemoryRequirements(dev_, fitImg_, &mr);
+        VkPhysicalDeviceMemoryProperties mp{};
+        vkGetPhysicalDeviceMemoryProperties(phys_, &mp);
+        for (std::uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+            if ((mr.memoryTypeBits & (1u << i)) != 0 &&
+                (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+                VkMemoryAllocateInfo mi{};
+                mi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                mi.allocationSize = mr.size;
+                mi.memoryTypeIndex = i;
+                if (vkAllocateMemory(dev_, &mi, nullptr, &fitMem_) != VK_SUCCESS ||
+                    vkBindImageMemory(dev_, fitImg_, fitMem_, 0) != VK_SUCCESS) {
+                    return "cannot allocate the scaling image";
+                }
+                return {};
+            }
+        }
+        return "no device-local memory for the scaling image";
+    }
+
+    // Record: clear the scaling image to black, blit the shared image into its middle (aspect kept), ready to copy out.
+    void recordFit() {
+        VkImageMemoryBarrier b{};
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = fitImg_;
+        b.subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        const auto barrier = [&] {
+            vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                                 nullptr, 1, &b);
+        };
+        barrier();
+        const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
+        vkCmdClearColorImage(cmd_, fitImg_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &b.subresourceRange);
+        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barrier();
+        const double k = std::min(double(outW_) / hello_.width, double(outH_) / hello_.height);
+        const auto fw = std::clamp(static_cast<std::int32_t>(hello_.width * k + 0.5), 1, static_cast<std::int32_t>(outW_));
+        const auto fh = std::clamp(static_cast<std::int32_t>(hello_.height * k + 0.5), 1, static_cast<std::int32_t>(outH_));
+        const std::int32_t x = (static_cast<std::int32_t>(outW_) - fw) / 2;
+        const std::int32_t y = (static_cast<std::int32_t>(outH_) - fh) / 2;
+        VkImageBlit r{};
+        r.srcSubresource = VkImageSubresourceLayers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.srcOffsets[1] =
+            VkOffset3D{static_cast<std::int32_t>(hello_.width), static_cast<std::int32_t>(hello_.height), 1};
+        r.dstSubresource = r.srcSubresource;
+        r.dstOffsets[0] = VkOffset3D{x, y, 0};
+        r.dstOffsets[1] = VkOffset3D{x + fw, y + fh, 1};
+        vkCmdBlitImage(cmd_, img_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, fitImg_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                       &r, VK_FILTER_LINEAR);
+        b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        barrier();
+    }
+
     std::string readback(std::vector<std::uint8_t>& rgba) {
         vkResetCommandBuffer(cmd_, 0);
         VkCommandBufferBeginInfo bi{};
@@ -414,14 +504,17 @@ private:
         acq.subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
                              nullptr, 1, &acq);
+        if (fitImg_ != VK_NULL_HANDLE) {
+            recordFit();
+        }
         VkBufferImageCopy region{};
         region.bufferOffset = 0;
         region.bufferRowLength = 0;   // tightly packed
         region.bufferImageHeight = 0;
         region.imageSubresource = VkImageSubresourceLayers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.imageOffset = VkOffset3D{0, 0, 0};
-        region.imageExtent = VkExtent3D{hello_.width, hello_.height, 1};
-        vkCmdCopyImageToBuffer(cmd_, img_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf_, 1, &region);
+        region.imageExtent = VkExtent3D{outW_, outH_, 1};
+        vkCmdCopyImageToBuffer(cmd_, fitImg_ != VK_NULL_HANDLE ? fitImg_ : img_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf_, 1, &region);
         vkEndCommandBuffer(cmd_);
         VkSubmitInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -457,6 +550,12 @@ private:
             if (bufMem_ != VK_NULL_HANDLE) {
                 vkFreeMemory(dev_, bufMem_, nullptr);
             }
+            if (fitImg_ != VK_NULL_HANDLE) {
+                vkDestroyImage(dev_, fitImg_, nullptr);
+            }
+            if (fitMem_ != VK_NULL_HANDLE) {
+                vkFreeMemory(dev_, fitMem_, nullptr);
+            }
             if (img_ != VK_NULL_HANDLE) {
                 vkDestroyImage(dev_, img_, nullptr);
             }
@@ -479,6 +578,9 @@ private:
     int sock_ = -1;
     int imageFd_ = -1;
     reclayer::HelloMsg hello_{};
+    std::uint32_t outW_ = 0, outH_ = 0; // what nextFrame delivers
+    VkImage fitImg_ = VK_NULL_HANDLE;    // only when that is not the shared image's size
+    VkDeviceMemory fitMem_ = VK_NULL_HANDLE;
 
     VkInstance inst_ = VK_NULL_HANDLE;
     VkPhysicalDevice phys_ = VK_NULL_HANDLE;
@@ -524,6 +626,7 @@ int runLayer(const Settings& s, const Roots& r) {
         st.save(stPath);
     };
     const auto fail = [&](const std::string& why) {
+        writeCaptureControl(false, s);
         st.state = "error";
         st.note = why;
         save();
@@ -554,15 +657,12 @@ int runLayer(const Settings& s, const Roots& r) {
         return fail(std::format("less than 2 GiB free in {}", dir.string()));
     }
 
-    CaptureClient client;
-    if (std::string e = client.open(reclayer::captureSocketPath(), 15s); !e.empty()) {
+    std::optional<CaptureClient> client(std::in_place);
+    if (std::string e = client->open(reclayer::captureSocketPath(), 15s); !e.empty()) {
         return fail(e);
     }
-    const std::uint32_t w = client.width();
-    const std::uint32_t h = client.height();
-    if (w == 0 || h == 0) {
-        return fail("the capture layer reported a zero-sized image");
-    }
+    const std::uint32_t w = client->width();
+    const std::uint32_t h = client->height();
 
     // Sound, like the tap/mirror path: a missing output or mic never stops the video.
     Settings es = s;
@@ -612,19 +712,34 @@ int runLayer(const Settings& s, const Roots& r) {
             break;
         }
         std::uint64_t ts = 0;
-        const int got = client.nextFrame(frame, ts, 1000ms);
-        if (got < 0) {
-            reason = "the capture layer stopped (SteamVR or the compositor ended)";
-            break;
+        int got = 0;
+        if (client) {
+            got = client->nextFrame(frame, ts, 200ms);
+        }
+        if (got < 0 || !client) {
+            // The source changed (a game started or ended, or the layer made a new image): connect again and go on in
+            // the same file. The wait below ends the recording when nothing comes.
+            if (!steamvrRunning(r) && pibridge::env("RECORD_NO_MONADO_CHECK") == nullptr) {
+                reason = "the capture layer stopped (SteamVR or the compositor ended)";
+                break;
+            }
+            client.reset();
+            client.emplace();
+            if (!client->open(reclayer::captureSocketPath(), 300ms, w, h).empty()) {
+                client.reset();
+            }
+            got = 0;
         }
         if (got == 0) {
-            // no frame within a second: the app may be idle (menus) — not an error for a while
+            // no frame: the app may be idle (loading) — not an error for a while. The last picture is repeated below, so
+            // the video stays as long as the sound.
             if (idleStart == 0) {
                 idleStart = nowNsMono();
             } else if (nowNsMono() - idleStart > 30000000000ull) {
                 reason = "no frames for 30 s (the capture did not produce images; is a VR app rendering?)";
                 break;
             }
+            ts = nowNsMono();
         } else {
             idleStart = 0;
         }
@@ -653,7 +768,7 @@ int runLayer(const Settings& s, const Roots& r) {
             break;
         }
 
-        if (got == 1) {
+        if (!frame.empty()) {
             const std::uint64_t n = pacer.copies(ts);
             for (std::uint64_t i = 0; i < n; i++) {
                 if (!ff->write(frame)) {
@@ -680,6 +795,7 @@ int runLayer(const Settings& s, const Roots& r) {
         }
     }
 
+    writeCaptureControl(false, s); // also when the recording ended by itself: the layer stops its work in the game
     st.state = "finalizing";
     save();
     const std::uint64_t frames = ff->frames;
